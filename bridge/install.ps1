@@ -111,7 +111,9 @@ function Install-Flash {
     return $true
 }
 
-if ($MyInvocation.InvocationName -ne ".") {
+# `irm | iex` reports InvocationName "." with no script path, exactly like a
+# dot-source; only a dot-sourced FILE (a proof loading the function) has a path.
+if (-not ($MyInvocation.InvocationName -eq "." -and $PSCommandPath)) {
     $flashArgs = @{}
     if ($env:FLASH_INSTALL_DIR) { $flashArgs.InstallDir = $env:FLASH_INSTALL_DIR }
     if ($env:FLASH_INSTALL_SKIP_EXTENSION) { $flashArgs.SkipExtension = $true }

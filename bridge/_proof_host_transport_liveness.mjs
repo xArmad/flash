@@ -80,6 +80,7 @@ process.env.FLASH_CLAUDE_ACCOUNTS = path.join(sandbox, "claude-accounts");
 process.env.FLASH_SUPERVISOR_PID_FILE = path.join(sandbox, "flash-supervisor.pid");
 // The pid file the host writes under this run.
 process.env.FLASH_HOST_PID_FILE = path.join(sandbox, "provider-host.pid");
+process.env.FLASH_HOST_LOG = path.join(sandbox, "flash-slot.log");
 fs.mkdirSync(process.env.FLASH_CLAUDE_ACCOUNTS, { recursive: true });
 fs.writeFileSync(path.join(process.env.FLASH_CLAUDE_ACCOUNTS, "active.json"), JSON.stringify({ id: "desktop" }));
 const fakeAuth = path.join(sandbox, "auth.json");

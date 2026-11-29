@@ -64,7 +64,11 @@ const PID_FILE = process.env.FLASH_HOST_PID_FILE
 const SUPERVISOR_PID_FILE = process.env.FLASH_SUPERVISOR_PID_FILE
   ? path.resolve(String(process.env.FLASH_SUPERVISOR_PID_FILE))
   : path.join(HERE, "flash-supervisor.pid");
-const LOG_FILE = path.join(HERE, "flash-slot.log");
+// A proof's host logs into its sandbox: a sandboxed host writing the live log
+// put a fake "supervisor pid=999999 is gone" ALERT there on every suite run.
+const LOG_FILE = process.env.FLASH_HOST_LOG
+  ? path.resolve(String(process.env.FLASH_HOST_LOG))
+  : path.join(HERE, "flash-slot.log");
 // A transport's own /health answers while it streams a reply, so this is a
 // liveness read, not a load read. Kept short: /health must stay cheap even
 // when a transport is wedged, and the supervisor does the authoritative probe.

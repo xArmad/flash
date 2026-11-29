@@ -14,6 +14,8 @@
 
 **Proof.** `_proof_s179_claude_windows` 13/13; on the old routing/account code it is 3/13 (stash test). Proof fixes: the shape-only P6 call is awaited-safe, the P10 reset is whole seconds (headers carry epoch seconds), the P11 resume date is a month out (a fixed date drifted to "29 h"), chatfable sits out P10 (Fable-dry only, so Opus correctly lands on it; its sandbox login is a placeholder). Offline suite 78/78. State proofs routing, s74d (4), s78/s78b green. Undefined names 0. Reload preflight ok.
 
+**Also found.** `flash-slot.log` carried "ALERT supervisor pid=999999 is gone; nothing will respawn this host" after every suite run while the real supervisor (56644) was alive: `_proof_host_transport_liveness` starts a sandboxed host, and the host logged into the live file. The host now honours `FLASH_HOST_LOG` and the proof points it at its sandbox. Proof: old code grew the live log by 274 bytes (the fake ALERT), new code by 0; host and provider proofs green.
+
 ## 2026-11-29 - 201: every release on GitHub passes the full offline suite
 
 **Request.** Owner: "Are you done? if not finish everything."

@@ -571,6 +571,105 @@ mod tests {
     use super::*;
     use crate::api::byok::shape_native_body;
 
+    /// Hole E, 2026-11-29: the refusal fix over a real socket. A local server
+    /// answers exactly as Anthropic does when it declines (stop_reason
+    /// "refusal", no content block). The provider must end the turn with the
+    /// visible declined line, so Cursor gets text instead of an empty answer
+    /// it would retry four times as a "Server error".
+    #[tokio::test]
+    async fn a_refusal_over_a_real_socket_shows_the_declined_line() {
+        use crate::config::ProviderKind;
+        use crate::model::{ModelRequest, ModelSpec, PromptSpec};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_util::sync::CancellationToken;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            // Read the whole request (headers + body) before answering.
+            let mut request = Vec::new();
+            let mut chunk = [0_u8; 8192];
+            loop {
+                let read = socket.read(&mut chunk).await.unwrap_or(0);
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..read]);
+                let text = String::from_utf8_lossy(&request);
+                if let Some(split) = text.find("\r\n\r\n") {
+                    let length = text[..split]
+                        .lines()
+                        .find_map(|line| {
+                            let lower = line.to_ascii_lowercase();
+                            lower.strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                        })
+                        .unwrap_or(0);
+                    if request.len() >= split + 4 + length {
+                        break;
+                    }
+                }
+            }
+            let events = concat!(
+                "event: message_start\n",
+                "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_t\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-refusal-test\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":12,\"output_tokens\":0}}}\n\n",
+                "event: message_delta\n",
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":0}}\n\n",
+                "event: message_stop\n",
+                "data: {\"type\":\"message_stop\"}\n\n",
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                events.len(),
+                events
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            let _ = socket.shutdown().await;
+        });
+
+        let config = ProviderConfig {
+            kind: ProviderKind::Anthropic,
+            request_url: format!("http://{address}/v1/messages"),
+            api_key: "test-key".into(),
+            custom_headers: reqwest::header::HeaderMap::new(),
+            max_output_tokens: Some(64),
+            request_timeout: std::time::Duration::from_secs(10),
+            allowed_body_fields: None,
+            task_models: None,
+        };
+        let provider = AnthropicProvider::new(reqwest::Client::new(), config);
+        let invocation = ModelInvocation {
+            call_id: "refusal-e2e".into(),
+            run_id: "refusal-e2e".into(),
+            conversation_id: "refusal-e2e".into(),
+            provider_call_index: 0,
+            request: ModelRequest {
+                prompt: PromptSpec {
+                    instructions: "test".into(),
+                    tools: Vec::new(),
+                },
+                model: ModelSpec::new("claude-refusal-test"),
+                history: Vec::new(),
+            },
+        };
+        let mut stream = provider.stream(invocation, CancellationToken::new());
+        let mut texts = Vec::new();
+        let mut done = None;
+        while let Some(event) = stream.next().await {
+            match event.expect("the refused stream must not be an error") {
+                ModelEvent::TextDelta(text) => texts.push(text),
+                ModelEvent::Done(finish) => done = Some(finish),
+                _ => {}
+            }
+        }
+        let shown = texts.concat();
+        assert!(
+            shown.contains("The model declined this request"),
+            "the declined line must reach the chat; got {shown:?}"
+        );
+        assert!(matches!(done, Some(FinishReason::Stop)), "the turn ends normally; got {done:?}");
+    }
+
     /// Measured 2026-11-17: every Claude row was sent `output_config.effort`
     /// `off` (Task children default to it) and Anthropic refused the whole
     /// turn: "output_config.effort: Input should be 'low', 'medium', 'high',

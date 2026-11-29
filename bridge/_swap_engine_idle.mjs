@@ -244,7 +244,16 @@ export async function runSwap(deps) {
   } catch (error) {
     log(`direct start failed (${error?.message || error}); the supervisor's respawn will start it`);
   }
-  if (startedPid) log(`started engine pid=${startedPid} ${clock() - quickStart}ms after the stop`);
+  if (startedPid) {
+    log(`started engine pid=${startedPid} ${clock() - quickStart}ms after the stop`);
+    // Tell the supervisor which engine to adopt, so it does not spawn a second
+    // one while this one is still starting (it is not on :54370 yet).
+    try {
+      config.writeHandoff?.(startedPid);
+    } catch (error) {
+      log(`could not write the engine handoff (${error?.message || error})`);
+    }
+  }
 
   const respawnStart = clock();
   while (clock() - respawnStart < config.respawnTimeoutMs) {
@@ -406,7 +415,6 @@ async function main() {
       // detached, --autostart, REVERSECURSOR_FLASH=1, cwd = bridge), so the
       // supervisor's adoption finds it on :54370 and watches it as its own.
       startEngine: async () => {
-        const { spawn } = await import("node:child_process");
         const exe = path.join(HERE, "vendor", "cursor-byok", "cursor-byok-desktop.exe");
         const child = spawn(exe, ["--autostart"], {
           cwd: HERE,
@@ -417,6 +425,14 @@ async function main() {
         });
         child.unref();
         return child.pid || 0;
+      },
+      // Names the engine just started, for the supervisor to adopt (expires
+      // after 60 s so a stale file never pins a dead pid).
+      writeHandoff: (pid) => {
+        writeFileSync(
+          path.join(HERE, "engine-handoff.json"),
+          JSON.stringify({ pid, until: Date.now() + 60_000 }),
+        );
       },
     },
     engineState: async (port) => {

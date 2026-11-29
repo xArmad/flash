@@ -210,6 +210,7 @@ async function drive({
   idleWindowMs = 100,
   onStop = null,
   startEngine = undefined,
+  writeHandoff = undefined,
   paths = {
     built,
     vendor,
@@ -258,6 +259,7 @@ async function drive({
         pollMs: 500,
         respawnTimeoutMs: 1000,
         startEngine,
+        writeHandoff,
       },
     });
   } catch (error) {
@@ -421,6 +423,7 @@ nodeFs.writeFileSync(built, Buffer.from("MZ-new"));
 nodeFs.writeFileSync(vendor, Buffer.from("MZ-live"));
 {
   const events = [];
+  const handoffs = [];
   let currentPid = 111;
   const result = await drive({
     engineState: async () => ({ reachable: true, state: { provider_calls_in_flight: 0, pid: currentPid } }),
@@ -433,14 +436,23 @@ nodeFs.writeFileSync(vendor, Buffer.from("MZ-live"));
       currentPid = 222;
       return 222;
     },
+    writeHandoff: (pid) => {
+      events.push("handoff");
+      handoffs.push(pid);
+    },
   });
   check(
     "a planned swap starts the new engine itself right after the stop (no 6 s respawn wait)",
     result.code === 0 &&
       result.stopped.length === 1 &&
-      events.join(",") === "stop,start" &&
+      events.join(",") === "stop,start,handoff" &&
       result.logLines.some((line) => /started engine pid=222/.test(line)),
     `exit=${result.code} events=${events.join(",")} log=${JSON.stringify(result.logLines.slice(-4))}`,
+  );
+  check(
+    "the swap names the engine it started so the supervisor adopts it instead of spawning a second one",
+    handoffs.length === 1 && handoffs[0] === 222,
+    `handoffs=${JSON.stringify(handoffs)}`,
   );
 }
 nodeFs.rmSync(staged, { force: true });

@@ -48,6 +48,10 @@ const ENGINE_STOP_TIMEOUT_MS = 15000;
 // still reported at once. An adopted pid was already serving when we found it,
 // so it gets none of this.
 const ENGINE_STARTUP_GRACE_MS = 30000;
+// Written by the engine swap with the pid it started, so the supervisor
+// adopts that engine instead of spawning a second one (see
+// respawnEngineAfterDeath). Expires so a stale file never pins a dead pid.
+const ENGINE_HANDOFF_PATH = path.join(root, "engine-handoff.json");
 // §180d: the engine's ports do not change while it serves, so the probe tick
 // must not run netstat. Read them at adoption and again only after a failed
 // probe.
@@ -492,6 +496,19 @@ function stopWedgedEngine(pid, { force = false } = {}) {
  * `STABLE_MS` counts as healthy, so its next death still comes back in 2 s.
  */
 function respawnEngineAfterDeath(startedAt) {
+  // A planned swap starts the new engine itself and names its pid in a
+  // handoff file. Adopt that pid instead of spawning: measured 2026-11-29
+  // 06:53Z, the supervisor spawned a duplicate 2 s after the swap had already
+  // started the replacement (not yet listening on :54370, so the port-based
+  // adoption missed it), and the duplicate cost a restart backoff.
+  const handoff = readEngineHandoff();
+  if (handoff && enginePidAlive(handoff.pid)) {
+    clearEngineHandoff();
+    adoptedEnginePid = handoff.pid;
+    log(`adopted swap-started engine pid=${handoff.pid} (handoff file)`);
+    watchAdoptedEngine(handoff.pid, { graceMs: ENGINE_STARTUP_GRACE_MS });
+    return;
+  }
   const attempt = nextAttempt(restarts.get("engine"), Date.now() - startedAt);
   restarts.set("engine", attempt);
   const delay = restartDelay(attempt);
@@ -499,6 +516,26 @@ function respawnEngineAfterDeath(startedAt) {
   setTimeout(() => {
     if (!stopping && existsSync(flag)) startEngine();
   }, delay).unref?.();
+}
+
+/** The engine a planned swap just started, if the handoff is still fresh. */
+function readEngineHandoff() {
+  try {
+    const data = JSON.parse(readFileSync(ENGINE_HANDOFF_PATH, "utf8"));
+    const pid = Number(data?.pid);
+    if (!pid || Date.now() > Number(data?.until || 0)) return null;
+    return { pid };
+  } catch {
+    return null;
+  }
+}
+
+function clearEngineHandoff() {
+  try {
+    unlinkSync(ENGINE_HANDOFF_PATH);
+  } catch {
+    /* already gone */
+  }
 }
 
 function watchAdoptedEngine(pid, { graceMs = 0 } = {}) {

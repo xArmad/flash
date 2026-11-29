@@ -12,6 +12,8 @@
 
 **Proof.** `_proof_flash_update.mjs` 12/12; U11 red when the gate lets a real `GOCSPX-` through, green after; U12 Google message. Login without a client: exits 2 with the message; with the local client: ready. s68 fails identically before the email swap (R1, pre-existing); s69 passes.
 
+**Live.** First mirror push had no engine source (the dev .gitignore's `/cursor-byok/` line came along) and the workflow failed at its hash step; fixed (b151b2a). Also found: the engine embeds `bridge/native-operating-contract.md` via include_str, so a clean build needs the mirror layout (local clean-source build: cargo exit 0) and the reuse key covers that file. Run 46235572056 then gated, compiled the engine from source on GitHub and published v1.0.227 by itself. Anonymous check: 63 raw files match. A v1.0.222 install updated to 1.0.227 (4 files + the CI-built engine, sha matches), then reports up to date. Host reloaded idle-gated (revision 46c2465e), no window reload.
+
 ## 2026-11-29 - 199: Flash ships on GitHub and keeps every install current
 
 **Request.** Owner: put Flash on https://github.com/xArmad/flash with releases, and every code change must reach every user automatically.

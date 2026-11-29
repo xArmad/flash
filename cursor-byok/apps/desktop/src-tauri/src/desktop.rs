@@ -184,6 +184,9 @@ pub fn run() -> ExitCode {
     }
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
+        // Which source a running engine was built from, so a swap can be
+        // confirmed from the log instead of by comparing file hashes.
+        build = option_env!("FLASH_BUILD_COMMIT").unwrap_or("unknown"),
         os = std::env::consts::OS,
         architecture = std::env::consts::ARCH,
         log_directory = %diagnostics.log_directory().display(),

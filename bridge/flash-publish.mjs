@@ -106,7 +106,10 @@ export function secretFindings(dir) {
 async function extract(repoDir, ref, dest, prefix = "") {
   const tar = path.join(STATE_DIR, "archive.tar");
   await sh("git", ["-C", repoDir, "archive", "--format=tar", `--output=${tar}`, ...(prefix ? [`--prefix=${prefix}`] : []), ref]);
-  await sh("tar", ["-xf", tar, "-C", dest]);
+  // Under a git hook PATH puts Git's GNU tar first, which reads "C:" as a remote
+  // host; Windows' own bsdtar takes the path as-is.
+  const tarExe = process.platform === "win32" ? path.join(process.env.SystemRoot || "C:\\Windows", "System32", "tar.exe") : "tar";
+  await sh(tarExe, ["-xf", tar, "-C", dest]);
   fs.rmSync(tar, { force: true });
 }
 

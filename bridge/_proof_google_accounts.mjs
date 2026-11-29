@@ -4,6 +4,7 @@
  * token cache behave as the Antigravity gateway requires, and no token can
  * reach a log line.
  */
+import "./_proof_google_client_env.mjs";
 import assert from "node:assert/strict";
 import {
   authorizeUrl,
@@ -104,7 +105,7 @@ await checkAsync("the token exchange sends the client secret and the verifier", 
     }),
   });
   assert.match(sent, /code_verifier=the-verifier/);
-  assert.match(sent, /client_secret=GOCSPX-/);
+  assert.match(sent, new RegExp(`client_secret=${encodeURIComponent(process.env.FLASH_GOOGLE_CLIENT_SECRET)}(&|$)`));
   assert.match(sent, /grant_type=authorization_code/);
   assert.equal(tokens.refreshToken, "1//r");
 });

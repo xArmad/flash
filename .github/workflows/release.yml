@@ -40,6 +40,10 @@ jobs:
           if ($LASTEXITCODE) { exit 1 }
           node bridge/_run_one_proof.mjs _proof_flash_update.mjs
           if ($LASTEXITCODE) { exit 1 }
+          # Every offline proof, as AGENTS.md requires before a change ships.
+          # s179 is a spec for account cooling that is not built yet (CHANGES 200).
+          node bridge/_run_proofs.mjs --offline --force --skip=_proof_s179_claude_windows
+          if ($LASTEXITCODE) { exit 1 }
 
       - name: Engine source hash
         id: engine

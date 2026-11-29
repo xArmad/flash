@@ -79,8 +79,10 @@ const check = (name, cond, note = "") => checks.push({ name, pass: !!cond, note 
 
 // ===== B. live wire log scan =====
 const wireLog = path.join(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([a-zA-Z]:)/, "$1")), "claude-wire.log");
+// Section B replays this machine's own wire log. A fresh clone (CI, a new
+// install) has none; that is "no data", not a failure.
 if (!existsSync(wireLog)) {
-  check("B0: wire log exists at expected location", false, `path: ${wireLog}`);
+  console.log(`SKIP   B: no local wire log at ${wireLog}`);
 } else {
   check("B0: wire log exists at expected location", true);
   const rows = readWireLog(wireLog);

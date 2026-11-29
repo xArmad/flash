@@ -94,8 +94,9 @@ function historyOf(sessFile) {
   }
   return hist;
 }
+// Section B replays local chats; a fresh clone has none, which is not a failure.
 if (!sessFiles.length) {
-  check("B0 real anthropic Pi session available", false, "no pi-sessions/*anthropic*.jsonl");
+  console.log("SKIP B no local pi-sessions/*anthropic*.jsonl to replay");
 } else {
   let unstable = 0, cutsTotal = 0, msgsTotal = 0, before = 0, after = 0, secondSaved = 0, emptyQuery = 0, maxPct = 0, maxFile = "";
   for (const sessFile of sessFiles) {

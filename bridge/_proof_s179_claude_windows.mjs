@@ -171,6 +171,8 @@ const writeMetaFile = (id, meta) => fs.writeFileSync(path.join(accounts, id, "me
 const chatRow = (id, label, rank, usage) => {
   fs.mkdirSync(path.join(accounts, id), { recursive: true });
   fs.writeFileSync(path.join(accounts, id, "meta.json"), JSON.stringify({ id, label, rank, enabled: true, usage }));
+  // accountUsable needs a login file; the bytes are never read in this sandbox.
+  fs.writeFileSync(path.join(accounts, id, "session.bin"), "offline-proof-placeholder");
 };
 
 chatRow("chatweek", "Weekly dry", 1, { fiveHour: 4, fiveHourResetsAt: iso(Date.now() + HOUR), week: 100, weekResetsAt: iso(Date.now() + 2 * DAY) });

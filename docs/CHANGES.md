@@ -1,5 +1,18 @@
 # Changes
 
+## 2026-11-29 - 201: every release on GitHub passes the full offline suite
+
+**Request.** Owner: "Are you done? if not finish everything."
+
+**What changed.** The release workflow now runs every offline proof on a fresh clone before it publishes (only s179 is skipped). Running them on the clean public mirror first found four that only passed on this machine:
+- s42, s62, s63 replayed this machine's own wire log and chats; a clone has none, so section B is now skipped when there is no local data (still run here).
+- google_accounts needed the real Google client; it now uses a made-up one (`_proof_google_client_env.mjs`), so it never reads `google-client.json`.
+- s68 R1 still expected a signed-out account to be picked, which 74d removed; it now expects the live one. s179's fixture accounts got the login file `accountUsable` requires, which clears its harness error.
+
+**Left.** s179 P1-P3, P5-P11 describe account cooling that is not built (`routing.cooldownUntil` knows only the 5-hour window; there is no `exhaustedWindow`, no Fable/weekly/monthly scoped reset). It is a spec, not a regression, and it is the one known red.
+
+**Proof.** Clean mirror (git archive of HEAD + engine, fresh `git init`, no logs/sessions/Google client): 81/81 offline with s179 skipped. This machine: 81/82, the red is s179. Google proof passes with and without the local client file.
+
 ## 2026-11-29 - 201: an engine swap or crash costs ~1 s, refusals are visible, and Google rows offer only real levels
 
 **Request.** Owner: why does a swap kill a chat, why wait two minutes, why not switch the connection; then "do it all" and "test/measure whatever you need, don't leave any holes". Also: a refused request showed "Server error - failed 4 times" and hid the thinking that had streamed.

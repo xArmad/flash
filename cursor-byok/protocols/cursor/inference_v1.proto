@@ -1,0 +1,474 @@
+// Cursor 3.30.8 local-loop inference protocol.
+//
+// The captured aiserver_v1.proto stops at InferenceService.Stream. Cursor
+// 3.30.8 uses InferenceService.RunInference/RunInferenceSSE/RunInferencePoll
+// with RunInferenceClientMessage and RunInferenceServerMessage and an
+// InferenceStreamRequest/Response payload. This file contains only the wire
+// subset the local bridge reads or writes; prost skips the remaining fields.
+syntax = "proto3";
+
+package cursorinference.v1;
+
+import "google/protobuf/struct.proto";
+
+// Cursor sends this as a varint enum. Declaring it as a string made every
+// multitask invocation with a simulated message fail protobuf decoding.
+enum SimulatedMsgReason {
+  SIMULATED_MSG_REASON_UNSPECIFIED = 0;
+  SIMULATED_MSG_REASON_PLAN_EXECUTION = 1;
+  SIMULATED_MSG_REASON_COMMIT_REMINDER = 2;
+  SIMULATED_MSG_REASON_BACKGROUND_TASK_COMPLETION = 3;
+  SIMULATED_MSG_REASON_DIFF_TAB_COMMIT = 4;
+  SIMULATED_MSG_REASON_DIFF_TAB_COMMIT_AND_PUSH = 5;
+  SIMULATED_MSG_REASON_DIFF_TAB_PUSH = 6;
+  SIMULATED_MSG_REASON_DIFF_TAB_CREATE_PR = 7;
+  SIMULATED_MSG_REASON_DIFF_TAB_FIX_MERGE_CONFLICTS = 8;
+  SIMULATED_MSG_REASON_USER_SENT_TO_SUBAGENT = 9;
+  SIMULATED_MSG_REASON_USER_INTERRUPTED_SUBAGENT = 10;
+  SIMULATED_MSG_REASON_USER_QUEUED_TO_SUBAGENT = 11;
+  SIMULATED_MSG_REASON_BABYSIT_PR_IN_CLOUD = 12;
+  SIMULATED_MSG_REASON_CI_PANEL_INVESTIGATE_FAILURE = 13;
+  SIMULATED_MSG_REASON_MULTITASK = 14;
+}
+
+enum InferenceMessageRole {
+  INFERENCE_MESSAGE_ROLE_UNSPECIFIED = 0;
+  INFERENCE_MESSAGE_ROLE_USER = 1;
+  INFERENCE_MESSAGE_ROLE_ASSISTANT = 2;
+  INFERENCE_MESSAGE_ROLE_TOOL = 3;
+  INFERENCE_MESSAGE_ROLE_SYSTEM = 4;
+}
+
+message InferenceModelParameterValue {
+  string id = 1;
+  string value = 2;
+}
+
+message InferenceRequestedModel {
+  string model_id = 1;
+  bool max_mode = 2;
+  repeated InferenceModelParameterValue parameters = 3;
+  bool built_in_model = 4;
+}
+
+message InferenceCustomToolFormat {
+  string type = 1;
+  string definition = 2;
+  string syntax = 3;
+}
+
+message InferenceProviderOptions {
+  // The bridge does not inspect provider-specific cache/options. Keeping the
+  // field empty lets prost skip the nested payloads.
+}
+
+message InferenceTextPart {
+  string text = 1;
+  optional InferenceProviderOptions provider_options = 2;
+}
+
+message InferenceImagePart {
+  string data = 1;
+  optional string mime_type = 2;
+  optional InferenceProviderOptions provider_options = 3;
+}
+
+message InferenceFilePart {
+  string data = 1;
+  string media_type = 2;
+  optional string filename = 3;
+  optional InferenceProviderOptions provider_options = 4;
+}
+
+message InferenceContentPart {
+  oneof part {
+    InferenceTextPart text = 1;
+    InferenceImagePart image = 2;
+    InferenceFilePart file = 3;
+  }
+}
+
+message InferenceContentParts {
+  repeated InferenceContentPart parts = 1;
+}
+
+message InferenceToolCall {
+  string tool_call_id = 1;
+  string tool_name = 2;
+  google.protobuf.Struct args = 3;
+  optional string raw_tool_call_args = 4;
+}
+
+message InferenceReasoningPart {
+  bool is_redacted = 1;
+  string text = 2;
+  optional string signature = 3;
+  optional string redacted_data = 4;
+  optional string model_name = 5;
+  optional string lineage_tag = 6;
+}
+
+message InferenceToolResultPart {
+  string tool_call_id = 1;
+  string tool_name = 2;
+  google.protobuf.Value result = 3;
+  bool is_error = 4;
+  repeated InferenceContentPart experimental_content = 5;
+  optional InferenceProviderOptions provider_options = 6;
+}
+
+message InferenceToolResultContent {
+  repeated InferenceToolResultPart parts = 1;
+}
+
+message InferenceCoreMessage {
+  InferenceMessageRole role = 1;
+  repeated InferenceToolCall tool_calls = 4;
+  repeated InferenceReasoningPart reasoning_parts = 7;
+  optional string model_provider_message_id = 8;
+  optional string openai_phase = 9;
+  optional bool openai_phase_null = 10;
+  oneof content {
+    string text = 2;
+    InferenceContentParts parts = 3;
+    InferenceToolResultContent tool_content = 6;
+  }
+}
+
+message InferenceAgentTool {
+  string name = 1;
+  string description = 2;
+  google.protobuf.Struct parameters = 3;
+  optional InferenceCustomToolFormat custom_tool_format = 4;
+}
+
+message InferenceModelConfig {
+  optional int32 max_tokens = 1;
+  optional double temperature = 2;
+  optional double top_p = 3;
+  repeated string stop_sequences = 4;
+  optional int32 top_k = 5;
+  optional google.protobuf.Struct chat_template_kwargs = 6;
+  optional bool continue_final_message = 7;
+}
+
+message InferenceCompactionTrigger {
+  optional int32 used_tokens = 1;
+  optional int32 reserved_tokens = 2;
+  optional double window_fraction = 3;
+}
+
+message InferenceStreamRequest {
+  repeated InferenceCoreMessage messages = 1;
+  repeated InferenceAgentTool tools = 2;
+  repeated google.protobuf.Struct provider_defined_tools = 3;
+  optional InferenceModelConfig model_config = 4;
+  optional string model_id = 5;
+  optional string invocation_id = 6;
+  optional InferenceRequestedModel requested_model = 7;
+  optional string conversation_id = 8;
+  repeated string accepted_unadvertised_tool_names = 9;
+  optional string automation_id = 10;
+  optional string inference_reason = 11;
+  optional string conversation_group_id = 12;
+  optional string parent_request_id = 13;
+  optional string root_parent_request_id = 14;
+  optional string parent_agent_tool_call_id = 15;
+  optional string subagent_type = 16;
+  optional int32 compaction_epoch = 17;
+  optional string turn_unit_id = 18;
+  optional string turn_unit_type = 19;
+  optional string originating_flow = 20;
+  optional string routing_reason = 21;
+  optional int32 summarized_message_count = 22;
+  optional bool is_simulated_msg = 23;
+  optional SimulatedMsgReason simulated_msg_reason = 24;
+  optional bool parent_conversation_call = 25;
+  optional int32 system_static_prefix_length = 26;
+  optional InferenceCompactionTrigger compaction_trigger = 27;
+  optional bool automation_next_run_within_hour = 28;
+  optional bool automation_previous_run_within_hour = 29;
+  optional bool automation_conversation_call = 30;
+}
+
+message InferenceTextStreamPart {
+  string text = 1;
+  bool is_final = 2;
+}
+
+message InferenceThinkingStreamPart {
+  string text = 1;
+  optional string signature = 2;
+  bool is_final = 3;
+  optional bool is_already_summarized = 4;
+  optional string model_name = 5;
+  optional string redacted_data = 6;
+}
+
+message InferenceToolCallStreamPart {
+  string tool_call_id = 1;
+  string tool_name = 2;
+  string args = 3;
+  bool is_complete = 4;
+  optional int32 tool_index = 5;
+  optional string call_signature = 6;
+}
+
+message InferenceUsageInfo {
+  int32 prompt_tokens = 1;
+  int32 completion_tokens = 2;
+  optional int32 total_tokens = 3;
+}
+
+message InferenceExtendedUsageInfo {
+  int32 input_tokens = 1;
+  int32 output_tokens = 2;
+  int32 cache_read_tokens = 3;
+  int32 cache_write_tokens = 4;
+  int32 max_tokens = 5;
+  optional int32 reasoning_tokens = 6;
+  optional int32 context_input_tokens = 7;
+}
+
+message InferenceInvocationIdInfo {
+  string invocation_id = 1;
+}
+
+message InferenceStreamError {
+  string message = 1;
+  string code = 2;
+  bool is_input_token_limit_error = 3;
+  bool is_output_token_limit_error = 4;
+  optional int32 error_type = 5;
+}
+
+message InferenceStreamResponse {
+  oneof response {
+    InferenceTextStreamPart text_part = 1;
+    InferenceToolCallStreamPart tool_call_part = 2;
+    InferenceUsageInfo usage = 3;
+    // Cursor's summarizer reads the finished assistant message from this frame
+    // (`(await stream.response).messages`); without it the response resolves
+    // with no messages and every compaction fails with "Summarization
+    // returned empty text" (2026-11-22). Field numbers from aiserver_v1.proto.
+    InferenceResponseInfo response_info = 4;
+    InferenceExtendedUsageInfo extended_usage = 5;
+    // 6 is provider_metadata; the bridge does not need to synthesize it.
+    InferenceInvocationIdInfo invocation_id = 7;
+    InferenceStreamError error = 8;
+    InferenceThinkingStreamPart thinking_part = 9;
+  }
+}
+
+message InferenceResponseInfo {
+  string id = 1;
+  string model = 2;
+  int64 created_at = 3;
+  repeated InferenceResponseMessage messages = 4;
+  optional string error_message = 5;
+}
+
+message InferenceResponseMessage {
+  string id = 1;
+  InferenceMessageRole role = 2;
+  optional string content = 3;
+  repeated InferenceToolCall tool_calls = 4;
+}
+
+message RunInferenceRoutingMessage {
+  InferenceMessageRole role = 1;
+  string text = 2;
+}
+
+message RunInferenceAgentModule {
+  string generation = 1;
+  int32 source = 2;
+  string channel = 3;
+  optional string commit = 4;
+  int64 interface_revision = 5;
+  repeated string prompt_versions = 6;
+}
+
+message RunInferenceSubagentModelOverride {
+  string subagent_type = 1;
+  oneof selection {
+    InferenceRequestedModel model = 2;
+    bool inherit = 3;
+    bool disabled = 4;
+  }
+}
+
+message RunInferenceExecutePlan {
+  optional string plan_file_uri = 1;
+  optional string plan_file_content = 2;
+}
+
+message RunInferenceRunRequest {
+  string conversation_id = 1;
+  optional string conversation_group_id = 2;
+  optional InferenceRequestedModel requested_model = 3;
+  repeated RunInferenceRoutingMessage routing_conversation = 4;
+  optional string agent_mode = 5;
+  optional string subagent_type_name = 6;
+  repeated InferenceRequestedModel selected_subagent_models = 7;
+  repeated RunInferenceSubagentModelOverride subagent_model_overrides = 8;
+  optional bool is_summarize_action = 9;
+  bool supports_long_reasoning_reminder = 10;
+  optional RunInferenceAgentModule agent_module = 11;
+  optional string previous_request_id = 12;
+  optional RunInferenceExecutePlan execute_plan = 15;
+  optional string turn_agent_mode = 16;
+  bool supports_agent_loop_error = 17;
+  bool supports_delta_invocations = 18;
+  optional bytes cached_config_fingerprint = 19;
+  bool speculative_invocations = 20;
+  bool sends_client_first_call_timings = 21;
+  bool prewarm = 22;
+  optional bool supports_model_handles = 25;
+  bool compresses_speculative_invocations = 26;
+  bool supports_delta_base_seeds = 27;
+}
+
+message RunInferenceInvokeModel {
+  string invocation_id = 1;
+  optional InferenceStreamRequest request = 2;
+  optional int32 purpose = 3;
+  optional bytes config_fingerprint = 6;
+}
+
+message RunInferenceCancelInvocation {
+  string invocation_id = 1;
+}
+
+message RunInferenceFinishRun {
+  bool aborted = 1;
+  optional bool turn_completed = 2;
+}
+
+message RunInferenceClientHeartbeat {}
+
+message RunInferenceAgentEvent {
+  string method_name = 1;
+  string options_json = 2;
+  optional int64 client_reported_at_ms = 3;
+}
+
+message RunInferenceClientMessage {
+  oneof message {
+    RunInferenceRunRequest run_request = 1;
+    RunInferenceInvokeModel invoke_model = 2;
+    RunInferenceCancelInvocation cancel_invocation = 3;
+    RunInferenceFinishRun finish_run = 4;
+    RunInferenceClientHeartbeat client_heartbeat = 5;
+    RunInferenceAgentEvent agent_event = 6;
+  }
+}
+
+message RunInferenceHeartbeat {
+  bool accepts_speculative_invocations = 1;
+  bool accepts_compressed_speculative_invocations = 2;
+}
+
+message RunInferencePromptModelMetadata {
+  string vendor = 1;
+  string prompt_version = 2;
+  optional string reasoning_effort = 30;
+  optional string effort_level = 39;
+  repeated RunInferenceAgentModeConfig agent_mode_configs = 46;
+  optional RunInferenceSubagentModelConfig subagent_model_config = 49;
+  optional string prompt_key = 60;
+}
+
+message RunInferenceAgentModeConfig {
+  string mode_id = 1;
+  bool enable_ask_question_tool = 2;
+  optional RunInferenceSwitchModeToolConfig switch_mode_tool_config = 3;
+}
+
+message RunInferenceSwitchModeToolConfig {
+  repeated string target_modes = 1;
+}
+
+message RunInferenceSubagentModelConfig {
+  string force_policy = 1;
+  optional string force_model_id = 2;
+  bool parent_max_mode = 3;
+  repeated RunInferenceSubagentModelPolicy models = 4;
+  repeated RunInferenceResolvedSubagentModelOverride overrides = 5;
+  bool task_tool_omitted = 6;
+  string parent_requested_model_name = 7;
+}
+
+message RunInferenceSubagentModelPolicy {
+  string slug = 1;
+  bool advertised = 2;
+  bool valid = 3;
+  bool blocked = 4;
+  bool requires_max_mode = 5;
+  double representative_cost_dollars = 6;
+  repeated string legacy_aliases = 7;
+  bool turned_off_by_user = 8;
+}
+
+message RunInferenceResolvedSubagentModelOverride {
+  string subagent_type = 1;
+  string kind = 2;
+  optional string model_id = 3;
+}
+
+message RunInferenceRunReady {
+  optional InferenceRequestedModel resolved_model = 1;
+  bool supports_self_summary = 2;
+  optional string routed_model_display_name = 3;
+  optional RunInferencePromptModelMetadata prompt_model_metadata = 4;
+  repeated string non_file_rules = 6;
+  bool accepts_client_heartbeat = 7;
+  bool accepts_agent_events = 8;
+  bool kv_blob_telemetry_enabled = 9;
+  bool agent_run_request_log_requested = 10;
+  map<string, string> metric_labels = 12;
+  bool accepts_aborted_finish = 13;
+  bool accepts_subagent_model_resolution = 14;
+  bool accepts_tool_call_events = 15;
+  bool accepts_client_first_call_timings = 16;
+  bytes config_fingerprint = 17;
+  bool accepts_delta_invocations = 18;
+  bool self_summary_include_transcript = 22;
+  bool accepts_client_first_call_timings_on_heartbeat = 23;
+  bool routing_conversation_unread = 24;
+  bool accepts_delta_base_seeds = 27;
+  optional int32 routed_speculation = 29;
+  optional string silent_slide_notice = 30;
+}
+
+message RunInferenceErrorDetail {
+  string type = 1;
+  bytes value = 2;
+}
+
+message RunInferenceInvocationError {
+  int32 code = 1;
+  string message = 2;
+  repeated RunInferenceErrorDetail details = 3;
+  optional int32 refusal = 4;
+}
+
+message RunInferenceInvocationResponse {
+  string invocation_id = 1;
+  optional InferenceStreamResponse response = 2;
+}
+
+message RunInferenceInvocationEnd {
+  string invocation_id = 1;
+  optional RunInferenceInvocationError error = 2;
+  optional int32 delta_refused = 3;
+}
+
+message RunInferenceServerMessage {
+  oneof message {
+    RunInferenceHeartbeat heartbeat = 1;
+    RunInferenceRunReady run_ready = 2;
+    RunInferenceInvocationResponse invocation_response = 3;
+    RunInferenceInvocationEnd invocation_end = 4;
+  }
+}

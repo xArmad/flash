@@ -126,6 +126,10 @@ export async function publish({ dryRun = false } = {}) {
   await extract(SOURCE, commit, stage);
   await extract(engineRepo, engineCommit, stage, "cursor-byok/");
   fs.copyFileSync(path.join(stage, "docs", "PUBLIC-README.md"), path.join(stage, "README.md"));
+  // The dev repo ignores /cursor-byok/ because it is a separate git repo here;
+  // in the mirror it is ordinary source and must be committed.
+  const ignore = path.join(stage, ".gitignore");
+  fs.writeFileSync(ignore, fs.readFileSync(ignore, "utf8").split(/\r?\n/).filter((l) => l.trim() !== "/cursor-byok/").join("\n"));
   fs.writeFileSync(path.join(stage, ".flash-source.json"), `${JSON.stringify({ version: `1.0.${count}`, commit, engineCommit }, null, 2)}\n`);
 
   const leaks = secretFindings(stage);
@@ -146,6 +150,8 @@ export async function publish({ dryRun = false } = {}) {
   for (const e of fs.readdirSync(clone)) if (e !== ".git") fs.rmSync(path.join(clone, e), { recursive: true, force: true });
   fs.cpSync(stage, clone, { recursive: true });
   await sh("git", ["-C", clone, "add", "-A"]);
+  const committed = await sh("git", ["-C", clone, "ls-files", "--", "cursor-byok/server/build.rs", "bridge/native-operating-contract.md"]);
+  if (committed.split("\n").filter(Boolean).length !== 2) throw new Error("the mirror would not contain the engine source; nothing pushed");
   const changed = await sh("git", ["-C", clone, "status", "--porcelain"]);
   if (!changed) return log(`skip: the public repo already holds ${short}`);
   const msg = path.join(STATE_DIR, "commit-msg.txt");

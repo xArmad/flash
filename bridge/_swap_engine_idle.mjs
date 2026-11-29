@@ -229,7 +229,22 @@ export async function runSwap(deps) {
     alert(`engine pid ${pid} did not exit in 10 s — the new binary is in place and starts on the next respawn`);
     return 11;
   }
-  log(`live binary replaced (sha256=${stagedHash}); waiting for the supervisor's respawn`);
+  log(`live binary replaced (sha256=${stagedHash}); starting the new engine now`);
+
+  // A planned swap starts the new engine itself, right after the old one is
+  // gone. Waiting for the supervisor cost 6.4 s on 2026-11-29: its engine
+  // watch polls every 5 s and then applies a 2 s crash backoff, while the
+  // engine itself listens 0.25 s after it starts. During those seconds every
+  // Cursor request fails with ECONNREFUSED. The supervisor adopts an engine it
+  // finds on :54370, so starting it here leaves supervision unchanged.
+  const quickStart = clock();
+  let startedPid = 0;
+  try {
+    startedPid = config.startEngine ? await config.startEngine() : 0;
+  } catch (error) {
+    log(`direct start failed (${error?.message || error}); the supervisor's respawn will start it`);
+  }
+  if (startedPid) log(`started engine pid=${startedPid} ${clock() - quickStart}ms after the stop`);
 
   const respawnStart = clock();
   while (clock() - respawnStart < config.respawnTimeoutMs) {
@@ -387,6 +402,22 @@ async function main() {
       maxWaitMs: Number(env.FLASH_ENGINE_SWAP_MAX_WAIT_MS ?? 6 * 60 * 60 * 1000),
       pollMs: 1_000,
       respawnTimeoutMs: 60_000,
+      // Start the new engine exactly the way the supervisor does (§51b:
+      // detached, --autostart, REVERSECURSOR_FLASH=1, cwd = bridge), so the
+      // supervisor's adoption finds it on :54370 and watches it as its own.
+      startEngine: async () => {
+        const { spawn } = await import("node:child_process");
+        const exe = path.join(HERE, "vendor", "cursor-byok", "cursor-byok-desktop.exe");
+        const child = spawn(exe, ["--autostart"], {
+          cwd: HERE,
+          windowsHide: true,
+          stdio: "ignore",
+          env: { ...env, REVERSECURSOR_FLASH: "1" },
+          detached: true,
+        });
+        child.unref();
+        return child.pid || 0;
+      },
     },
     engineState: async (port) => {
       try {

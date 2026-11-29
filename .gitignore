@@ -3,7 +3,6 @@
 
 # Separate repositories with their own .git (vendored / reference trees)
 /CCursor/
-/cursor-byok/
 /deepseek-harness/
 /rea/
 

@@ -73,22 +73,31 @@ check(
   }).idle === true,
 );
 check(
-  "a turn between two provider calls is NOT idle (2026-11-21 23:59:54Z: a swap killed a turn whose call started 23 s earlier)",
+  "a turn between two provider calls IS idle: Cursor resumes it from its checkpoint (measured 2026-11-25 and 2026-11-29)",
   idleDecision({
     engine: { reachable: true, state: { provider_calls_in_flight: 0, open_sessions: 1, pid: 1 } },
     dbRunning: { known: true, rows: [{ call_id: "sard-29", created_at_ms: NOW - 23_000, status: "completed" }] },
     host: { known: true, busy: [] },
     nowMs: NOW,
+  }).idle === true,
+);
+check(
+  "a provider call streaming right now still blocks the swap (its partial output would be lost)",
+  idleDecision({
+    engine: { reachable: true, state: { provider_calls_in_flight: 1, open_sessions: 1, pid: 1 } },
+    dbRunning: { known: true, rows: [] },
+    host: { known: true, busy: [] },
+    nowMs: NOW,
   }).idle === false,
 );
 check(
-  "no call in flight but an unknown call table is NOT idle",
+  "no call in flight with an unknown call table is idle: the engine's own count is the authority",
   idleDecision({
     engine: { reachable: true, state: { provider_calls_in_flight: 0, open_sessions: 0, pid: 1 } },
     dbRunning: { known: false, rows: [] },
     host: { known: true, busy: [] },
     nowMs: NOW,
-  }).idle === false,
+  }).idle === true,
 );
 check(
   "an open provider-host turn blocks the swap even with an idle engine",
@@ -200,6 +209,7 @@ async function drive({
   maxWaitMs = 2500,
   idleWindowMs = 100,
   onStop = null,
+  startEngine = undefined,
   paths = {
     built,
     vendor,
@@ -247,6 +257,7 @@ async function drive({
         maxWaitMs,
         pollMs: 500,
         respawnTimeoutMs: 1000,
+        startEngine,
       },
     });
   } catch (error) {
@@ -395,6 +406,41 @@ nodeFs.writeFileSync(vendor, Buffer.from("MZ-live"));
       order.some((line) => /\.new -> /.test(line)) &&
       !result.alertLines.some((line) => /EPERM|rename of the staged binary failed/.test(line)),
     `exit=${result.code} order=${JSON.stringify(order)} vendor=${nodeFs.readFileSync(vendor, "utf8")} alerts=${JSON.stringify(result.alertLines)}`,
+  );
+}
+nodeFs.rmSync(staged, { force: true });
+nodeFs.rmSync(previous, { force: true });
+
+// B5d. A planned swap starts the new engine itself, right after the old one has
+//      exited. Measured 2026-11-29: waiting for the supervisor cost 6.4 s
+//      (5 s watch poll + 2 s crash backoff) while the engine listens 0.25 s
+//      after it starts; every Cursor request failed in between. The start
+//      happens once, after the stop, and the swap succeeds when the new pid
+//      answers.
+nodeFs.writeFileSync(built, Buffer.from("MZ-new"));
+nodeFs.writeFileSync(vendor, Buffer.from("MZ-live"));
+{
+  const events = [];
+  let currentPid = 111;
+  const result = await drive({
+    engineState: async () => ({ reachable: true, state: { provider_calls_in_flight: 0, pid: currentPid } }),
+    dbRunningCalls: () => ({ known: true, rows: [] }),
+    onStop: () => {
+      events.push("stop");
+    },
+    startEngine: async () => {
+      events.push("start");
+      currentPid = 222;
+      return 222;
+    },
+  });
+  check(
+    "a planned swap starts the new engine itself right after the stop (no 6 s respawn wait)",
+    result.code === 0 &&
+      result.stopped.length === 1 &&
+      events.join(",") === "stop,start" &&
+      result.logLines.some((line) => /started engine pid=222/.test(line)),
+    `exit=${result.code} events=${events.join(",")} log=${JSON.stringify(result.logLines.slice(-4))}`,
   );
 }
 nodeFs.rmSync(staged, { force: true });

@@ -45,7 +45,9 @@ jobs:
         id: engine
         shell: pwsh
         run: |
-          $tree = git rev-parse HEAD:cursor-byok
+          $tree = git rev-parse HEAD:cursor-byok HEAD:bridge/native-operating-contract.md
+          if ($LASTEXITCODE) { exit 1 }
+          $tree = ($tree -join "+")
           "tree=$tree" >> $env:GITHUB_OUTPUT
 
       - name: Reuse the engine when its source did not change

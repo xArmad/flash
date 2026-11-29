@@ -65,28 +65,16 @@ export function idleDecision({
     if (inFlight > 0) {
       return { idle: false, reason: `engine has ${inFlight} provider call(s) in flight` };
     }
-    // No call in flight is not the same as no turn running: between two
-    // provider calls a turn waits on Cursor's tools, and the engine counts
-    // nothing. On 2026-11-21 23:59:54Z a swap killed a turn whose last call
-    // had started 23 s earlier. Any call started in the last `recentMs`
-    // means a turn may still be open.
-    if (dbRunning && dbRunning.known === true) {
-      const recent = dbRunning.rows.filter(
-        (row) => nowMs - Number(row.created_at_ms || 0) <= recentMs,
-      );
-      if (recent.length > 0) {
-        const newest = Math.max(...recent.map((row) => Number(row.created_at_ms || 0)));
-        return {
-          idle: false,
-          reason: `a provider call started ${Math.round((nowMs - newest) / 1000)}s ago; a turn may be between calls`,
-        };
-      }
-      return { idle: true, reason: "no provider call in flight and none started recently" };
-    }
-    return {
-      idle: false,
-      reason: "engine reports no call in flight, but the call table did not answer; a turn may be between calls",
-    };
+    // No call is streaming. A turn that sits between two provider calls is
+    // safe to swap under: measured 2026-11-25 and 2026-11-29, Cursor sees the
+    // dropped stream within 16 ms, logs decision=RETRY (a transport error) and
+    // "Resuming from checkpoint", and the same conversation continues on the
+    // new engine. The 120 s "a call started recently" wait that used to guard
+    // this (added after a 2026-11-21 swap) kept a busy session from ever
+    // swapping, for a turn Cursor resumes on its own. Only a call streaming
+    // right now loses work (its partial output dies with the process), so
+    // that is the one thing that blocks.
+    return { idle: true, reason: "engine reports no provider call in flight" };
   }
   // The engine predates engine-state: fall back to the rows it writes.
   if (dbRunning && dbRunning.known === true) {

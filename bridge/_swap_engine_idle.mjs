@@ -416,10 +416,13 @@ async function main() {
       // supervisor's adoption finds it on :54370 and watches it as its own.
       startEngine: async () => {
         const exe = path.join(HERE, "vendor", "cursor-byok", "cursor-byok-desktop.exe");
+        // Same as the supervisor: the engine's output is kept, so a silent
+        // death leaves its panic or abort message behind.
+        const out = openSync(path.join(HERE, "engine-stderr.log"), "a");
         const child = spawn(exe, ["--autostart"], {
           cwd: HERE,
           windowsHide: true,
-          stdio: "ignore",
+          stdio: ["ignore", out, out],
           env: { ...env, REVERSECURSOR_FLASH: "1" },
           detached: true,
         });

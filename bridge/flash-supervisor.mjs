@@ -14,7 +14,7 @@
  * button, which closed Cursor with taskkill /T.
  */
 import { spawn, execSync } from "node:child_process";
-import { appendFileSync, writeFileSync, readFileSync, existsSync, unlinkSync, renameSync, statSync } from "node:fs";
+import { appendFileSync, writeFileSync, readFileSync, existsSync, unlinkSync, renameSync, statSync, openSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { probeSlotHealth, readSlotHealth, deadTransports } from "./slot-health.mjs";
@@ -518,6 +518,16 @@ function respawnEngineAfterDeath(startedAt) {
   }, delay).unref?.();
 }
 
+/** stdio for a detached engine: stdout and stderr appended to engine-stderr.log. */
+function engineStdio() {
+  try {
+    const fd = openSync(path.join(root, "engine-stderr.log"), "a");
+    return ["ignore", fd, fd];
+  } catch {
+    return "ignore";
+  }
+}
+
 /** The engine a planned swap just started, if the handoff is still fresh. */
 function readEngineHandoff() {
   try {
@@ -605,7 +615,10 @@ function startEngine() {
   const child = spawn(exe, ["--autostart"], {
     cwd: root,
     windowsHide: true,
-    stdio: "ignore",
+    // The engine's own output goes to a file, not nowhere: on 2026-11-29 two
+    // engines died with no log line, no Windows event and no crash dump, and a
+    // Rust panic or abort message is written to stderr before the log flushes.
+    stdio: engineStdio(),
     env,
     detached: true, // escape Windows Job Object; survive supervisor exit
   });

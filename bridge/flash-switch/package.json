@@ -1,0 +1,45 @@
+{
+  "name": "flash-switch",
+  "displayName": "Flash",
+  "description": "Status-bar controls for Flash: on or off, Claude and OpenCode accounts, and routing when a limit is hit.",
+  "version": "0.0.10",
+  "publisher": "reversecursor",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "activationEvents": [
+    "onStartupFinished",
+    "*"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "flash.controls",
+        "title": "Flash: Open Controls"
+      },
+      {
+        "command": "flash.toggle",
+        "title": "Flash: Toggle"
+      },
+      {
+        "command": "flash.reclaim",
+        "title": "Flash: Reclaim Cursor RAM"
+      },
+      {
+        "command": "flash.update",
+        "title": "Flash: Check for Updates"
+      }
+    ],
+    "configuration": {
+      "title": "Flash",
+      "properties": {
+        "flash.bridge": {
+          "type": "string",
+          "default": "",
+          "description": "Folder that contains flash.ps1. Leave empty to use the reversecursor bridge on this machine."
+        }
+      }
+    }
+  }
+}

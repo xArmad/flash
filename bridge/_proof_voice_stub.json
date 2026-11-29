@@ -1,0 +1,9 @@
+﻿{
+    "slot":  "deepseek-v4.1-flash",
+    "byok_pid":  22660,
+    "voice_56374":  200,
+    "proxy":  "http://127.0.0.1:54370",
+    "bc_56374":  200,
+    "finished":  "2026-10-22T18:24:59.5681156-05:00",
+    "cursor":  true
+}

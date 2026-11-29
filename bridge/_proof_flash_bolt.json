@@ -1,0 +1,15 @@
+{
+  "trayPid": 9860,
+  "hotkey": "Ctrl+Alt+Shift+F",
+  "hotkeyRegistered": true,
+  "postedHotkeyOff": true,
+  "turnedOff": true,
+  "postedHotkeyOn": true,
+  "backOn": true,
+  "cursorBefore": 19,
+  "cursorMid": 19,
+  "cursorAfter": 19,
+  "extension": "reversecursor.flash-switch",
+  "install": "cursor --install-extension flash-switch.vsix succeeded",
+  "logon": "HKCU Run starts flash-tray.cmd"
+}

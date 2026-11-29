@@ -1,0 +1,26 @@
+---
+description: Never write agent-authored dumps into the user's project cwd. They leak between chats.
+alwaysApply: true
+---
+
+# No agent dumps in the project cwd
+
+Owner, 2026-11-01 23:20: a new chat said "hi" in `websiteincremental` and regurgitated the deep-dig notes of a different chat (deleted from the UI, still on disk) because an earlier agent dumped `_dig_*.txt`, `_chat_*.txt`, `_ledger_*.md` into `websiteincremental/logs/`. Any new chat's orientation sweep hit `logs/` and pulled them in.
+
+## Rule
+
+Do NOT write agent-authored transcripts, dig notes, raw chat dumps, prior-chat extracts, agent reasoning ledgers, or temporary chat-wide scratch files anywhere under the user's project working directory. That includes but is not limited to:
+
+- `*/logs/_dig_*`, `_chat_*`, `_ledger_*`, `_dump_*`, `_find_*`, `_strip_*`
+- `*/tmp-*.txt`, `tmp-extract.*`
+- any `.txt`/`.md`/`.json` file whose purpose is "I will read my own notes next turn"
+
+## Where to put them instead
+
+- Durable chat-scoped notes: the `memory` tool under `/memories/<topic>.md` — scoped to this chat only (§66f).
+- Durable cross-chat notes the user wants to share: `/memories/shared/<topic>.md`.
+- Throwaway working files: `$env:TEMP\` or `C:\Users\armad\Documents\reversecursor\bridge\pi-sessions\<session>\scratch\` (does not reach another chat).
+
+## Why
+
+Any file in the project cwd is picked up by the next chat's `ls`, `glob`, orientation sweep, or MCP indexer. The chats are not supposed to share private reasoning, and the owner has stated that explicitly.

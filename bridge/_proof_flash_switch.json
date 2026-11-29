@@ -1,0 +1,20 @@
+{
+  "switch": "on",
+  "supervisor": 21576,
+  "slotPid": 33552,
+  "enginePid": 77640,
+  "engineArgs": "--autostart",
+  "proxyPort": true,
+  "servicePort": true,
+  "slotModel": "deepseek-v4.1-flash",
+  "cursorProxy": "http://127.0.0.1:54370",
+  "cursorProcessCount": 19,
+  "logon": "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\ReverseCursor Flash",
+  "schtasksCreate": "access denied; Run key used",
+  "engineLog": [
+    "silent autostart enabled; starting without the main window",
+    "REVERSECURSOR_FLASH=1; enabling proxy without closing Cursor"
+  ],
+  "statusExit": 0,
+  "ensureExit": 0
+}

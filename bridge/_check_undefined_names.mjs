@@ -23,7 +23,9 @@ import { HOT_RELOAD_MODULES } from "./hot-reload-modules.mjs";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const TS_PATHS = [
   path.join(process.env.LOCALAPPDATA || "", "Programs", "cursor", "resources", "app", "extensions", "node_modules", "typescript", "lib", "typescript.js"),
-];
+  // CI (the release workflow) installs typescript next to the repo instead.
+  process.env.FLASH_TYPESCRIPT || "",
+].filter(Boolean);
 const tsPath = TS_PATHS.find((p) => existsSync(p));
 if (!tsPath) {
   console.log("SKIP TypeScript not found inside the Cursor install; cannot run the undefined-name check");

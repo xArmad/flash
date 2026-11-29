@@ -1,0 +1,41 @@
+{
+  "bytes": 174775930,
+  "utf16": true,
+  "sawModels": true,
+  "sawSerialize": true,
+  "modelsPathHits": 0,
+  "samples": [
+    {
+      "key": "limitations",
+      "sample": "overage\":{\"status\":\"complete\",\"truncated\":false,\"omitted_count\":0,\"limits\":[]},\"limitations\":[\"No matching bare package was inventoried in an enclosing node_modules directory.\",\"Static TypeScript loader mode is compiler-dependent without retained compiler options. Node import and require resolution "
+    },
+    {
+      "key": "DEFAULT_MODELS",
+      "sample": "0927acca6c4e10c5f4eab365c45f24e3bb559120757ba542574c01737\\\",\\\"src/models.ts\\\",\\\"DEFAULT_MODELS\\\"]\"},\"observations\":[{\"label\":\"src/models.ts:DEFAULT_MODELS\",\"source_map_reference\":null,\"properties\":{\"semantic_role\":\"export-binding\",\"module_path\":\"src/models.ts\",\"relationship_kind\":\"export\",\"exported_"
+    },
+    {
+      "key": "limitations",
+      "sample": "overage\":{\"status\":\"complete\",\"truncated\":false,\"omitted_count\":0,\"limits\":[]},\"limitations\":[\"Cross-function mutation and dynamic property resolution remain unknown.\",\"Local call, argument, return, and closure relations are static candidates and do not prove runtime invocation.\",\"Promise ownership "
+    },
+    {
+      "key": "limitations",
+      "sample": "overage\":{\"status\":\"complete\",\"truncated\":false,\"omitted_count\":0,\"limits\":[]},\"limitations\":[\"Cross-function mutation and dynamic property resolution remain unknown.\",\"Local call, argument, return, and closure relations are static candidates and do not prove runtime invocation.\",\"Promise ownership "
+    },
+    {
+      "key": "DEFAULT_MODELS",
+      "sample": "\"export\",\"specifier\":null,\"imported_name\":null,\"imported_path\":[],\"local_name\":\"DEFAULT_MODELS\",\"exported_name\":\"DEFAULT_MODELS\",\"resolved_path\":null,\"resolution_status\":null,\"target_file_kind\":null,\"target_json_status\":null},\"evidence\":{\"authority\":\"static-relationship-inference\",\"state\":\"inferred\""
+    },
+    {
+      "key": "limitations",
+      "sample": "overage\":{\"status\":\"complete\",\"truncated\":false,\"omitted_count\":0,\"limits\":[]},\"limitations\":[\"Cross-function mutation and dynamic property resolution remain unknown.\",\"Local call, argument, return, and closure relations are static candidates and do not prove runtime invocation.\",\"No matching bare p"
+    },
+    {
+      "key": "DEFAULT_MODELS",
+      "sample": "esolution_mode\":\"compiler-dependent\",\"specifier\":\"./models.ts\",\"imported_name\":\"DEFAULT_MODELS\",\"imported_path\":[\"DEFAULT_MODELS\"],\"local_name\":\"DEFAULT_MODELS\",\"exported_name\":null,\"resolved_path\":\"src/models.ts\",\"resolution_status\":\"resolved\",\"target_file_kind\":\"javascript\",\"target_json_status\":nu"
+    },
+    {
+      "key": "limitations",
+      "sample": "overage\":{\"status\":\"complete\",\"truncated\":false,\"omitted_count\":0,\"limits\":[]},\"limitations\":[\"Cross-function mutation and dynamic property resolution remain unknown.\",\"Local call, argument, return, and closure relations are static candidates and do not prove runtime invocation.\",\"No matching bare p"
+    }
+  ]
+}

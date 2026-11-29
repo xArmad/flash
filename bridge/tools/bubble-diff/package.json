@@ -1,0 +1,9 @@
+{
+  "name": "bubble-diff",
+  "private": true,
+  "type": "module",
+  "description": "Compare Cursor-stored tool calls between a native chat and a Flash chat.",
+  "dependencies": {
+    "protobufjs": "^7.6.6"
+  }
+}

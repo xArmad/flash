@@ -1,0 +1,90 @@
+# Flash root repository (s74, 2026-11-07). Source, proofs and docs are versioned.
+# Runtime state, logs, conversations, browser profiles and credentials never are.
+
+# Separate repositories with their own .git (vendored / reference trees)
+/CCursor/
+/cursor-byok/
+/deepseek-harness/
+/rea/
+
+# Other tools' private state
+/.adcode/
+/.cloud-attachments/
+/.freebuff/
+
+# Unrelated research mirrors (September website archive, not Flash)
+/docs/research/
+/docs/source-chats/
+/scripts/research/
+/scripts/source-chats/
+
+# Chat transcripts and scratch text at the root (may quote credentials)
+/CHAT-TRANSCRIPT.md
+/urchat.txt
+/text.txt
+/_tmp_cm.txt
+/logs/
+
+# Conversations and per-chat state written by the slot
+/bridge/pi-sessions/
+# Screenshot -> Anthropic file id map and the request size census (runtime state)
+/bridge/image-offload-cache.json
+/bridge/claude-size-census.log
+
+# Credentials and logins (API keys, OAuth tokens, browser cookies)
+/bridge/claude-login-profile/
+/bridge/go-accounts/
+/bridge/claude-accounts/*
+!/bridge/claude-accounts/.gitignore
+
+# Binaries and large generated artifacts
+/bridge/vendor/
+/bridge/_harness/
+/bridge/recover-backups/
+/bridge/*.vsix
+**/node_modules/
+
+# Runtime state and logs written by the slot / supervisor / proofs
+/bridge/*.log
+/bridge/*.log.*
+/bridge/*.pid
+/bridge/*.on
+/bridge/*.ok
+/bridge/*.err
+/bridge/*.out
+/bridge/claude-desktop-state.json
+/bridge/flash-engine-state.json
+/bridge/outcomes-today.json
+/bridge/*-result.txt
+/bridge/*-prompt.txt
+/bridge/pi-slot-*.txt
+/bridge/_s74_*.txt
+/bridge/context-pipeline.log*
+/bridge/*.cpuprofile
+/bridge/transcript-watcher-state.json
+/bridge/flash-supervisor.rev.json
+/bridge/go-accounts/forgotten.json
+/bridge/_s74d/
+/bridge/_ab/
+
+# Workspace engine runtime files (D15): recorded owner messages and generated
+# state for a separate tool, untracked, never edited or deleted here. The
+# owner's words that matter to Flash are curated into docs/knowledge/VISION.md.
+/PROGRESS.md
+/workspace/
+/.cursor/rules/workspace-state.mdc
+
+# Agent-authored scratch and diagnostics, not source (D8, D15)
+/bridge/_cli_models.txt
+/bridge/pi-stable-rules.md
+/_stuck_answer.txt
+
+# Self-update state on installed copies (bridge/flash-update.mjs); a git checkout never writes them
+/bridge/flash-release.json
+/bridge/.update-backup/
+/bridge/.update.lock
+/bridge/vendor/cursor-byok/cursor-byok-desktop.download.exe
+# Google desktop OAuth client (see google-accounts.mjs); never published
+/bridge/google-client.json
+# Google account logins (refresh tokens), same rule as claude-accounts
+/bridge/google-accounts/

@@ -1,0 +1,13 @@
+{
+  "v": 1,
+  "fixtures": [
+    {
+      "id": "s179-proof-keys",
+      "file": "bridge/_proof_s179_claude_windows.mjs",
+      "lines": [39, 167, 168],
+      "reason": "constructed offline fake tokens in a sandboxed proof; no live value",
+      "expires": null,
+      "added_by": "cycle-01-P3"
+    }
+  ]
+}

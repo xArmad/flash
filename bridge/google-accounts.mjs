@@ -33,7 +33,8 @@ const LOCAL_CLIENT = (() => {
 })();
 export const CLIENT_ID = process.env.FLASH_GOOGLE_CLIENT_ID || String(LOCAL_CLIENT.client_id || "");
 const CLIENT_SECRET = process.env.FLASH_GOOGLE_CLIENT_SECRET || String(LOCAL_CLIENT.client_secret || "");
-export const GOOGLE_CLIENT_MISSING = "Google sign-in needs the Antigravity desktop OAuth client: put client_id and client_secret in bridge/google-client.json (or FLASH_GOOGLE_CLIENT_ID / FLASH_GOOGLE_CLIENT_SECRET).";
+export const GOOGLE_CLIENT_MISSING = "Google sign-in needs a Google desktop OAuth client (the one Antigravity uses works): put {\"client_id\": \"...\", \"client_secret\": \"...\"} in bridge/google-client.json, or set FLASH_GOOGLE_CLIENT_ID and FLASH_GOOGLE_CLIENT_SECRET.";
+export const googleClientReady = () => Boolean(CLIENT_ID && CLIENT_SECRET);
 const AUTHORIZE_URL = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_URL = "https://oauth2.googleapis.com/token";
 const USERINFO_URL = "https://www.googleapis.com/oauth2/v3/userinfo";

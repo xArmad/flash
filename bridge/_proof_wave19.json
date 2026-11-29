@@ -1,0 +1,10 @@
+﻿{
+    "tokenLimit":  200,
+    "checkNumber":  200,
+    "doThis":  200,
+    "ack":  200,
+    "suggest":  200,
+    "awaitHandoff":  0,
+    "prediction":  200,
+    "finished":  "2026-10-22T18:31:52.1192625-05:00"
+}

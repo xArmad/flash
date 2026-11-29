@@ -1,0 +1,29 @@
+{
+  "models": [
+    {
+      "sort_order": 0,
+      "display_name": "Pi Flash",
+      "group_name": "Pi",
+      "type": "openai",
+      "base_url": "http://127.0.0.1:8766",
+      "use_full_url": false,
+      "api_key": "pi-slot-local",
+      "tooltip_data": "Pi session on OpenCode Go, DeepSeek V4.1 Flash, thinking high",
+      "model_id": "deepseek-v4.1-flash",
+      "openai_endpoint": "/v1/chat/completions",
+      "openai_extra_params_enabled": false,
+      "openai_extra_params": {},
+      "custom_headers_enabled": true,
+      "custom_headers": {
+        "x-reversecursor-session": "{{SessionId}}"
+      },
+      "anthropic_extra_params_enabled": false,
+      "anthropic_extra_params": {},
+      "context_window_tokens": 1000000,
+      "max_completion_tokens": 384000,
+      "anthropic_max_tokens": null,
+      "anthropic_thinking_effort": null,
+      "thinking_budget_tokens": null
+    }
+  ]
+}

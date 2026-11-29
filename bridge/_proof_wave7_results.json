@@ -1,0 +1,30 @@
+﻿[
+    {
+        "proof":  "_proof_mode_detect.mjs",
+        "exit":  0
+    },
+    {
+        "proof":  "_proof_bridge_mode_file.mjs",
+        "exit":  -1073740791
+    },
+    {
+        "proof":  "_proof_ask_gate.mjs",
+        "exit":  0
+    },
+    {
+        "proof":  "_proof_plan_gate.mjs",
+        "exit":  0
+    },
+    {
+        "proof":  "_proof_semble_handoff.mjs",
+        "exit":  0
+    },
+    {
+        "proof":  "_proof_design_browser.mjs",
+        "exit":  0
+    },
+    {
+        "proof":  "_proof_abort_honest.mjs",
+        "exit":  0
+    }
+]

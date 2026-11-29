@@ -1,0 +1,9 @@
+#!/bin/sh
+# Flash: after each commit on main (this repo or cursor-byok/), mirror the whole
+# source to github.com/xArmad/flash once commits go quiet; GitHub Actions there
+# builds and publishes the release every install pulls. Never blocks a commit.
+root="$(git rev-parse --show-toplevel)"
+case "$root" in */cursor-byok) root="$(dirname "$root")" ;; esac
+[ "$(git -C "$root" rev-parse --abbrev-ref HEAD)" = "main" ] || exit 0
+node "$root/bridge/flash-publish.mjs" --schedule >/dev/null 2>&1 || true
+exit 0

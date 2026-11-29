@@ -1,0 +1,10 @@
+# Keep Cursor's codebase indexer out of high-churn and generated data.
+**/node_modules/
+**/.next/
+**/dist/
+**/build/
+bridge/pi-sessions/
+bridge/*.log
+bridge/*.log.*
+bridge/claude-login-profile/
+bridge/flash-switch.vsix

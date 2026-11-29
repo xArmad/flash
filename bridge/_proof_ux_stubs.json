@@ -1,0 +1,33 @@
+﻿{
+    "slot":  "deepseek-v4.1-flash",
+    "proxy":  "http://127.0.0.1:54370",
+    "mitm_listen":  true,
+    "checks":  {
+                   "/aiserver.v1.AiService/WarmComposerCache":  {
+                                                                    "len":  2,
+                                                                    "status":  200
+                                                                },
+                   "/aiserver.v1.AiService/GetChatTitle":  {
+                                                               "len":  6,
+                                                               "status":  200
+                                                           },
+                   "/aiserver.v1.AiService/TranscribeAudio":  {
+                                                                  "len":  0,
+                                                                  "status":  200
+                                                              },
+                   "/aiserver.v1.BackgroundComposerService/ListBackgroundComposers":  {
+                                                                                          "len":  0,
+                                                                                          "status":  200
+                                                                                      },
+                   "/aiserver.v1.AiService/CheckFeatureStatus":  {
+                                                                     "len":  2,
+                                                                     "status":  200
+                                                                 },
+                   "/aiserver.v1.AiService/RunGenerateImage":  {
+                                                                   "len":  81,
+                                                                   "status":  200
+                                                               }
+               },
+    "finished":  "2026-10-22T18:27:54.1754791-05:00",
+    "svc":  56374
+}

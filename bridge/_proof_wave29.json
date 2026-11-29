@@ -1,0 +1,14 @@
+{
+  "wave": 29,
+  "generateImage": { "status": 200, "width": 960, "height": 360, "pngLen": 6962, "ok": true },
+  "voice": { "status": 200, "heard": "Hello cursor", "ok": true },
+  "shellAwaitUnit": "numeric_shell_file_completes_when_exit_code_is_present ok",
+  "cmdk": { "status": 200, "bodyContains": "CMDK_LIVE", "ok": true },
+  "designSlot": { "text": "checkout /cart DESIGN_OK", "ok": true },
+  "abort": { "stopReason": "aborted", "chars": 68, "ok": true },
+  "ui": {
+    "ctrlKSentToFocusedCursor": true,
+    "agentsWindowClicked": true,
+    "enterDesignModePenVisible": false
+  }
+}

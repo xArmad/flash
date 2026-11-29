@@ -1,0 +1,14 @@
+{
+  "model": "deepseek-v4.1-flash",
+  "stream": true,
+  "messages": [
+    {
+      "role": "system",
+      "content": "You are now in Agent mode. You have EXITED your previous mode.\nWorkspace Path: C:\\Users\\armad\\Documents\\reversecursor-playground"
+    },
+    {
+      "role": "user",
+      "content": "Reply with the single word ready. Do not use tools."
+    }
+  ]
+}

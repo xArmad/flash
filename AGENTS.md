@@ -1,0 +1,131 @@
+# Flash: guide for coding agents
+
+Read this before changing anything. No human writes code here; the next agent
+inherits whatever you leave. Every rule below exists because breaking it
+already caused a real incident (see `git log` and `docs/CHANGES.md`).
+
+## What runs
+
+```
+Cursor ──► cursor-byok (:54370/:56374, vendored Rust, own git) ──► native provider base
+              one shared body/quality layer (provider/mod.rs shape_direct_body)
+                 ├─ OpenAI Chat (DeepSeek) ──────────────────► OpenCode, direct
+                 └─ Anthropic Messages (Claude) ──► bridge/claude-desktop.mjs (:8771)
+                                                     OAuth, accounts, cache, usage
+                                                    ──► api.anthropic.com
+
+bridge/provider-host.mjs (:8766) mounts the Claude transport on :8771, serves
+the shared /control panel and /health (revision, occupied transports, busy turns).
+bridge/flash-supervisor.mjs (:8779) keeps the provider host and byok alive.
+bridge/flash-switch/ is the Cursor extension (installed as a junction: edits load on window reload).
+```
+
+There is no Pi agent, no Pi worker, no web/website completion fallback, and no
+second chat engine. The provider host is provider-neutral: it knows transports
+and in-flight turns, not any provider's request shapes.
+
+## Where code goes (this keeps both routes equal)
+
+- **Helps any model → the shared layer, never an adapter.**
+  - Native provider bodies: `cursor-byok/server/src/provider/mod.rs` `shape_direct_body`,
+    backed by `api/byok/context.rs` and `api/byok/tool_results.rs`. Every native
+    adapter (Chat, Responses, Anthropic Messages) calls it; there is no skip.
+  - Shared context passes that the byok layer does not own live in their own
+    modules (`context-dedupe.mjs`, `stale-elide.mjs`); nothing in the request
+    path is provider-conditional unless the provider's protocol requires it.
+- **Provider-specific → its adapter AND listed** where the shared decision is
+  made, with the reason it cannot be shared. A new provider that owns its
+  conversation sets `ModelSpec::provider_owns_context` and gets the same
+  compaction/reload behaviour without a special case.
+- **One source per fact** (a second copy has drifted every time so far):
+  live module set = derived from imports (`hot-reload-modules.mjs`); account ids
+  (`account-ids.mjs`); always-apply skills (`always-skills.mjs`); workbench patch
+  lock (`workbench-lock.mjs`); account routing, limit detection and cooldowns for
+  BOTH providers (`routing.mjs`); the supervisor's code list
+  (`supervisor-code.json`, hash in `supervisor-rev.mjs`); which Claude models
+  exist and how a request must address one (`claude-models.mjs`, from Anthropic's
+  `/v1/models`; never a hand-written list); the owner's account pick vs the
+  account serving a turn (`claude-accounts.mjs` `useAccount(id, {by})`,
+  `active.json` `id` + `preferred`: only the panel sets the pick, a limit moves
+  the turn).
+- **No synchronous child process in the host** (`execFileSync`/`spawnSync` froze
+  every chat for seconds, §74b/§74d); no network call without a timeout
+  (`fetchHeaders`).
+- **Claude extras stay in `claude-desktop.mjs`:** OAuth/account rotation, cache
+  shaping, output room, and Claude-only betas. They are reached through the
+  native Anthropic adapter at `http://127.0.0.1:8771/v1/messages`; do not
+  duplicate them in `AnthropicProvider` or in the shared body layer.
+- **New provider transport:** export a `start…Transport(port)` that returns its
+  listening `http.Server`, call it from `provider-host.mjs`, track it with
+  `trackServer(server, { provider, registry, isTurn })`, and add its port to the
+  health `transports` list. Health, control, busy-turn reload safety and the
+  supervisor then cover it with no further change.
+
+## Verify before you claim anything
+
+```powershell
+node bridge\_run_proofs.mjs --offline           # every offline proof; must stay all green
+node bridge\_check_undefined_names.mjs           # names used but never defined/imported
+node bridge\_reload_slot_now.mjs --preflight-only  # exactly what a reload checks; host untouched
+node bridge\_proof_provider_host.mjs            # turn registry + live module set
+```
+
+- Offline proofs run under `_proof_net_guard.mjs` (no live ports, no internet)
+  with logs, state and the OAuth token redirected to a temp sandbox. A proof
+  declares its kind in its header: `@proof-kind offline|live|switch|state|manual`.
+  Live proofs spend real quota.
+- Prefer proofs that drive the code (fake provider, mocked fetch) over regexes
+  on source text; source regexes broke on every rewording and hid real failures.
+- Show red before green: a new proof must fail on the old code.
+- Never point a destructive test at real folders. `/control` and account code take
+  `FLASH_CLAUDE_ACCOUNTS`, `FLASH_CLAUDE_ROUTING`, `FLASH_GO_ROOT`, `FLASH_GO_AUTH`, `FLASH_WIRE_LOG`,
+  `FLASH_CLAUDE_STATE`, `FLASH_OAUTH_AUTH`; `_proof_s74_control_security.mjs` refuses to
+  run unless its sandbox is in use. (`FLASH_CLAUDE_ACCOUNTS` moves the account folders only;
+  the shared routing file needs `FLASH_CLAUDE_ROUTING` too — §84.)
+
+## Ship a change
+
+1. Edit; run the checks above.
+2. Commit with a message file (`git commit -F <file>`): PowerShell mangles `\"` in `-m`.
+3. Reload the provider host, detached, then END YOUR TURN:
+   `Start-Process -WindowStyle Hidden -FilePath node -ArgumentList 'C:\Users\armad\Documents\reversecursor\bridge\_reload_slot_now.mjs'`
+   It preflights the live modules and both panel scripts, waits until no chat is
+   mid-turn (`/health.busy`, the transport's own turn registry) and the host log
+   is quiet, then restarts only the host; the Claude transport restarts with it
+   and a chat resumes from its newest transcript. Your own chat is mid-turn until
+   your reply ends, so do not tail `_reload_slot_now.log` from a tool call. It
+   NEVER forces: past its ceiling (6 h) it gives up with exit 75 and an ALERT
+   line, and the old code keeps running (§83; the 10 min `-Force` ceiling cut a
+   chat in a tool loop). Launch it again at a quiet moment. Read the log next turn.
+   `flash.ps1 restart-slot` itself asks `/health.busy` right before the kill and
+   exits 76 with the mid-turn chats as JSON; `-Force` cuts them anyway (§77b).
+   This holds for a manual restart too. Supervisor changes need Flash off/on;
+   extension changes need a Cursor window reload.
+4. One short entry at the top of `docs/CHANGES.md`: what changed, why, and the proof.
+5. Users get it automatically: the post-commit hook (`node bridge\flash-publish.mjs --install-hook`
+ once per clone) publishes a release to github.com/xArmad/flash after 10 quiet minutes, and every
+ install's extension pulls it (`bridge/flash-update.mjs`). Only files reachable from
+ `release-files.mjs` entries ship; a new runtime file must be referenced from shipped code or added
+ there. Log: `%LOCALAPPDATA%\flash-publish\publish.log`. `--dry-run` builds and gates without pushing.
+
+## Don't
+
+- Don't make `.bak` / `.prev` copies: use git.
+- Don't batch an edit with a read or run that depends on it in one parallel tool call: they race.
+- Don't trust a subagent's report: every finding is a lead until you reproduce it.
+- Don't add a Claude-only transform to `claude-desktop.mjs` if it would help DeepSeek too.
+- Don't commit logs, sessions, logins or keys (`.gitignore`; scan new folders with
+  `bridge\_audit_secret_scan.mjs`).
+- Don't leave proven work uncommitted. When the owner reverts a message, Cursor restores every
+  file that chat ever edited to its checkpoint: another agent's uncommitted edits to those
+  files are erased (§88: a patch vanished while the slot kept running it from memory). Commit
+  at each proven step; after any revert, `git status` and `git diff` before continuing.
+- Don't edit `bridge/routing.mjs` with the editor tools: they misread its encoding and rewrite
+  every non-ASCII character in the file. Use a node replacement script and check the bytes.
+
+## Where the evidence is
+
+- `bridge/flash-slot.log`: provider host startup, transport errors, reopen/replay decisions.
+- `bridge/claude-wire.log`: every Anthropic request (cache markers, usage, rate-limit meter).
+- `bridge/flash-supervisor.log`: supervisor restarts, host adoption and health.
+- `bridge/_reload_slot_now.log`: the last reload's preflight, idle wait and outcome.

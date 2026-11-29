@@ -1,0 +1,22 @@
+---
+description: Walk the whole customer order before shipping one more fix. A repeated dig is not a license for a single pass.
+alwaysApply: true
+---
+
+# Full picture, not another pass
+
+Owner, 2026-10-25: light changes in passes miss the full picture, and a repeating prompt was making the work complacent. Read and follow `C:\Users\armad\.cursor\skills\stay-on-point\SKILL.md` before choosing the next edit.
+
+A turn that only patches the last function you touched is incomplete. Before editing, write one line for every hop below. Mark each Open (fix it this turn), Closed (name the proof), or Left (why leaving it cannot lose, double, or stick an order). "The owner will ask again" is not a Left reason.
+
+1. Cursor sends the order again (new text, dropped reply, tool result, different message).
+2. A second cook starts while the first is still going.
+3. The worker dies, compacts, or keeps a queued instruction after a different message.
+4. A tool call is handed off twice, or a tool delivery starts a second cook.
+5. A Claude reply lands on the wrong website conversation, or one chat erases another's place.
+6. Switching accounts rewrites the shared login file and drops DeepSeek.
+7. The switch the customer sees lags, or a second control appears.
+
+Research the open hops before editing. Prove each change. Restart the slot only after those proofs, and only by `flash.ps1 restart-slot`. Record the whole map in `docs/CHANGES.md`, including Closed and Left.
+
+Do not treat a closed reply socket as Stop. Do not change the DeepSeek model id or the stable prompt prefix. Do not taskkill Cursor.

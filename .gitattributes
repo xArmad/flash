@@ -1,1 +1,14 @@
-* -text
+# s74d: every text file is LF in the repository and in the working tree. A
+# tool that rewrites files with CRLF (seen 2026-11-07: 14 files changed only
+# in line endings) no longer shows up as a change.
+* text=auto eol=lf
+# cmd.exe misreads labels in LF batch files.
+*.cmd text eol=crlf
+*.bat text eol=crlf
+*.png binary
+*.jpg binary
+*.ico binary
+*.vsix binary
+*.node binary
+*.exe binary
+*.dll binary

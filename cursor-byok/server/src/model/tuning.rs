@@ -173,7 +173,76 @@ pub fn for_model(model: &ModelConfig) -> ModelTuning {
 
 #[cfg(test)]
 mod tests {
-    use super::is_free_model;
+    use super::{for_model, is_free_model};
+    use crate::model::{ModelConfig, ModelType};
+    use serde_json::json;
+
+    fn google_row(model_id: &str) -> ModelConfig {
+        ModelConfig {
+            model_hash: format!("hash-{model_id}"),
+            sort_order: 1,
+            display_name: model_id.into(),
+            group_name: Some("Google AI Pro".into()),
+            hidden: false,
+            model_type: ModelType::OpenAi,
+            base_url: "http://127.0.0.1:8772".into(),
+            use_full_url: false,
+            api_key: "local-google-transport".into(),
+            tooltip_data: String::new(),
+            model_id: model_id.into(),
+            reasoning_effort: None,
+            openai_endpoint: "/v1/chat/completions".into(),
+            openai_extra_params_enabled: false,
+            openai_extra_params: json!({}),
+            custom_headers_enabled: false,
+            custom_headers: json!({}),
+            anthropic_extra_params_enabled: false,
+            anthropic_extra_params: json!({}),
+            context_window_tokens: Some(1_048_576),
+            max_completion_tokens: None,
+            anthropic_max_tokens: None,
+            anthropic_thinking_effort: None,
+            thinking_budget_tokens: None,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        }
+    }
+
+    /// The live Google rows (2026-11-29) and the levels the gateway accepted for
+    /// each, measured 2026-11-25: Neon and Hydrogen take xHigh; Carbon, Argon,
+    /// Hydrogen Sonar and every Flash model answered 400 for it. None has Off.
+    #[test]
+    fn google_rows_offer_only_their_measured_levels() {
+        let with_xhigh = ["gemini-4-neon", "gemini-4-hydrogen"];
+        let without_xhigh = [
+            "gemini-4-carbon",
+            "gemini-4-argon",
+            "gemini-4-hydrogen-sonar",
+            "gemini-3.8-flash",
+            "gemini-3.5-flash-lite",
+            "gemini-3-flash",
+            "gemini-3.1-flash-lite",
+            "gemini-2.5-flash",
+        ];
+        let ids = |model_id: &str| -> Vec<String> {
+            for_model(&google_row(model_id))
+                .efforts
+                .iter()
+                .map(|(id, _)| id.to_string())
+                .collect()
+        };
+        for model_id in with_xhigh {
+            assert_eq!(ids(model_id), ["low", "medium", "high", "xhigh"], "{model_id}");
+        }
+        for model_id in without_xhigh {
+            assert_eq!(ids(model_id), ["low", "medium", "high"], "{model_id}");
+        }
+        for model_id in with_xhigh.iter().chain(without_xhigh.iter()) {
+            let tuning = for_model(&google_row(model_id));
+            assert!(!tuning.efforts.iter().any(|(id, _)| *id == "off"), "{model_id} offers Off");
+            assert_eq!(tuning.default_effort, "high", "{model_id}");
+        }
+    }
 
     #[test]
     fn free_is_the_model_identity_the_paid_meter_must_skip() {

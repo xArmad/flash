@@ -254,6 +254,7 @@ export function startEngineWatchdog({
   stopWaitMs = 2000,
   graceMs = 0,
   autostart = true,
+  deathCheckMs = 500,
 }) {
   const startedAt = Date.now();
   let failures = 0;
@@ -265,6 +266,7 @@ export function startEngineWatchdog({
   let gaveUp = false;
   let reportedDead = false;
   let timer = null;
+  let deathTimer = null;
 
   /** The death, exactly once, and only while this watchdog is supposed to act. */
   function reportDead(reason) {
@@ -367,6 +369,24 @@ export function startEngineWatchdog({
   if (autostart) {
     timer = setInterval(() => { void tick(); }, intervalMs);
     timer.unref?.();
+    // A dead pid is cheap to see, and Cursor's own retry gives up ~4 s after a
+    // dropped stream (measured 2026-11-29 10:54Z: retries at +0.2 s and +4.4 s,
+    // then "Agent stopped retrying"). Waiting for the 5 s probe tick to notice
+    // a crash put the respawn after that window, so the death alone is checked
+    // every `deathCheckMs`; the HTTP probe keeps its own slower cadence.
+    if (deathCheckMs > 0 && deathCheckMs < intervalMs) {
+      deathTimer = setInterval(() => {
+        if (halted || reportedDead || !shouldRun()) return;
+        if (!isAlive()) {
+          reportDead(
+            stopRequested
+              ? `engine pid ${pid} is gone ${Date.now() - stopAt}ms after the wedge stop; reporting the death so it is respawned`
+              : `engine pid ${pid} is gone; reporting the death so it is respawned`,
+          );
+        }
+      }, deathCheckMs);
+      deathTimer.unref?.();
+    }
   }
 
   return {
@@ -375,6 +395,8 @@ export function startEngineWatchdog({
       halted = true;
       if (timer) clearInterval(timer);
       timer = null;
+      if (deathTimer) clearInterval(deathTimer);
+      deathTimer = null;
     },
     state: () => ({ failures, running, halted, stopRequested, escalated, gaveUp, reportedDead }),
   };

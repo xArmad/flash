@@ -16,16 +16,21 @@ import net from "node:net";
 export const LOCK_PORT = Number(process.env.FLASH_SUPERVISOR_LOCK_PORT || 8779);
 const BANNER = "flash-supervisor";
 
-// Child restarts: 2 s, 4 s, 8 s ... capped at 60 s. A child that stayed up for
-// STABLE_MS resets the count, so one crash after a long healthy run still
-// comes back in 2 s.
+// Child restarts: the first one is immediate, then 2 s, 4 s, 8 s ... capped at
+// 60 s. A child that stayed up for STABLE_MS resets the count, so one crash
+// after a long healthy run comes back at once. Measured 2026-11-29 10:54Z:
+// Cursor retries a dropped stream at +0.2 s and +4.4 s and then stops ("Agent
+// stopped retrying"), so the old 2 s first delay plus the watch's detection
+// put every crash recovery outside that window. Repeated quick deaths still
+// back off, so a crash loop is damped.
 export const FIRST_DELAY_MS = 2000;
 export const MAX_DELAY_MS = 60000;
 export const STABLE_MS = 60000;
 
 export function restartDelay(attempt) {
   const n = Math.max(1, Math.floor(Number(attempt) || 1));
-  return Math.min(MAX_DELAY_MS, FIRST_DELAY_MS * 2 ** Math.min(n - 1, 16));
+  if (n === 1) return 0;
+  return Math.min(MAX_DELAY_MS, FIRST_DELAY_MS * 2 ** Math.min(n - 2, 16));
 }
 
 /** Next attempt number after a child exits having run for `uptimeMs`. */

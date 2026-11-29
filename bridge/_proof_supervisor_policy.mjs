@@ -20,12 +20,16 @@ function check(name, ok, detail = "") {
 }
 
 // 1. Backoff grows, caps, and resets after a stable run.
-check("first restart is 2 s", restartDelay(1) === FIRST_DELAY_MS, String(restartDelay(1)));
-check("second restart is 4 s", restartDelay(2) === 4000, String(restartDelay(2)));
+// Measured 2026-11-29 10:54Z: Cursor retries a dropped stream at +0.2 s and
+// +4.4 s, then stops. The first restart is immediate so a crash after a stable
+// run lands inside that window; repeated quick deaths still back off.
+check("first restart is immediate", restartDelay(1) === 0, String(restartDelay(1)));
+check("second restart is 2 s", restartDelay(2) === FIRST_DELAY_MS, String(restartDelay(2)));
+check("third restart is 4 s", restartDelay(3) === 4000, String(restartDelay(3)));
 check("delay caps at 60 s", restartDelay(50) === MAX_DELAY_MS, String(restartDelay(50)));
 check("quick crash counts up", nextAttempt(3, 1000) === 4);
 check("stable run resets the count", nextAttempt(7, STABLE_MS) === 1);
-check("bad input is attempt 1", restartDelay(undefined) === FIRST_DELAY_MS);
+check("bad input is attempt 1 (immediate)", restartDelay(undefined) === 0);
 
 // 2. First supervisor holds the lock; a second one sees it and must exit.
 const first = await acquireSupervisorLock(PORT, 111);

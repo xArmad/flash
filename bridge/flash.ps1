@@ -301,14 +301,15 @@ function Wait-PortsFree {
 }
 
 function Start-Supervisor {
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = "node"
-    $psi.Arguments = "`"$root\flash-supervisor.mjs`""
-    $psi.WorkingDirectory = $root
-    $psi.UseShellExecute = $false
-    $psi.CreateNoWindow = $true
+    # The supervisor outlives this script. Launched with UseShellExecute=$false
+    # and no redirection it inherited this script's stdout/stderr handles, so a
+    # caller reading our output until EOF never saw it end: on 2026-11-29 the
+    # restart-supervisor verb did its work (the new supervisor adopted the
+    # engine and slot in under a second) and its caller still waited forever.
+    # Start-Process starts it without handing over our std handles.
     $env:NODE_PATH = Join-Path $env:APPDATA "npm\node_modules"
-    return [System.Diagnostics.Process]::Start($psi).Id
+    $p = Start-Process -FilePath "node" -ArgumentList "`"$root\flash-supervisor.mjs`"" -WorkingDirectory $root -WindowStyle Hidden -PassThru
+    return $p.Id
 }
 
 function Wait-Ready {

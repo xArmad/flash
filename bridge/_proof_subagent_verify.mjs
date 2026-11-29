@@ -1,4 +1,5 @@
 /**
+ * @proof-kind state (case B cites real files of this machine's Cursor install)
  * §38 2026-10-30 — proof: subagent-verify correctly distinguishes
  *   (A) a mostly-hallucinated subagent report → "reject"
  *   (B) a mostly-real subagent report         → "trust"

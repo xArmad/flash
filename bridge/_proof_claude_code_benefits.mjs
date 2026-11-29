@@ -13,9 +13,10 @@
  * header set is inspected via a fetch stub so no network traffic leaves.
  */
 import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 
-const SRC = "c:\\Users\\armad\\Documents\\reversecursor\\bridge\\claude-desktop.mjs";
+const SRC = fileURLToPath(new URL("./claude-desktop.mjs", import.meta.url));
 const text = readFileSync(SRC, "utf8");
 
 // Parse CLAUDE_CODE_BETAS from source (safer than importing — the module

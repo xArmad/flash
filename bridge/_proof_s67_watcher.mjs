@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 /**
+ * @proof-kind state (patches the installed Cursor bundle and needs its pre-patch backup)
  * §67b proof — the watcher re-applies the patch after a simulated Cursor
  * update, and refuses to start a second time.
  *

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 /**
+ * @proof-kind state (reads the installed Cursor binaries and their js-yaml)
  * §67 proof — Cursor 3.30.8's skill-description cap is 1536 (not 1024) and
  * the patch replaces that four-byte literal with 9e15 while keeping the
  * surrounding bytes identical.

@@ -9,7 +9,7 @@
  * that fits the context budget, drops the old retries, retains the current
  * user turn, and never leaves an orphaned tool result at the cut boundary.
  *
- * @proof-kind offline
+ * @proof-kind state (needs the engine's cargo registry already fetched (cargo --offline))
  * @proof-timeout 180000
  */
 import { spawnSync } from "node:child_process";

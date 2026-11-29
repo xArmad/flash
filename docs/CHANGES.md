@@ -13,6 +13,8 @@
 
 **Proof.** Clean mirror (git archive of HEAD + engine, fresh `git init`, no logs/sessions/Google client): 81/81 offline with s179 skipped. This machine: 81/82, the red is s179. Google proof passes with and without the local client file.
 
+**GitHub's own run (46260383527) found five more** that passed on a clean copy here but not on a machine without Cursor: `_proof_claude_code_benefits` read claude-desktop.mjs from the owner's absolute path (now relative to itself); `s140` needs the engine's cargo registry already fetched, `s67_skill_desc_cap` / `s67_watcher` read and patch the installed Cursor, `subagent_verify` cites real files of this machine's Cursor install: those four are now `@proof-kind state` (their verdict is about this computer), still run with `--all`. Re-run on the mirror with LOCALAPPDATA, USERPROFILE and CARGO_HOME pointed at empty folders: 77/77.
+
 ## 2026-11-29 - 201: an engine swap or crash costs ~1 s, refusals are visible, and Google rows offer only real levels
 
 **Request.** Owner: why does a swap kill a chat, why wait two minutes, why not switch the connection; then "do it all" and "test/measure whatever you need, don't leave any holes". Also: a refused request showed "Server error - failed 4 times" and hid the thinking that had streamed.

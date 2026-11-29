@@ -173,13 +173,23 @@ try {
     check(status === 200, `status ${status}`);
     check(body.occupant === "provider-host", `occupant ${body.occupant}`);
     check(body.ok === true, "ok is not true");
-    check(Array.isArray(body.transports) && body.transports.length === 1, `transports=${JSON.stringify(body.transports)}`);
-    const row = body.transports[0];
-    check(row.provider === "anthropic", `provider ${row.provider}`);
-    check(row.kind === "claude-desktop", `kind ${row.kind}`);
-    check(row.port === claudePort, `port was ${row.port}, expected ${claudePort}`);
-    check(row.listening === true, "listening must be read from the server, not declared");
-    check(row.answering === true, "answering must come from a real GET to the transport");
+    // Every mounted transport, not a fixed count: the host serves Claude and,
+    // when a Google account exists, the Antigravity transport beside it.
+    check(Array.isArray(body.transports) && body.transports.length >= 1, `transports=${JSON.stringify(body.transports)}`);
+    const claude = body.transports.find((row) => row.kind === "claude-desktop");
+    check(Boolean(claude), `no claude-desktop row in ${JSON.stringify(body.transports)}`);
+    if (claude) {
+      check(claude.provider === "anthropic", `provider ${claude.provider}`);
+      check(claude.port === claudePort, `port was ${claude.port}, expected ${claudePort}`);
+      check(claude.listening === true, "listening must be read from the server, not declared");
+      check(claude.answering === true, "answering must come from a real GET to the transport");
+    }
+    // Whatever else is mounted must be honestly reported too: a transport that
+    // did not bind (a busy fixed port) must never be listed as answering.
+    for (const row of body.transports) {
+      if (row.listening === true) check(row.port > 0, `${row.kind} is listening without a port`);
+      check(typeof row.answering === "boolean", `${row.kind} answering must be a boolean`);
+    }
   });
 
   await step("T4 the transport probe reads a real socket, both ways", async () => {

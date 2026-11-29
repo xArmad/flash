@@ -150,7 +150,19 @@ export function startProviderHost({
   // machine that never signed a Google account starts nothing extra.
   const googleEnabled = process.env.FLASH_GOOGLE_TRANSPORT !== "0";
   if (googleEnabled) {
+    // A transport binds a fixed port in production so the model rows can point
+    // at it. A second host (a proof, or a live one already running) must still
+    // start, so a busy port falls back to an ephemeral one instead of leaving
+    // the transport dead: the T1 proof caught exactly that (2026-11-25).
     const googleServer = startGoogleTransport(googlePort, {});
+    googleServer.once("error", (error) => {
+      if (error?.code === "EADDRINUSE" && Number(googlePort) !== 0) {
+        logLine(`google transport port ${googlePort} is taken; mounting on a free port`);
+        googleServer.listen(0, "127.0.0.1");
+      } else {
+        logLine(`google transport failed to start: ${error?.message || error}`);
+      }
+    });
     trackServer(googleServer, {
       provider: "google",
       registry,

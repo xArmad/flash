@@ -421,9 +421,8 @@ export async function switchGoAfterLimit() {
   const before = readJson(ACTIVE, {}).id || "";
   const mode = routingMode("go");
   if (mode === "off") return "";
-  // ?78b: never onto an account that is cooling itself (pickAccount falls
-  // back to every enabled row when all are full; a failover onto one of
-  // those only repeats the failed request).
+  // ?78b: never onto an account that is cooling itself (a failover onto a
+  // full row only repeats the failed request; pickAccount returns no row then).
   const picked = nextAccountAfterLimit(listGoAccounts(), mode, before);
   if (!picked || picked.id === before) return "";
   await useGoAccount(picked.id);

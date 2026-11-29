@@ -2602,7 +2602,7 @@ export function startClaudeTransport(port = 8771, { background = !SANDBOXED } = 
             true,
             error?.servedAccountId,
             limitResetAt(message, error?.headers || null, error?.resetsAt || ""),
-            { reason: isUnfundedKey(message) ? "unfunded" : "", model: String(body?.model || "") },
+            { reason: isUnfundedKey(message) ? "unfunded" : "", model: String(body?.model || ""), claim: String(error?.headers?.get?.("anthropic-ratelimit-unified-representative-claim") || "") },
           );
           if (pinned.moved && moves < MAX_ACCOUNT_MOVES) {
             moves += 1;

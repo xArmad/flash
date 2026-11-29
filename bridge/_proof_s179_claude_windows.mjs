@@ -187,6 +187,10 @@ check("P6 a weekly refusal marks the weekly window (not a fake 5-hour 100), with
   const weekReset = iso(Date.now() + 2 * DAY);
   const pinned = accountsMod.pinAndLoadClaude("p6", true, "chatweek", weekReset, { model: "claude-opus-5-5" });
   assert.ok(pinned && typeof pinned.then === "function", "pinAndLoadClaude is async");
+  // This call only proves the shape. It moves to the next row with room, whose
+  // placeholder login cannot be decrypted in the sandbox; the awaited calls
+  // below are the ones whose results are checked.
+  pinned.catch(() => {});
 });
 
 // pinAndLoadClaude is async; the remaining store cases run inside one try
@@ -234,8 +238,13 @@ try {
   });
 
   // ---- a refusal that only names a reset in its headers -------------------
+  // chatfable is Fable-dry only, so an Opus move would now (correctly) land on
+  // it; its sandbox login is a placeholder that cannot be decrypted, so it
+  // sits this case out and the move goes to an API key row.
+  accountsMod.setClaudeEnabled("chatfable", false);
   writeMetaFile("chatweek", { id: "chatweek", label: "Weekly dry", rank: 1, enabled: true, usage: { fiveHour: 4, week: 5 } });
-  const headerWeekReset = Date.now() + 3 * DAY;
+  // A reset header carries whole epoch seconds, so the instant is on a second.
+  const headerWeekReset = Math.floor((Date.now() + 3 * DAY) / 1000) * 1000;
   const headerIso = iso(headerWeekReset);
   const headers = new Map([
     ["anthropic-ratelimit-unified-representative-claim", "seven_day"],
@@ -257,12 +266,14 @@ try {
   });
 
   // ---- the monthly API spend cap names its window -------------------------
-  const spendText = "You have reached your specified API usage limits. You will regain access on 2026-12-01 at 00:00 UTC.";
+  // A resume date a month out, so "in N days" holds whatever day this runs.
+  const resumeDay = new Date(Date.now() + 30 * DAY).toISOString().slice(0, 10);
+  const spendText = `You have reached your specified API usage limits. You will regain access on ${resumeDay} at 00:00 UTC.`;
   const spendReset = routing.limitResetAt(spendText, null, "");
   const pinned11 = { failed: { id: rowB.id, label: "API B", kind: "api", usage: null, exhaustedUntil: spendReset, exhaustedScope: "" }, others: 1, othersWithRoom: 0, mode: "order" };
   const notice11 = accountsMod.claudeLimitNotice(new Error(`Claude Messages API refused (400): ${spendText}`), pinned11, { model: "claude-sonnet-5-5" });
   check("P11 the Console spend cap reads as a monthly window with its own resume date", () => {
-    assert.equal(spendReset, "2026-12-01T00:00:00.000Z");
+    assert.equal(spendReset, `${resumeDay}T00:00:00.000Z`);
     assert.match(notice11, /hit its monthly usage limit \(quota exceeded; resets at .+, in \d+ days\)/);
   });
 

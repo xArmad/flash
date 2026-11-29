@@ -1,5 +1,19 @@
 # Changes
 
+## 2026-11-29 - 202: an account cools until the window that refused it resets (§179 built)
+
+**Request.** Owner: "Are you done? if not finish everything." The one open item was §179, the owner's rule from 2026-11-18: *"if you already know the limits are exhausted and you know when it'll be back, why would you keep retrying"* - for every Claude and Go account, any count.
+
+**Before.** `cooldownUntil` knew only the 5-hour window: a weekly-dry account cooled 15 minutes (or to its 5-hour reset) and was retried all week. A weekly refusal wrote a fake 5-hour 100. `tightest` ignored the Fable window, so a Fable-dry account was picked for Fable. The unified 7-day reset header was ignored. A 100 whose reset had passed still read as full. When every account was full, `pickAccount` still returned one, spending a request on a known-out account.
+
+**What changed.**
+- `routing.mjs`: one `WINDOWS` table (5-hour, rolling, weekly, monthly, Fable scoped to Fable models) that every rule reads. `tightest`, `effectiveUsed`, `cooling`, `pickAccount`, `nextAccountAfterLimit`, `otherAccounts` take `{ model, now }`. New `exhaustedWindow` (the full window with the latest reset). `cooldownUntil` cools to that window's reset, however far. A 100 past its reset is unmeasured, so the row is eligible again with no probe. `pickAccount` returns null when every row is full for the model. `limitResetAt` uses the representative claim's own reset header (seven_day -> 7d reset).
+- `claude-accounts.mjs`: `markExhausted` marks the window that refused (claim header, Fable model, else the exhausted window) with `markedFullWindow`; a Fable mark is scoped (`exhaustedScope: "fable"`) and benches the account only for Fable. `currentUsage` / `mergeUsage` follow the marked window instead of a hard-coded 5-hour. The limit sentence names the window (weekly, monthly, Fable). Moves and counts are model-aware.
+- `claude-desktop.mjs`: the refusal's claim header travels into the mark.
+- The release workflow no longer skips s179.
+
+**Proof.** `_proof_s179_claude_windows` 13/13; on the old routing/account code it is 3/13 (stash test). Proof fixes: the shape-only P6 call is awaited-safe, the P10 reset is whole seconds (headers carry epoch seconds), the P11 resume date is a month out (a fixed date drifted to "29 h"), chatfable sits out P10 (Fable-dry only, so Opus correctly lands on it; its sandbox login is a placeholder). Offline suite 78/78. State proofs routing, s74d (4), s78/s78b green. Undefined names 0. Reload preflight ok.
+
 ## 2026-11-29 - 201: every release on GitHub passes the full offline suite
 
 **Request.** Owner: "Are you done? if not finish everything."

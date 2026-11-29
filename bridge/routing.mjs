@@ -2,18 +2,65 @@
  * Which saved account answers next.
  *
  * off: the account that was selected.
- * order: the next enabled account in rank order that is under 100%.
+ * order: the next enabled account in rank order that has room.
  * smart: the enabled account with the most room left. Rank breaks ties.
  * A missing percentage is treated as unknown, and an unknown account is
  * used only after the ones we could measure.
+ *
+ * §179: every usage window is one row of WINDOWS, and every rule below reads
+ * that table: an exhausted window holds the account until ITS reset (5-hour,
+ * weekly, monthly, Fable), a 100 % whose reset has passed is no longer a
+ * measurement, and a scoped window (Fable) counts only for its own model.
  */
-export function tightest(usage) {
+export const WINDOWS = Object.freeze([
+  { key: "fiveHour", reset: "fiveHourResetsAt" },
+  { key: "rolling", reset: "rollingResetsAt" },
+  { key: "week", reset: "weekResetsAt" },
+  { key: "month", reset: "monthResetsAt" },
+  { key: "fable", reset: "fableResetsAt", scope: /fable/i },
+]);
+
+export const WINDOW_LABELS = Object.freeze({ fiveHour: "5-hour", rolling: "5-hour", week: "weekly", month: "monthly", fable: "Fable" });
+
+/** The windows that can refuse a turn on `model` (a scoped one only for its model). */
+function windowsFor(model = "") {
+  return WINDOWS.filter((w) => !w.scope || w.scope.test(String(model || "")));
+}
+
+/** One window's reading now: null when unmeasured, or a 100 whose reset has already passed. */
+function reading(usage, w, now) {
+  const value = Number(usage?.[w.key]);
+  if (usage?.[w.key] === null || usage?.[w.key] === undefined || !Number.isFinite(value)) return null;
+  if (value >= 100) {
+    const reset = Date.parse(String(usage?.[w.reset] || ""));
+    if (Number.isFinite(reset) && reset <= now) return null;
+  }
+  return value;
+}
+
+export function tightest(usage, { model = "", now = Date.now() } = {}) {
   if (!usage || typeof usage !== "object") return null;
-  const numbers = ["fiveHour", "week", "rolling", "month"]
-    .map((key) => Number(usage[key]))
-    .filter((value) => Number.isFinite(value));
+  const numbers = windowsFor(model).map((w) => reading(usage, w, now)).filter((value) => value !== null);
   if (!numbers.length) return null;
   return Math.max(...numbers);
+}
+
+/**
+ * §179: the window that is holding the account (at 100 % with its reset still
+ * ahead, or no reset named), the one with the LATEST reset when several are:
+ * that is when the account can really answer again. "" when none is.
+ */
+export function exhaustedWindow(usage, { model = "", now = Date.now() } = {}) {
+  let best = "";
+  let bestReset = -Infinity;
+  for (const w of windowsFor(model)) {
+    const value = reading(usage, w, now);
+    if (value === null || value < 100) continue;
+    const reset = Date.parse(String(usage?.[w.reset] || ""));
+    const at = Number.isFinite(reset) ? reset : Infinity;
+    if (at > bestReset) { best = w.key; bestReset = at; }
+  }
+  return best;
 }
 
 function byRank(a, b) {
@@ -26,29 +73,49 @@ function byRank(a, b) {
  * to overwrite the synthetic 100 % a minute later with the endpoint's lagging
  * percent, routing picked the full account again, it failed again, and two
  * accounts alternated every cycle. A poll never clears an unexpired mark.
+ * §179: a scoped mark (`exhaustedScope: "fable"`) benches the account only
+ * for that model; Opus keeps using it.
  */
-export function cooling(row, now = Date.now()) {
+export function cooling(row, now = Date.now(), { model = "" } = {}) {
   const until = Date.parse(String(row?.exhaustedUntil || ""));
-  return Number.isFinite(until) && until > now;
+  if (!Number.isFinite(until) || until <= now) return false;
+  const scope = String(row?.exhaustedScope || "");
+  if (!scope) return true;
+  const w = WINDOWS.find((x) => x.key === scope);
+  return w?.scope ? w.scope.test(String(model || "")) : true;
 }
 
 /** §74d: the percent routing uses: 100 while cooling, else the tightest window. */
-export function effectiveUsed(row, now = Date.now()) {
-  return cooling(row, now) ? 100 : tightest(row?.usage);
+export function effectiveUsed(row, now = Date.now(), { model = "" } = {}) {
+  return cooling(row, now, { model }) ? 100 : tightest(row?.usage, { model, now });
 }
 
 /**
- * §74d: how long a limited account cools: until its 5-hour window resets when
- * that is known and within 5 h, else 15 minutes (then the next real request
- * decides again).
+ * How long a limited account cools. §179: until the reset of the window that
+ * is exhausted (the latest one when several are), however far away; else, as
+ * §74d did, until the 5-hour reset when it is known and within 5 h; else 15
+ * minutes (then the next real request decides again).
  */
-export function cooldownUntil(usage, now = Date.now()) {
+export function cooldownUntil(usage, now = Date.now(), { model = "" } = {}) {
+  const held = exhaustedWindow(usage, { model, now });
+  if (held) {
+    const w = WINDOWS.find((x) => x.key === held);
+    const reset = Date.parse(String(usage?.[w.reset] || ""));
+    if (Number.isFinite(reset) && reset > now) return new Date(reset).toISOString();
+  }
   const reset = Date.parse(String(usage?.fiveHourResetsAt || usage?.rollingResetsAt || ""));
   const until = Number.isFinite(reset) && reset > now && reset - now <= 5 * 60 * 60 * 1000 ? reset : now + 15 * 60 * 1000;
   return new Date(until).toISOString();
 }
 
-export function pickAccount(rows, mode) {
+/**
+ * §179: `model` decides which windows count (Fable's only for Fable) and `now`
+ * which marks and resets have passed. When every enabled row is known to be
+ * full for this model, nothing is picked: the caller keeps the account it has
+ * and the refusal says when one returns, instead of spending a request on an
+ * account already known to be out.
+ */
+export function pickAccount(rows, mode, { model = "", now = Date.now() } = {}) {
   const ranked = [...(rows || [])].filter((row) => row).sort(byRank);
   if (!ranked.length) return null;
   if (!mode || mode === "off") return ranked.find((row) => row.selected) || ranked[0];
@@ -56,16 +123,16 @@ export function pickAccount(rows, mode) {
   // filter used to exist only at the Claude call site).
   const enabled = ranked.filter((row) => row.enabled !== false && row.signedOut !== true);
   if (!enabled.length) return null;
-  const now = Date.now();
-  const open = enabled.filter((row) => {
-    const used = effectiveUsed(row, now);
-    return used === null || used < 100;
+  const used = (row) => effectiveUsed(row, now, { model });
+  const pool = enabled.filter((row) => {
+    const value = used(row);
+    return value === null || value < 100;
   });
-  const pool = open.length ? open : enabled;
+  if (!pool.length) return null;
   if (mode === "smart") {
     return [...pool].sort((a, b) => {
-      const left = effectiveUsed(a, now);
-      const right = effectiveUsed(b, now);
+      const left = used(a);
+      const right = used(b);
       if (left === null && right === null) return byRank(a, b);
       if (left === null) return 1;
       if (right === null) return -1;
@@ -118,12 +185,12 @@ export function limitHit(status, text) {
  * repeats the failed request: live 2026-11-08 11:52Z the one Claude account
  * was retried 4 times (API + website each) before the customer saw anything.
  */
-export function nextAccountAfterLimit(rows, mode, failedId, now = Date.now()) {
+export function nextAccountAfterLimit(rows, mode, failedId, now = Date.now(), { model = "" } = {}) {
   if (!mode || mode === "off") return null;
-  const picked = pickAccount((rows || []).filter((row) => row && row.id !== failedId), mode);
+  const picked = pickAccount((rows || []).filter((row) => row && row.id !== failedId), mode, { model, now });
   if (!picked || picked.id === failedId) return null;
-  const used = effectiveUsed(picked, now);
-  if (cooling(picked, now) || (used !== null && used >= 100)) return null;
+  const used = effectiveUsed(picked, now, { model });
+  if (cooling(picked, now, { model }) || (used !== null && used >= 100)) return null;
   return picked;
 }
 
@@ -146,6 +213,12 @@ export function limitResetAt(text, headers = null, fallbackIso = "", now = Date.
     const ms = n > 1e12 ? n : n * 1000;
     return ms > now - 60_000 ? new Date(ms).toISOString() : "";
   };
+  // §179: the representative claim names the window that refused; its own
+  // reset is the answer (a weekly refusal used to cool to the 5-hour reset).
+  const claim = get("anthropic-ratelimit-unified-representative-claim");
+  const claimed = /seven_day/.test(claim) ? epoch(get("anthropic-ratelimit-unified-7d-reset"))
+    : /five_hour/.test(claim) ? epoch(get("anthropic-ratelimit-unified-5h-reset")) : "";
+  if (claimed) return claimed;
   const fromHeader = epoch(get("anthropic-ratelimit-unified-5h-reset")) || epoch(get("anthropic-ratelimit-unified-reset"));
   if (fromHeader) return fromHeader;
   const after = Number(get("retry-after"));
@@ -184,11 +257,12 @@ export function limitResetAt(text, headers = null, fallbackIso = "", now = Date.
  * what blocked the request and must not be used just because it is nearer.
  */
 export function limitResetAtForModel(text, headers = null, fallbackIso = "", { model = "", usage = null, now = Date.now() } = {}) {
-  const fableReset = /fable/i.test(String(model)) && Number(usage?.fable) >= 100
-    ? String(usage?.fableResetsAt || "")
-    : "";
-  const fableAt = Date.parse(fableReset);
-  if (Number.isFinite(fableAt) && fableAt > now) return new Date(fableAt).toISOString();
+  // §179: a scoped window that is full for this model holds the account until its own reset
+  const held = /fable/i.test(String(model)) ? exhaustedWindow(usage, { model, now }) : "";
+  if (held === "fable") {
+    const fableAt = Date.parse(String(usage?.fableResetsAt || ""));
+    if (Number.isFinite(fableAt) && fableAt > now) return new Date(fableAt).toISOString();
+  }
   return limitResetAt(text, headers, fallbackIso, now);
 }
 
@@ -250,10 +324,10 @@ export function limitNotice({ provider, label, resetsAt, scope = "", others = 0,
 }
 
 /** §78b: the other saved rows a notice counts: enabled, signed in, and (withRoom) not full. */
-export function otherAccounts(rows, failedId, now = Date.now()) {
+export function otherAccounts(rows, failedId, now = Date.now(), { model = "" } = {}) {
   const others = (rows || []).filter((row) => row && row.id !== failedId && row.enabled !== false && row.signedOut !== true);
   const withRoom = others.filter((row) => {
-    const used = effectiveUsed(row, now);
+    const used = effectiveUsed(row, now, { model });
     return used === null || used < 100;
   });
   return { others: others.length, othersWithRoom: withRoom.length };

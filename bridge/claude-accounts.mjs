@@ -34,7 +34,7 @@ import {
   snapshotLiveCookies,
 } from "./claude-desktop.mjs";
 import { findSavedAccount, loginStatus, startSignIn } from "./claude-login.mjs";
-import { cooldownUntil, effectiveUsed, isUnfundedKey, limitHit, limitNotice, limitResetAtForModel, nextAccountAfterLimit, otherAccounts, pickAccount, tightest } from "./routing.mjs";
+import { WINDOW_LABELS, cooldownUntil, effectiveUsed, exhaustedWindow, isUnfundedKey, limitHit, limitNotice, limitResetAtForModel, nextAccountAfterLimit, otherAccounts, pickAccount, tightest } from "./routing.mjs";
 import { writeJsonFile } from "./atomic-json.mjs";
 import { clearSecretCache, protectText, unprotectTextAsync } from "./claude-secret.mjs";
 import { accountDir, isAccountId } from "./account-ids.mjs";
@@ -102,6 +102,8 @@ function publicAccount(meta) {
     // §74d: set when a turn on this account hit its limit; routing skips it
     // until then even if a usage poll reads lower (routing.mjs cooling).
     exhaustedUntil: meta.exhaustedUntil || null,
+    // §179: a scoped mark ("fable") benches the row for that model only
+    exhaustedScope: typeof meta.exhaustedScope === "string" && meta.exhaustedScope ? meta.exhaustedScope : null,
     // §88: why an API key is benched ("unfunded" = Anthropic said out of
     // credit; it is re-checked every few minutes until it serves again)
     limitReason: accountKind(meta) === "api" && typeof meta.limitReason === "string" ? meta.limitReason : null,
@@ -913,7 +915,13 @@ export function mergeUsage(prior, next) {
   }
   // §88: an event that brought no 5-hour figure leaves the mark's synthetic
   // 100 in place, so its tag stays with it; a measured figure replaces both.
-  if (incoming.fiveHour == null && base.markedFullUntil) usage.markedFullUntil = base.markedFullUntil;
+  const marked = base.markedFullWindow || "fiveHour";
+  if (base.markedFullUntil && incoming[marked] == null) {
+    usage.markedFullUntil = base.markedFullUntil;
+    if (base.markedFullWindow) usage.markedFullWindow = base.markedFullWindow;
+    // a window mergeUsage does not carry (month) is kept with the mark
+    if (usage[marked] == null && base[marked] != null) usage[marked] = base[marked];
+  }
   return usage.fiveHour == null && usage.week == null ? null : usage;
 }
 
@@ -951,28 +959,45 @@ export function limitFailure(message) {
  * every quarter hour. An API-key row has no subscription window, so it gets no
  * synthetic 100 % in `usage`; only `exhaustedUntil` (effectiveUsed reads it).
  */
+/**
+ * §179: which window refused, from the provider's own words first: the unified
+ * claim header ("seven_day" / "five_hour"), a Fable model against a full Fable
+ * window, then the window the usage already shows exhausted, else 5-hour.
+ */
+export function refusedWindow(usage, { model = "", claim = "", now = Date.now() } = {}) {
+  if (/seven_day/.test(String(claim))) return "week";
+  if (/five_hour/.test(String(claim))) return "fiveHour";
+  const held = exhaustedWindow(usage, { model, now });
+  if (held) return held;
+  return "fiveHour";
+}
+
 function markExhausted(id, resetsAt = "", why = null) {
   const reason = String(why?.reason || "");
   const model = String(why?.model || "");
   if (!id || id === "desktop") return;
   const meta = readJson(join(accountDir(accountPaths().dir, id), "meta.json"), null);
   const api = accountKind(meta) === "api";
-  const until = resetsAt || cooldownUntil(meta?.usage);
+  const until = resetsAt || cooldownUntil(meta?.usage, Date.now(), { model });
+  const windowKey = refusedWindow(meta?.usage, { model, claim: why?.claim || "" });
+  // a Fable refusal benches the row for Fable only; Opus keeps using it
+  const scope = windowKey === "fable" ? "fable" : null;
+  const resetKey = { fiveHour: "fiveHourResetsAt", week: "weekResetsAt", month: "monthResetsAt", fable: "fableResetsAt", rolling: "rollingResetsAt" }[windowKey];
+  const fullMark = (usage) => ({ ...(usage || {}), [windowKey]: 100, [resetKey]: until, markedFullUntil: until, markedFullWindow: windowKey });
   // §88: the 100 written here is the mark's, not a measurement, so it carries
   // the mark's end (`markedFullUntil`) and stops counting when the mark does
   // (currentUsage). Untagged, it outlived the cooldown until a usage poll
   // happened to return that window; with the poll failing, routing kept
   // reading the row as full and a later limit had "nowhere to move".
   if (!api) {
-    const usage = { ...(usageCache.get(id)?.usage || {}), fiveHour: 100, markedFullUntil: until };
-    usageCache.set(id, { at: Date.now(), usage });
+    usageCache.set(id, { at: Date.now(), usage: fullMark(usageCache.get(id)?.usage || meta?.usage) });
   }
   try {
     writeMeta(id, (row) => (accountKind(row) === "api"
       // §88: WHY a key is benched travels with the mark ("unfunded" is
       // re-checked by recheckUnfundedKeys; a rate limit just waits its reset)
-      ? { exhaustedUntil: until, limitReason: reason || null, limitModel: model || null, limitAt: new Date().toISOString() }
-      : { usage: { ...(row.usage || {}), fiveHour: 100, markedFullUntil: until }, exhaustedUntil: until }));
+      ? { exhaustedUntil: until, exhaustedScope: null, limitReason: reason || null, limitModel: model || null, limitAt: new Date().toISOString() }
+      : { usage: fullMark(row.usage), exhaustedUntil: until, exhaustedScope: scope, limitModel: model || null }));
   } catch { /* not a saved account */ }
 }
 
@@ -987,8 +1012,11 @@ export function currentUsage(usage, now = Date.now()) {
   const until = Date.parse(String(usage.markedFullUntil));
   if (Number.isFinite(until) && until > now) return usage;
   // absent, not null: routing's tightest() reads Number(null) as 0 %, and an
-  // unknown window must read as unknown
-  const { markedFullUntil, fiveHour, fiveHourExact, ...rest } = usage;
+  // unknown window must read as unknown. §179: the window the mark wrote.
+  const windowKey = usage.markedFullWindow || "fiveHour";
+  const { markedFullUntil, markedFullWindow, ...rest } = usage;
+  delete rest[windowKey];
+  delete rest[`${windowKey}Exact`];
   return rest;
 }
 
@@ -1082,7 +1110,8 @@ export async function pinAndLoadClaude(sessionId, failed = false, servedId = "",
   if (full === "desktop") desktopCoolUntil = Date.parse(String(resetsAt || "")) || Date.now() + 15 * 60 * 1000;
   const saved = overlayClaude(listSavedAccounts());
   const failedRow = full ? saved.find((row) => row.id === full) || null : null;
-  const counts = failed ? otherAccounts(saved, full) : { others: 0, othersWithRoom: 0 };
+  const model = String(why?.model || "");
+  const counts = failed ? otherAccounts(saved, full, Date.now(), { model }) : { others: 0, othersWithRoom: 0 };
   if (mode !== "off") {
     refreshClaudeSoon();
     // §68: a login Claude refuses (401/403) cannot serve a turn (pickAccount
@@ -1093,10 +1122,10 @@ export async function pinAndLoadClaude(sessionId, failed = false, servedId = "",
     if (failed) {
       // §78b: never onto a row that is cooling itself (live 11:52Z: one account,
       // four repeats); a failed turn with nowhere to go is reported, not retried.
-      const picked = nextAccountAfterLimit(rows, mode, full);
+      const picked = nextAccountAfterLimit(rows, mode, full, Date.now(), { model });
       if (picked && picked.id !== activeAccountId()) useAccount(picked.id, { by: "limit-move" });
     } else {
-      const picked = pickAccount(rows, mode);
+      const picked = pickAccount(rows, mode, { model });
       if (picked && picked.id !== activeAccountId()) useAccount(picked.id, { by: "routing" });
     }
   }
@@ -1129,13 +1158,21 @@ export function claudeLimitNotice(error, pinned, { model = "" } = {}) {
     ? String(row.label || row.displayName || row.email || row.id || "")
     : (activeAccountId() === "desktop" ? "Claude Desktop login" : "");
   const usage = row?.usage || null;
-  const fable = /fable/i.test(String(model)) && Number(usage?.fable) >= 100;
-  const resetsAt = limitResetAtForModel(error?.message, error?.headers || null, row?.exhaustedUntil || usage?.fiveHourResetsAt || "", { model, usage });
+  const message = String(error?.message || "");
+  // §179: the window that refused names the sentence. An API key's monthly
+  // Console cap says so in its text; a subscription row carries the window its
+  // mark wrote (markedFullWindow), else the one its usage shows exhausted.
+  const windowKey = /reached your (?:specified |workspace )?api usage limits/i.test(message)
+    ? "month"
+    : (usage?.markedFullWindow || exhaustedWindow(usage, { model }) || "");
+  const fallback = row?.exhaustedUntil || usage?.fiveHourResetsAt || "";
+  const resetsAt = limitResetAtForModel(message, error?.headers || null, fallback, { model, usage });
+  const scope = windowKey && windowKey !== "fiveHour" && windowKey !== "rolling" ? WINDOW_LABELS[windowKey] : "";
   return limitNotice({
     provider: "anthropic",
     label,
     resetsAt,
-    scope: fable ? "Fable" : "",
+    scope,
     others: Number(pinned?.others) || 0,
     othersWithRoom: Number(pinned?.othersWithRoom) || 0,
     mode: pinned?.mode || routingStatus().claude,

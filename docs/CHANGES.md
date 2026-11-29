@@ -1,5 +1,33 @@
 # Changes
 
+## 2026-11-29 - 201: an engine swap or crash costs ~1 s, refusals are visible, and Google rows offer only real levels
+
+**Request.** Owner: why does a swap kill a chat, why wait two minutes, why not switch the connection; then "do it all" and "test/measure whatever you need, don't leave any holes". Also: a refused request showed "Server error - failed 4 times" and hid the thinking that had streamed.
+
+**Measured first.** Swap of 06:13:41Z: Cursor saw the dropped stream in 16 ms (ECONNRESET), so the connection was never the problem. The 9.4 s outage was the supervisor: its engine watch polls every 5 s (+4.1 s), then a 2 s crash backoff, then spawn (+6.4 s); the engine itself listens 0.25 s after it starts. Cursor resumes a turn that sat between two model calls from its own checkpoint (decision=RETRY, "Resuming from checkpoint").
+
+**What changed.**
+- Swap starts the new engine itself 0.35 s after stopping the old one, and writes `bridge/engine-handoff.json {pid, until}` (60 s expiry); the supervisor's respawn adopts that pid instead of spawning a duplicate (bridge bf66647, 7a87d6b).
+- Quiet window gone: only a provider call streaming right now blocks a swap; the 120 s "a call started recently" rule kept a busy session from ever swapping.
+- Crash recovery: a 500 ms timer checks only that the engine pid is alive, and the first restart after a stable run is immediate; repeated deaths still back off 2 s, 4 s, 8 s (2cb5b54).
+- Engine stdout/stderr now go to `bridge/engine-stderr.log` from both spawners, so a real crash leaves its message (e0a54fc).
+- `flash.ps1 restart-supervisor` no longer hangs its caller: the supervisor inherited the script's std handles (9d0d127).
+- Host: a busy Google port 8772 falls back to an ephemeral port instead of leaving the transport dead; the T1 liveness proof checks every transport (f399a49).
+- Engine: Anthropic `stop_reason: refusal` ends the turn with the visible line "[The model declined this request ... It was not retried.]" instead of an empty answer Cursor retried four times (cursor-byok 22c8767). The startup log carries the build's source commit (c6fa387).
+
+**Proof.**
+- Live swap 07:05:45.806Z -> new engine listening 07:05:46.395Z: 0.59 s; supervisor log "adopted swap-started engine pid=42248 (handoff file)", no duplicate.
+- Live crash with the new recovery: kill 11:20:41.403Z -> listening 11:20:42.481Z (1.08 s). A second kill within 60 s took 2.78 s (backoff by design).
+- Mid-stream kill (forced, 10:54:25Z): Cursor retried at +0.2 s and +4.4 s, both failed against the old 5.2 s recovery, then "Agent stopped retrying" (manual Resume). So a swap must never cut a streaming call; the gate keeps blocking that case.
+- Cursor's side, from `cursor.requestTraces.log`: after the 07:05 swap the chat's next run started 4.6 s after the step that was running finished, with its checkpoint reloaded.
+- Refusal: unit test of the stop-reason mapping, plus a real-socket test against a local server answering `stop_reason: refusal`; with the notice emptied it fails ("got empty string"). Not driven through the live engine API: that API is disabled in the owner's settings and was left so.
+- Google effort picker: test pins Neon and Hydrogen to Low/Medium/High/xHigh, Carbon, Argon, Hydrogen Sonar and every Flash model to Low/Medium/High, no Off, default High (8085d33).
+- Swap proof ALL GREEN (new: starts the engine once after the stop; names it in the handoff); supervisor policy proof green with the new delays; engine suite 500 passed; offline suite 80/81, the one red is the pre-existing s179 saved-account proof.
+
+**Found on the way.** Three engine deaths that looked spontaneous were my own crash test running twice: the first run killed the engine, which dropped this chat's run, and Cursor re-executed the same tool call on resume (scratch crash-test logs show two kills each time). So a tool call in flight when the engine drops can run again on resume. A per-shell job-object theory was tested with sentinel processes and disproved.
+
+**Live.** Supervisor 56644 runs 2cb5b54; engine 37828; host restarted 11:39:52Z (pid 55844), Claude 8771 and Google 8772 both listening and answering. The host's revision did not change on reload because it fingerprints file mtimes and `provider-host.mjs` was unchanged since 11-25; f399a49's code was already loaded.
+
 ## 2026-11-29 - 200: the whole source is public and GitHub builds every release
 
 **Request.** Owner: keep the Google code, just not the secret; anyone who adds their own client must get working sign-in. Hide no code anywhere in Flash. Updates must not depend on the owner: whenever an agent changes Flash, everyone with Flash gets it.

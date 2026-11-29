@@ -37,7 +37,8 @@ const rows = [
   { id: "free", rank: 100, enabled: true, usage: { fiveHour: 18, week: 22 }, signedOut: true },
   { id: "max", rank: 101, enabled: true, usage: { fiveHour: 13, week: 94 } },
 ];
-check("R1 before: in-order picks the dead rank-100 row", pickAccount(rows, "order")?.id === "free");
+// 74d moved the signed-out filter into pickAccount itself, so the raw rows already skip the dead row.
+check("R1 in-order never picks the signed-out rank-100 row", pickAccount(rows, "order")?.id === "max");
 check("R2 after: signed-out rows filtered out, picks the live one", pickAccount(rows.filter((r) => !r.signedOut), "order")?.id === "max");
 
 const html = panelHtml({ on: true, nonce: "n", error: "", control: { active: "max", accounts: [

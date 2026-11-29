@@ -102,11 +102,15 @@ node bridge\_proof_provider_host.mjs            # turn registry + live module se
    This holds for a manual restart too. Supervisor changes need Flash off/on;
    extension changes need a Cursor window reload.
 4. One short entry at the top of `docs/CHANGES.md`: what changed, why, and the proof.
-5. Users get it automatically: the post-commit hook (`node bridge\flash-publish.mjs --install-hook`
- once per clone) publishes a release to github.com/xArmad/flash after 10 quiet minutes, and every
- install's extension pulls it (`bridge/flash-update.mjs`). Only files reachable from
- `release-files.mjs` entries ship; a new runtime file must be referenced from shipped code or added
- there. Log: `%LOCALAPPDATA%\flash-publish\publish.log`. `--dry-run` builds and gates without pushing.
+5. Users get it automatically, with no one in the loop: the post-commit hook (in this repo and in
+ `cursor-byok/`; `node bridge\flash-publish.mjs --install-hook` once per clone) mirrors the whole
+ committed source, engine included, to github.com/xArmad/flash about a minute after commits go
+ quiet. That repo's `.github/workflows/release.yml` gates it, compiles the engine from source and
+ publishes the release; every install's extension pulls it (`bridge/flash-update.mjs`). The push
+ refuses any credential shape: never commit a secret (the Google OAuth client lives in the ignored
+ `bridge/google-client.json`). Only files reachable from `release-files.mjs` entries are installed
+ on users' machines; a new runtime file must be referenced from shipped code or added there.
+ Log: `%LOCALAPPDATA%\flash-publish\publish.log`; CI: `gh run list --repo xArmad/flash`.
 
 ## Don't
 

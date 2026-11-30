@@ -59,8 +59,13 @@ await check("E2", "the engine created its store and CA on first start", async ()
 });
 
 await check("E3", "CA trusted for the user and the proxy listening on 54370", async () => {
-  const out = spawnSync("powershell", ["-NoProfile", "-Command", `$c=New-Object System.Security.Cryptography.X509Certificates.X509Certificate2("$env:USERPROFILE\\.cursor-byok-v3\\ca\\ca.crt"); [bool](Get-ChildItem Cert:\\CurrentUser\\Root | ? Thumbprint -eq $c.Thumbprint)`], { encoding: "utf8" });
-  assert(/True/.test(out.stdout), `CA not in CurrentUser\\Root (${out.stdout.trim() || out.stderr.trim()})`);
+  // The engine's own verdict: an elevated install trusts in the machine store,
+  // a normal one in the user store; the engine checks both.
+  const { DatabaseSync } = await import("node:sqlite");
+  const d = new DatabaseSync(path.join(os.homedir(), ".cursor-byok-v3", "cursor-byok.db"), { readOnly: true });
+  const port = (() => { try { return JSON.parse(d.prepare("select value_json from service_settings where setting_key='network_ports'").get().value_json).service_port; } finally { d.close(); } })();
+  const status = await waitFor(async () => { const r = await fetch(`http://127.0.0.1:${port}/__byok-api__/api/harness/cursor/status`, { signal: AbortSignal.timeout(5000) }); const j = await r.json(); return j.ca === "ready" ? j : null; }, 60_000, "engine CA not ready");
+  assert(status.integration === "enabled", `takeover is ${status.integration}`);
   await waitFor(async () => {
     const net = await import("node:net");
     return await new Promise((resolve) => { const s = net.connect(54370, "127.0.0.1"); s.once("connect", () => { s.destroy(); resolve(true); }); s.once("error", () => resolve(false)); });

@@ -177,7 +177,11 @@ export function findings(r) {
   add("node", r.node.ok, `Node ${r.node.version}`, "Install Node.js 22.5 or newer: winget install OpenJS.NodeJS.LTS");
   add("engine-exe", r.flash.engineExe, r.flash.engineExe ? "engine is installed" : "engine exe is missing", "Run the installer again; it downloads the engine.");
   add("engine-db", r.engine.db.exists, r.engine.db.exists ? `engine store exists (${r.engine.db.sizeMb} MB)` : "engine store does not exist yet", "Turn Flash on once; the engine creates its store on first start.");
-  add("ca", Boolean(r.engine.ca.exists && (r.engine.ca.user || r.engine.ca.machine)), r.engine.ca.exists ? `CA trusted: user=${r.engine.ca.user} machine=${r.engine.ca.machine}` : "CA not created yet", "Flash: Check for Updates, then turn Flash off and on (the start trusts the CA for this user).");
+  // The engine's own verdict (its native Root-store check) is the one source:
+  // a separate PowerShell lookup read false on a fresh runner whose engine
+  // had the CA ready and the proxy routing (clean-install run 46338993779).
+  const caState = r.engine.harness?.ca || (r.engine.ca.exists ? "unknown" : "missing");
+  add("ca", caState === "ready", `engine CA state: ${caState}`, caState === "missing" ? "Turn Flash on once; the engine creates its certificate on first start." : "Run the installer again and choose Yes when Windows asks to trust 'Cursor BYOK Local CA'.");
   add("proxy-port", r.ports.proxy, r.ports.proxy ? `proxy listening on ${r.ports.proxyPort}` : `nothing on proxy port ${r.ports.proxyPort}`, "The engine did not start its proxy; see engine.lastErrors.");
   add("service-port", r.ports.service, r.ports.service ? `engine service on ${r.ports.servicePort}` : `nothing on service port ${r.ports.servicePort}`, "The engine is not running; see engine.lastErrors and supervisor.log.");
   add("host", r.host.ok, r.host.ok ? `provider host answering (rev ${r.host.revision})` : "provider host (8766) not answering", "See slot.log for why it stopped.");

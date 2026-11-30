@@ -3,15 +3,12 @@
  *
  * Each key lives in its own folder under bridge/go-accounts/<id>/ (key.bin,
  * protected with Windows DPAPI). The engine serves DeepSeek from one picker
- * row per key (go-model-rows.mjs writes them); nothing here reads or writes
- * Pi's ~/.pi/agent/auth.json any more: Flash has no Pi agent. A Pi key from
- * an old install is imported once (credentials.mjs legacyGoKey). The key
- * itself is never returned on /control and never written to a log.
+ * row per key (go-model-rows.mjs writes them). The key itself is never
+ * returned on /control and never written to a log.
  */
 import { createHash, randomUUID, randomBytes } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { legacyGoKey } from "./credentials.mjs";
 import { clearSecretCache, protectText, unprotectTextAsync } from "./claude-secret.mjs";
 import { cooldownUntil, limitHit, limitNotice, limitResetAt, nextAccountAfterLimit, otherAccounts, pickAccount, tightest, usageLookupSignal } from "./routing.mjs";
 import { writeJsonFile } from "./atomic-json.mjs";
@@ -96,7 +93,7 @@ function listMeta() {
   return rows;
 }
 
-// ?74d: keys the owner forgot, by SHA-256 (never the key). The one-time Pi
+// ?74d: keys the owner forgot, by SHA-256 (never the key). The one-time the engine
 // importer below must not bring a forgotten key back.
 const FORGOTTEN = join(ROOT, "forgotten.json");
 
@@ -120,20 +117,11 @@ function setForgotten(key, forgotten) {
 }
 
 export function listGoAccounts() {
-  ensureImported();
   return listMeta().map(publicGo).sort((a, b) => a.rank - b.rank || String(a.label).localeCompare(String(b.label)));
 }
 
 export function activeGoAccountId() {
   return String(readJson(ACTIVE, {}).id || "");
-}
-
-/** One-time import of the key an old Pi-era install kept in ~/.pi/agent/auth.json. */
-function ensureImported() {
-  if (listMeta().length) return;
-  const key = legacyGoKey();
-  if (key.length < 8 || forgottenHashes().has(keyHash(key))) return;
-  try { addGoAccount("OpenCode", key, { select: true, imported: true }); } catch { /* unreadable: the owner adds it in the panel */ }
 }
 
 export function addGoAccount(label, key, options = {}) {
@@ -157,7 +145,7 @@ export function addGoAccount(label, key, options = {}) {
   mkdirSync(folder, { recursive: true });
   writeFileSync(join(folder, "key.bin"), sealed);
   writeJsonFile(join(folder, "meta.json"), meta);
-  if (!options.imported) setForgotten(next, false); // the owner added it again
+  setForgotten(next, false); // the owner added it again
   if (select) writeJsonFile(ACTIVE, { id });
   changed();
   return publicGo(meta);
@@ -275,7 +263,6 @@ export async function goUsage(key) {
 }
 
 export async function refreshGoUsage() {
-  ensureImported();
   const rows = [];
   for (const meta of listMeta()) {
     const cached = usageCache.get(meta.id);

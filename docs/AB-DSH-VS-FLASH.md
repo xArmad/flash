@@ -7,8 +7,8 @@ decimals. Both arms got identical fresh copies, the same task text, the same
 model snapshot, and a 10-minute cap.
 
 - dsh: `@deepseek-ai/dsh@0.2.2-rc.1`, `--profile headless --json`, `deepseek-flash`, thinking `high`.
-- Flash: installed Pi `1.4.0` through the same `RpcClient` path as the slot, `opencode-go/deepseek-v4.1-flash`, thinking `high`, the current `pi-stable-rules.md` as `customPrompt`, and Pi's built-in file/shell tools.
-- The dsh arm used `DSH_PERMISSION_MODE=danger-full-access`; the Pi arm used `--approve`. Both ran only inside the fixture copy.
+- Flash: installed the engine `1.4.0` through the same `RpcClient` path as the slot, `opencode-go/deepseek-v4.1-flash`, thinking `high`, the current `pi-stable-rules.md` as `customPrompt`, and the engine's built-in file/shell tools.
+- The dsh arm used `DSH_PERMISSION_MODE=danger-full-access`; the the engine arm used `--approve`. Both ran only inside the fixture copy.
 
 ## Result
 
@@ -39,7 +39,7 @@ It proves both harnesses can complete a small, unambiguous repair. It does
 **not** show that their long-session quality is equal, and it is not evidence
 that dsh is slower or worse: one fixture is not a benchmark.
 
-The actual live failure is elsewhere and is measured: a Pi session had
+The actual live failure is elsewhere and is measured: a the engine session had
 **528 tool calls, 287 `bash` calls, 42 registered tools, and 3.7M chars of
 context across 1,014 messages**. The small A/B cannot reproduce that. The
 quality changes therefore target the conditions that produced it:

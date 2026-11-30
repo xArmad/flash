@@ -156,7 +156,7 @@ export function importFromCacheFile({ key, configPath, authPath = AUTH_PATH, now
   }
   if (!selected) return { ok: false, reason: "no-valid-token", ...report };
 
-  // a missing file is an empty one (a machine that never ran Pi has none)
+  // a missing file is an empty one (a machine that never ran the engine has none)
   const auth = readCredentials(authPath);
   const goBefore = JSON.stringify(auth["opencode-go"] ?? null);
   auth.anthropic = {

@@ -1,5 +1,15 @@
 # Changes
 
+## 2026-11-30 - 204: Pi is gone from this computer and from Flash
+
+**Request.** Owner: "delete pi from my computer and make sure there isn't any pi code left in flash/reversecursor".
+
+**Computer.** Uninstalled the global npm package `@earendil-works/pi-coding-agent` 1.5.2 (123 packages; the `pi`, `pi.cmd`, `pi.ps1` shims went with it) and deleted `~/.pi` (8.7 MB). Before deleting, every credential in Pi's `auth.json` was checked against Flash's own stores by fingerprint: the OpenCode key and the Claude OAuth token were already in `bridge/go-accounts` and `bridge/state/credentials.json`; the DeepSeek Direct key lives in the engine's own model row. Nothing was only in Pi. `bridge/pi-sessions` (417 MB of old Pi transcripts) deleted; its 37 agent notes are archived outside the project in `%LOCALAPPDATA%\flash-archive\pi-era-agent-notes`. Flash stayed healthy throughout (host ok, panel lists 2 OpenCode + 2 Claude accounts, doctor all ok).
+
+**Code.** 162 tracked files that existed only for Pi are deleted: Pi-slot probes, Pi session replays, the takeover-reopen launchers, the Pi compatibility matrix, the effort loader that imported Pi's package, the session-mining scripts and their notes. In the code that stays: `compaction-policy.mjs` (wrote Pi's settings.json) is replaced by `output-room.mjs` (only the Claude max_tokens cap and its meter, which the transport uses); the one-time Pi import is removed from `credentials.mjs`, `go-accounts.mjs` and the doctor; the dead census of Pi-slot log lines is removed from the panel; `self-gate`, `reload-idle`, `RECOVER-FLASH.ps1`, the context probe and the test harness name the provider host and Flash's credentials instead of Pi. Two proofs lost only their Pi session-replay sections; their synthetic sections still run. Comments and docs no longer describe Pi as part of Flash; four Pi-era docs are archived beside the notes. `docs/CHANGES.md` keeps its history as written.
+
+**Proof.** `_proof_dead_pi.mjs` D3 now scans every tracked code file (not only shipped ones) for Pi code (`~/.pi`, pi-slot, pi-sessions, Pi's packages, PI_SLOT_ knobs): 3/3; red when a `.pi/agent/auth.json` path is planted in `go-model-rows.mjs`, green when removed. Outside docs/CHANGES.md and the four proofs that guard against Pi, no tracked file mentions Pi. Offline suite 78/78; undefined names 0; release gate 66 files, no leaks; reload preflight ok.
+
 ## 2026-11-30 - 203: a new laptop works from the one-liner, and Flash reports its own problems
 
 **Request.** Owner, after installing on a new laptop: the one-liner stopped for Node; after a Cursor update and four OpenCode keys, no DeepSeek model appeared; every Cursor start said "Flash did not become ready"; selecting an account failed with ENOENT on `c:\users\<you>\.pi\agent\auth.json`. "WHY ARE WE STILL USING PI", "there has to be a better way to auto-debug and auto-find these issues", "FIX ALL OF THIS".

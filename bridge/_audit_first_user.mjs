@@ -1,4 +1,4 @@
-// s74 audit: print the skeleton of the Nth user message in a Pi session JSONL
+// s74 audit: print the skeleton of the Nth user message in a the engine session JSONL
 // (tags collapsed to their name + size) so the shape is visible without dumping
 // 50 KB. Usage: node bridge/_audit_first_user.mjs <file.jsonl> [n=1]
 import { readFileSync } from "node:fs";

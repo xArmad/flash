@@ -2,5 +2,5 @@
 task=C:\Users\armad\Documents\reversecursor\bridge\swap-byok-and-reenable.ps1
 exit=0
 composer=7eec6625-d47a-4142-b2cb-9d66d96973f0
-prompt=Continue the Full Cursor Port loop. Cmd-K was just swapped into vendor byok (supports_cmd_k + local StreamCmdK→Pi). Do not write a status report. Prove Cmd-K path is local (health/strings), update docs/FULL-CURSOR-PORT.md + docs/CHANGES.md, mark cmdk-tab done, then move to any remaining FULL gaps. Keep using the strategic loop until EVERYTHING is done.
+prompt=Continue the Full Cursor Port loop. Cmd-K was just swapped into vendor byok (supports_cmd_k + local StreamCmdK→the engine). Do not write a status report. Prove Cmd-K path is local (health/strings), update docs/FULL-CURSOR-PORT.md + docs/CHANGES.md, mark cmdk-tab done, then move to any remaining FULL gaps. Keep using the strategic loop until EVERYTHING is done.
 

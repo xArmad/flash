@@ -38,7 +38,7 @@ const TOOLS = [
 
 async function stream(body) {
   // The slot's apiRequestBody adds the four cache breakpoints and the beta
-  // set; this proof sends the body as Pi would (no cache_control, no betas)
+  // set; this proof sends the body as the engine would (no cache_control, no betas)
   // so the slot's wiring is the thing being tested.
   const res = await fetch(URL, {
     method: "POST",

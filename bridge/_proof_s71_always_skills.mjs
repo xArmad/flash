@@ -143,7 +143,7 @@ function mkSandbox(skillMap) {
 
 // T6 — apiRequestBody injects idempotently alongside claude_code_skills
 {
-  // First pass: a bare Pi-shaped body with only a user turn.
+  // First pass: a bare the engine-shaped body with only a user turn.
   const body1 = apiRequestBody({
     model: "claude-opus-4-7",
     messages: [{ role: "user", content: "hi" }],

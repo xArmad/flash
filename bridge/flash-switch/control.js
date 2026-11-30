@@ -529,7 +529,7 @@ function accountBlock(kind, account, { active, showMeters, pick = "", locked = f
 // §86: the Claude models Flash offers, as Anthropic last listed them
 // (claude-models.mjs snapshot on /control.claudeModels). One source, refreshed
 // by the slot every six hours and by this button on demand; the picker rows,
-// Pi's models.json and this list all follow it. Owner: "the new model fable
+// the engine's models.json and this list all follow it. Owner: "the new model fable
 // 5.2 isn't in our list, why are u not updating so we dont miss stuff like this".
 function claudeModelsHtml(snapshot, locked = false) {
   const models = Array.isArray(snapshot?.models) ? snapshot.models : [];

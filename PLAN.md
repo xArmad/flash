@@ -20,7 +20,7 @@ Do the bridge now. Do not wait for a yes before the proxy, before `taskkill` on 
 
 Work already on disk, do not rebuild it:
 
-- `bridge\pi-slot.mjs` is the slot. It drops Cursor's system prompt and tool list, and sends the user text to the Pi session on this PC. Pi calls OpenCode Go, `deepseek-v4.1-flash`, thinking off.
+- `bridge\the old slot (removed)` is the slot. It drops Cursor's system prompt and tool list, and sends the user text to the engine session on this PC. the engine calls OpenCode Go, `deepseek-v4.1-flash`, thinking off.
 - `cursor-byok\server\src\cursor\compile\context.rs` copies the Design Mode pin into that user text. The shipped binary does not have this until it is rebuilt.
 - `bridge\RUN.md` is how to start the slot, start cursor-byok, and turn takeover on.
 - Takeover was still off the last time `docs/CHANGES.md` was updated.
@@ -35,9 +35,9 @@ The owner:
 
 Use Cursor fully. Do not pick a feature list and call the rest out of scope. Browser, Design Mode, Agent, Plan, multitask, revert, Tab, rules, MCP, images, and anything else the Cursor app already does stay in the goal. If one of them cannot be wired yet, say which call is missing. Do not drop it because it is expensive or because it was not in an older paragraph.
 
-The backend is not Cursor's models. The current backend is Pi, OpenCode Go, DeepSeek V4.1 Flash. Pi's stable prefix keeps requests efficient; it is not what makes the Go subscription valid. OpenCode Go is an API-key provider and does not require Pi. Do not "solve" the bill by turning Cursor features off.
+The backend is not Cursor's models. The current backend is the engine, OpenCode Go, DeepSeek V4.1 Flash. the engine's stable prefix keeps requests efficient; it is not what makes the Go subscription valid. OpenCode Go is an API-key provider and does not require the engine. Do not "solve" the bill by turning Cursor features off.
 
-The bridge is a slot. First occupant is Pi plus OpenCode Go. After that works, the same slot should be able to take a Claude subscription. Do not buy Claude, do not install Claude Code, and do not build that second occupant during the Flash proof. Do not paint Flash into the design so a second backend cannot fit.
+The bridge is a slot. First occupant is the engine plus OpenCode Go. After that works, the same slot should be able to take a Claude subscription. Do not buy Claude, do not install Claude Code, and do not build that second occupant during the Flash proof. Do not paint Flash into the design so a second backend cannot fit.
 
 Older sentences that name four favorite buttons, or that say a fatter Cursor bill is the accepted trade, lose to this section.
 
@@ -89,34 +89,34 @@ A second local reader of the same database, not the restore tool: `C:\Users\arma
 
 If the bridge writes a checkpoint the Cursor UI can restore, it has to be a row this tool already understands. Do not invent a second snapshot format.
 
-## Correction, 2026-10-22, Pi is the cache. Still true, not a feature picker
+## Correction, 2026-10-22, the engine is the cache. Still true, not a feature picker
 
-The owner stopped the plan. Pi is required. The $10 OpenCode Go plan is a good deal because Pi's request is small and stable, not because Flash is cheap inside every harness.
+The owner stopped the plan. the engine is required. The $10 OpenCode Go plan is a good deal because the engine's request is small and stable, not because Flash is cheap inside every harness.
 
-DeepSeek's disk cache bills a repeated prefix at about $0.003 per million tokens off-peak, and a miss at about $0.15. Pi ships about 4 tools. Reported Pi runs sit around 99% to 99.93% hits, including the cited ~$2.65 for ~1 billion tokens. Hit rate alone is not the bill. DeepSeek Harness has shown 99.31% hits with a floor of about 8,188 tokens and 29 tools, and that still costs much more than Pi because every turn pays the hit price on a bigger prefix. Cursor's agent is fatter than that: 22-plus tools, a large system prompt, skills, MCP, and the browser. Design Mode sends a screenshot. Multitask and subagents use a different prefix, so they do not share the parent's cache. Putting Flash behind that loop keeps the buttons and burns the $80.
+DeepSeek's disk cache bills a repeated prefix at about $0.003 per million tokens off-peak, and a miss at about $0.15. the engine ships about 4 tools. Reported the engine runs sit around 99% to 99.93% hits, including the cited ~$2.65 for ~1 billion tokens. Hit rate alone is not the bill. DeepSeek Harness has shown 99.31% hits with a floor of about 8,188 tokens and 29 tools, and that still costs much more than the engine because every turn pays the hit price on a bigger prefix. Cursor's agent is fatter than that: 22-plus tools, a large system prompt, skills, MCP, and the browser. Design Mode sends a screenshot. Multitask and subagents use a different prefix, so they do not share the parent's cache. Putting Flash behind that loop keeps the buttons and burns the $80.
 
-`cursor-byok` and `CCursor` swap the model under Cursor's loop. They do not keep Pi's prefix. Use them as the map of Cursor's private protocol. Do not leave Cursor's tool list as the thing that talks to Go.
+`cursor-byok` and `CCursor` swap the model under Cursor's loop. They do not keep the engine's prefix. Use them as the map of Cursor's private protocol. Do not leave Cursor's tool list as the thing that talks to Go.
 
-The job is Pi's loop behind Cursor's buttons. A Design Mode click and a revert click have to enter the Pi session already logged into Go (`deepseek-v4.1-flash`, thinking off, `C:\Users\armad\.pi\agent`). Pi writes the files. Cursor's timeline only records edits its own agent makes, so Pi writing the disk does not fill that timeline by itself. The build has to record those writes as Cursor checkpoints, and it has to pass the element identity (component, xpath, styles, screenshot) into Pi without replacing Pi's tool list with Cursor's.
+The job is the engine's loop behind Cursor's buttons. A Design Mode click and a revert click have to enter the engine session already logged into Go (`deepseek-v4.1-flash`, thinking off, `the engine's model rows`). the engine writes the files. Cursor's timeline only records edits its own agent makes, so the engine writing the disk does not fill that timeline by itself. The build has to record those writes as Cursor checkpoints, and it has to pass the element identity (component, xpath, styles, screenshot) into the engine without replacing the engine's tool list with Cursor's.
 
-Where an older sentence below says Pi stays a separate terminal, or that a fatter Cursor bill is accepted, this correction wins. The owner's words:
+Where an older sentence below says the engine stays a separate terminal, or that a fatter Cursor bill is accepted, this correction wins. The owner's words:
 
 > hold up, don't we want pi since it's the one that's actually making the subscription a good deal? with its caching and all that?
 
 ## What they are trying to do
 
-They want the Cursor app, the whole thing, with a different backend. The backend is Pi and OpenCode Go. These are examples they named while describing that, not a menu of what is allowed to work:
+They want the Cursor app, the whole thing, with a different backend. The backend is the engine and OpenCode Go. These are examples they named while describing that, not a menu of what is allowed to work:
 
 1. The built-in browser. The agent opens the site it just made and looks at it.
 2. The element pin. In that browser they click the exact thing on the page (Design Mode). The agent gets that element, the component behind it, and a picture of the page, then edits the source.
 3. The modes. Agent, Plan, multitask, and the rest of the mode switcher.
 4. The revert timeline. They click any earlier point in that chat and the files go back to that point.
 
-The brain they want under that UI is DeepSeek V4.1 Flash (the October 17 2026 snapshot, API name `deepseek-flash` / Pi's `deepseek-v4.1-flash`). The bill they want is the OpenCode Go plan they already bought: $10 a month, metered as up to $80 of Flash list price. Extra usage on that dashboard is off. The $1.99 direct DeepSeek key is a backup, not the daily path.
+The brain they want under that UI is DeepSeek V4.1 Flash (the October 17 2026 snapshot, API name `deepseek-flash` / the engine's `deepseek-v4.1-flash`). The bill they want is the OpenCode Go plan they already bought: $10 a month, metered as up to $80 of Flash list price. Extra usage on that dashboard is off. The $1.99 direct DeepSeek key is a backup, not the daily path.
 
-They tried Pi in a terminal. They hate it. Pi plugins that "kind of" have a browser or "kind of" have undo are the dumbed-down version. They rejected that. Do not install Pendant, Pi Code Gui, pi-ui-bridge, pi-design-mode, pi-workspace-history, pi-rewind, pi-vcc, or pi-mcp-adapter as the answer to this job.
+They tried the engine in a terminal. They hate it. the engine plugins that "kind of" have a browser or "kind of" have undo are the dumbed-down version. They rejected that. Do not install Pendant, the engine Code Gui, pi-ui-bridge, pi-design-mode, pi-workspace-history, pi-rewind, pi-vcc, or pi-mcp-adapter as the answer to this job.
 
-Pi is the loop that talks to Go. The owner hates Pi's terminal, not Pi's request. Do not replace that loop with Cursor's agent. Do not install Pendant, a second Pi, or a dumbed-down browser plugin as a substitute for the real pin and the real timeline.
+the engine is the loop that talks to Go. The owner hates the engine's terminal, not the engine's request. Do not replace that loop with Cursor's agent. Do not install Pendant, a second the engine, or a dumbed-down browser plugin as a substitute for the real pin and the real timeline.
 
 ## Their prompts, in order, for this job
 
@@ -128,7 +128,7 @@ Daily Flash, hard Opus, leave Cursor's luxury behind at first:
 
 They bought OpenCode Go at $10. Setup was global, like an IDE, not inside the blooup repo. Direct DeepSeek key exists only as backup. Do not print it.
 
-They rejected Pi's compaction plugin:
+They rejected the engine's compaction plugin:
 
 > then i don't want it, now search how to make pi better, i don't like this terminal shi, im used to the luxury of cursor, it has built in MCP, built in browser, it has agent mode, multitask mode, plan mode, etc
 
@@ -136,7 +136,7 @@ Then they named the actual idea:
 
 > what if i reverse engineer cursor to work with pi? because i like it's chat reverts and it's modes
 
-Then they corrected the target. It is not "make Pi nicer." It is Cursor's integration:
+Then they corrected the target. It is not "make the engine nicer." It is Cursor's integration:
 
 > since everything is so integrated, whatever i run in cursor really feels agentic, like it can access the browser seamlessly and can look at the websites it makes, and theres a selector that lets me pin point something within the website that i want changed or fixed, cursor rlly is the best, i don't want a dumb-downed or simplified version bruh
 >
@@ -160,10 +160,10 @@ So this folder is `c:\Users\armad\Documents\reversecursor`. It is not part of th
 
 Do not reopen these.
 
-- Daily model: DeepSeek V4.1 Flash. In Pi the row is `deepseek-v4.1-flash [opencode-go]`. Official id on DeepSeek's own API is `deepseek-flash`. After 17 October 2026 that name is the 1017 snapshot. `deepseek-v4-pro` on the direct key is the older expensive Pro. Do not select it.
+- Daily model: DeepSeek V4.1 Flash. In the engine the row is `deepseek-v4.1-flash [opencode-go]`. Official id on DeepSeek's own API is `deepseek-flash`. After 17 October 2026 that name is the 1017 snapshot. `deepseek-v4-pro` on the direct key is the older expensive Pro. Do not select it.
 - Money for Flash: OpenCode Go, $10, about $80 of list usage a month, $16 per 5 hours, $40 a week. Extra usage stays off. A token costs the same fast or slow. Go is not a discount lane. Failures happen. Privacy on the Go workspace must be Global or Flash requests 400 with "This Go model requires Global regions."
-- Direct DeepSeek key: backup only, small balance. Using it inside Cursor spends that balance, not the Go plan. Do not paste the key into this file, into chat, or into git. It already lives in `C:\Users\armad\.pi\agent\auth.json` for the Pi backup provider. Read it locally if a config needs it. Never echo it.
-- Thinking: off for Flash in Pi. DeepSeek thinking plus tool calls requires the previous `reasoning_content` to be sent back. Cursor staff said on 6 July 2026 they will not do that on official bring-your-own-key. Both trees in this folder already try to send that field. Prefer thinking off until a test proves thinking-on survives a tool call.
+- Direct DeepSeek key: backup only, small balance. Using it inside Cursor spends that balance, not the Go plan. Do not paste the key into this file, into chat, or into git. It already lives in `the old agent login file (removed)` for the engine backup provider. Read it locally if a config needs it. Never echo it.
+- Thinking: off for Flash in the engine. DeepSeek thinking plus tool calls requires the previous `reasoning_content` to be sent back. Cursor staff said on 6 July 2026 they will not do that on official bring-your-own-key. Both trees in this folder already try to send that field. Prefer thinking off until a test proves thinking-on survives a tool call.
 - Hard coding with Claude Opus 5.5 medium is a later purchase (Max 20x was the recommendation). Do not install Claude Code. Do not buy anything. Do not touch Opus in this job.
 - Codex / GPT was rejected.
 - DeepSeek Harness was rejected as the daily driver.
@@ -174,15 +174,15 @@ Do not reopen these.
 
 ## What was already researched, so you do not restart it
 
-Cheap Flash bills are cache hits on DeepSeek's disk cache, not a secret plan. Official Flash off-peak is about $0.003 per million cached input, $0.15 miss, $0.60 output. Peak is double, UTC weekday mornings. Pi's small stable tool list is why the $80 lasts. Cursor's agent prefix is not an acceptable substitute. See the correction at the top. Extra usage on Go stays off.
+Cheap Flash bills are cache hits on DeepSeek's disk cache, not a secret plan. Official Flash off-peak is about $0.003 per million cached input, $0.15 miss, $0.60 output. Peak is double, UTC weekday mornings. the engine's small stable tool list is why the $80 lasts. Cursor's agent prefix is not an acceptable substitute. See the correction at the top. Extra usage on Go stays off.
 
 Cursor's own bring-your-own-key can select `deepseek-flash` in Agent if the OpenAI key toggle is on and the base URL is `https://api.deepseek.com/v1`. Images on a custom base URL were broken until Cursor 3.9.16 (people confirmed 29 June 2026). Design Mode sends a screenshot, so old Cursor builds will fail the pin even when text chat works. Check the local Cursor version before blaming the model. Official BYOK still does not echo `reasoning_content`. Nobody published a working "Cursor UI billed to OpenCode Go" setup. That is the hole this folder exists to fill.
 
 Other projects that are not the job:
 
-- `pi-cursor-provider` and `opencode-cursor` spend a Cursor account from Pi or OpenCode. Wrong direction.
-- `pi-ui-bridge` (about 31 stars, last push 26 March 2026) clicks an element in Chrome and sends it to a Pi session. React + Vite only. v0.1. No timeline.
-- A June 2026 Reddit demo of Design Mode for Pi was never published.
+- `pi-cursor-provider` and `opencode-cursor` spend a Cursor account from the engine or OpenCode. Wrong direction.
+- `pi-ui-bridge` (about 31 stars, last push 26 March 2026) clicks an element in Chrome and sends it to a the engine session. React + Vite only. v0.1. No timeline.
+- A June 2026 Reddit demo of Design Mode for the engine was never published.
 - `pi-design-mode` edits sample components, not a real site.
 - Caliper, Stagewise, OpenUI, CodeCraft, click-to-agent forward a click into some agent. They are not the revert timeline.
 - `Zetaphor/pi-vscode-extension` can restore any message checkpoint. No browser pin.
@@ -263,7 +263,7 @@ What it is for on this job: Cursor is an Electron app. The checkpoint chats alre
 
 What it is not:
 
-- It is not the backend. Pi plus OpenCode Go stays the process that calls the model. REA's tool list is enormous. Registering it on the Pi session would fatten the prefix that makes the $10 plan last. Do not run setup against Pi.
+- It is not the backend. the engine plus OpenCode Go stays the process that calls the model. REA's tool list is enormous. Registering it on the engine session would fatten the prefix that makes the $10 plan last. Do not run setup against the engine.
 - Setup for Cursor writes `C:\Users\armad\.cursor\mcp.json` (home directory, so every Cursor window). It also installs its skill. `rea setup` must be shown as a dry-run and approved before it writes. Do not run `npx rea-agents setup` in this folder just because the README says to.
 - It does not replace cursor-byok, CCursor, or the checkpoint chats. Those already name the protocol and the restore rows. Use REA when a string in the installed app is still unclear.
 - Frida, Ghidra, Hopper, packet capture, and Android tooling are in this tree. They are not the first move. Do not install Hopper. Do not attach Frida to Cursor.
@@ -279,7 +279,7 @@ Prefer a copy of that tree if the command would lock files Cursor has open. Do n
 
 ## The plan
 
-The first build is the full Cursor client talking to Pi and OpenCode Go instead of Cursor's models. `cursor-byok` is the map of that client protocol. Pi stays the process that calls Go, so the prefix stays Pi's. Do not reduce the client to a handful of buttons. Leave a clean backend slot so a Claude subscription can be added after Flash works.
+The first build is the full Cursor client talking to the engine and OpenCode Go instead of Cursor's models. `cursor-byok` is the map of that client protocol. the engine stays the process that calls Go, so the prefix stays the engine's. Do not reduce the client to a handful of buttons. Leave a clean backend slot so a Claude subscription can be added after Flash works.
 
 ### 0. Read before writing
 
@@ -300,13 +300,13 @@ The read in section 0 is done if `docs/CHANGES.md` already has the 2026-10-22 le
 
 ### 1. Prove the UI on cursor-byok, with the smallest model setup that can succeed
 
-Goal of the proof: one Cursor window, used the way the owner already uses Cursor, with the model traffic leaving through Pi and OpenCode Go. Exercise the whole agent surface you can reach, including the browser, Design Mode, a mode switch, and a file revert to an earlier point than the last one. A pass on one button is not a pass on Cursor.
+Goal of the proof: one Cursor window, used the way the owner already uses Cursor, with the model traffic leaving through the engine and OpenCode Go. Exercise the whole agent surface you can reach, including the browser, Design Mode, a mode switch, and a file revert to an earlier point than the last one. A pass on one button is not a pass on Cursor.
 
 Order:
 
 1. See how this clone is meant to run on Windows (desktop app vs `cargo run`). Prefer a release build or the documented dev command from this tree. Do not invent a second proxy.
 2. Configure one model channel.
-   - First choice: OpenCode Go, model id they use for V4.1 Flash (`deepseek-v4.1-flash` unless their API docs say otherwise). Base URL and the session header must be copied from how Pi already calls Go, not guessed. Pi's provider code or `C:\Users\armad\.pi\agent` is the local source of truth. The Go key is already saved there from the owner's `/login opencode-go`. Do not print it. Extra usage stays off. Privacy must already be Global.
+   - First choice: OpenCode Go, model id they use for V4.1 Flash (`deepseek-v4.1-flash` unless their API docs say otherwise). Base URL and the session header must be copied from how the engine already calls Go, not guessed. the engine's provider code or `the engine's model rows` is the local source of truth. The Go key is already saved there from the owner's `/login opencode-go`. Do not print it. Extra usage stays off. Privacy must already be Global.
    - If Go rejects Cursor's request shape, say exactly what failed (status, error body with the key redacted). Then, and only then, prove the UI once on direct `https://api.deepseek.com/v1` model `deepseek-flash`, thinking off, using the backup key. That spend comes out of the $1.99. After the UI proof, go back to making Go accept the same request. Do not leave the owner on the direct key.
 3. Thinking off for the proof.
 4. Context window 1,000,000 if the channel settings allow it. Do not also send a huge Cursor system prompt and then blame Flash.
@@ -323,20 +323,20 @@ Pass means all of these, in the real Cursor UI, with the status showing the Flas
 - Three separate edits. Restore the checkpoint from the first edit, not the last. The files match that earlier point. Then come forward again if the UI allows it.
 - A second tool-using turn does not 400 on missing `reasoning_content`.
 
-Fail means say which of those broke, with the redacted error, and which file in these trees owns that piece. Do not paper over a fail by switching the test to Pi.
+Fail means say which of those broke, with the redacted error, and which file in these trees owns that piece. Do not paper over a fail by switching the test to the engine.
 
 ### 2. Add only the missing piece
 
 Likely adds, in this order, and only if the proof shows the hole:
 
-- Go auth. A preset or documented channel: base URL, model id, the header Pi sends, thinking off. Custom headers already exist. Do not fork a new HTTP stack.
+- Go auth. A preset or documented channel: base URL, model id, the header the engine sends, thinking off. Custom headers already exist. Do not fork a new HTTP stack.
 - `reasoning_content` if Go's stream uses a different field than `openai_chat.rs` already reads. Mirror CCursor's "keep the empty thinking block" behavior if Go requires the field even when thinking is off.
 - Design Mode context. If the click's xpath, component, fiber props, or screenshot never reach the model, trace `selectedContext` / images in cursor-byok's compile path and port the forwarding from CCursor's `parseRunRequest.ts` and `messageBuilder.ts`. Do not rebuild Design Mode.
 - Conversation checkpoints. If the app says blob not found, or cannot restore an old point, diff cursor-byok's checkpoint projection against CCursor's `conversationCheckpointUpdate` fields (`turns`, `mode`, `tokenDetails`, blobs). Fix the MIT server. Do not reimplement file snapshots. Those stay in the Cursor app.
 - Plan mode. If Agent and the pin work but Plan does not, CCursor's own comment says its `plans` map is unimplemented. Find whether cursor-byok stores plan state. Implement the field the client already sends. Do not invent a new Plan UI.
 - Multitask. Design Mode's "send the next edit before the first finishes" is the Cursor client spawning work. Confirm the server accepts a second run without killing the first. If it serializes everything, that is the bug to fix. Do not build a new multitask product.
 
-Do not add Pi. Do not add a sidebar chat. Do not add a Chrome extension picker.
+Do not add the engine. Do not add a sidebar chat. Do not add a Chrome extension picker.
 
 ### 3. When cursor-byok cannot see the call
 
@@ -354,13 +354,13 @@ Do not print keys in `RUN.md`.
 
 ## What not to do
 
-- `rea setup` is allowed. Do not point that setup at Pi. REA's tool list on the Pi session fattens the prefix and burns the Go plan. The Go whitelist stays Flash only.
+- `rea setup` is allowed. Do not point that setup at the engine. REA's tool list on the engine session fattens the prefix and burns the Go plan. The Go whitelist stays Flash only.
 - Do not pass the live `state.vscdb` to REA. The SQLite tool copies the file and stops at 256 MiB. The live database is far larger. Keyed queries stay in the checkpoint tool. Kill Cursor before any write to that database.
 - Do not `taskkill` and then wait. The kill is allowed. The resume line is the only pause.
 - Do not test inside `c:\Users\armad\Documents\blooup`.
 - Do not deploy blooup. Do not edit the three Discord bots.
 - Do not install Claude or Codex now. The backend slot must stay able to take a Claude subscription later. Do not build that occupant during the Flash proof.
-- Do not install extra Pi plugins or another GUI "meanwhile."
+- Do not install extra the engine plugins or another GUI "meanwhile."
 - Do not turn on OpenCode Go extra usage.
 - Do not select `deepseek-v4-pro`.
 - Do not echo `auth.json`, the Go key, or the direct DeepSeek key.
@@ -372,4 +372,4 @@ Do not print keys in `RUN.md`.
 
 ## Done
 
-Done is the owner using Cursor fully, with Pi and OpenCode Go as the backend. The model call is Pi's Go Flash session and Pi's prefix. The client still has its browser, pin, modes, revert, and the rest of the app. A single button working is not done. Flash hard-wired so a Claude subscription cannot be added later is not done. A compiling server is not done. A text chat that says "I am Flash" is not done.
+Done is the owner using Cursor fully, with the engine and OpenCode Go as the backend. The model call is the engine's Go Flash session and the engine's prefix. The client still has its browser, pin, modes, revert, and the rest of the app. A single button working is not done. Flash hard-wired so a Claude subscription cannot be added later is not done. A compiling server is not done. A text chat that says "I am Flash" is not done.

@@ -5,7 +5,7 @@
  * Offline: flash.ps1 is pointed at a FAKE slot on a free port
  * (FLASH_SLOT_PORT) with its own mutex (FLASH_MUTEX_NAME). The fake answers
  * `/health` only; the port's owner is this node process, which flash.ps1
- * refuses to kill (not pi-slot.mjs, exit 1). So every case ends without a
+ * refuses to kill (not provider-host.mjs, exit 1). So every case ends without a
  * kill, and the exit code says which gate decided.
  *
  *   G1 busy non-empty            -> exit 76, JSON state=mid-turn naming the chat and the port
@@ -75,7 +75,7 @@ try {
   health = { ok: true, busy: [] };
   const g2 = await runFlash(["restart-slot"]);
   const j2 = lastJson(g2.out);
-  check("G2 busy empty -> guard passes, exit 1 (port holder is not pi-slot), nothing killed",
+  check("G2 busy empty -> guard passes, exit 1 (port holder is not provider-host), nothing killed",
     g2.code === 1 && j2?.state === "not-slot" && Number(j2?.port) === port && fake.listening,
     `exit=${g2.code} json=${JSON.stringify(j2).slice(0, 160)}`);
 

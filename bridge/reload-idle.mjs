@@ -43,7 +43,7 @@
  *                                     on the very first reload after this
  *                                     change ships)
  *   4. log quiet < idleWindowMs    -> wait (a 5 s debounce after the last turn
- *                                     so the ledger end mark and Pi's final
+ *                                     so the ledger end mark and the engine's final
  *                                     session lines are on disk); past
  *                                     `maxWaitMs` give up the same way
  *   5. otherwise                   -> proceed
@@ -63,7 +63,7 @@ export function restartOutcome(exitCode) {
   if (code === 0) return { kind: "killed", retry: false, reason: "slot process stopped" };
   if (code === 76) return { kind: "mid-turn", retry: true, reason: "flash.ps1 refused: a chat started a turn before the kill" };
   if (code === 75) return { kind: "mutex-busy", retry: true, reason: "flash.ps1 refused: another engine operation holds the mutex" };
-  if (code === 1) return { kind: "not-slot", retry: false, reason: "flash.ps1 refused: the port holder is not pi-slot.mjs" };
+  if (code === 1) return { kind: "not-slot", retry: false, reason: "flash.ps1 refused: the port holder is not provider-host.mjs" };
   if (code === 3) return { kind: "nothing-listening", retry: false, reason: "flash.ps1: nothing was listening on the slot port" };
   return { kind: "unknown", retry: false, reason: `flash.ps1 exit=${exitCode}` };
 }

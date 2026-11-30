@@ -77,7 +77,7 @@ Keys live once, encrypted at rest (Windows DPAPI). Legacy files become generated
 writer, then are deleted after a measured week of zero reads. Design in cycle 01, migration later.
 
 - Evidence: 340 plaintext `bridge/go-accounts/homes/*/auth.json` copies (tail `Yj`) while the
-  shared `~/.pi/agent/auth.json` holds a different Go key (tail `zG`): the stores have drifted.
+  shared `the old agent login file (removed)` holds a different Go key (tail `zG`): the stores have drifted.
   The engine keeps `model_configs.api_key` in plaintext SQLite. (Last two characters only.)
 
 ### D8. Publishable by construction
@@ -110,10 +110,10 @@ Ports, model rows, account rows and routing policy each have one owner. Two rout
 exist today: `bridge/routing.mjs` (Claude) and the Rust engine (Go/Direct), with different
 cooldown defaults. AGENTS.md's claim that `routing.mjs` owns both is wrong and is corrected.
 
-### D12. Dead Pi paths are removed
+### D12. Dead the engine paths are removed
 
-The engine still logs "use Multitask Task on Pi Flash" (`cursor/services/background_composer.rs:49`,
-121 times on 11-20) although AGENTS.md says there is no Pi. Such strings, dead exports and the
+The engine still logs "use Multitask Task on the engine Flash" (`cursor/services/background_composer.rs:49`,
+121 times on 11-20) although AGENTS.md says there is no the engine. Such strings, dead exports and the
 pinned homes are removal work.
 
 ### D13. SUPERSEDED by D16 (was: run subagents on Hy4 Flash Free while DeepSeek is exhausted)

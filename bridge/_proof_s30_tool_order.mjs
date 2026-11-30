@@ -54,7 +54,7 @@ check(
     && body1.tools[0].cache_control.type === "ephemeral",
 );
 
-// Case 2: Pi sent cc_memory + Read. After apiRequestBody:
+// Case 2: the engine sent cc_memory + Read. After apiRequestBody:
 //   - cc_memory is swapped for the server marker {type: memory_20250818}.
 //   - web_search + web_fetch appended after.
 //   - §31: stable marker lands on the last USER-DEFINED tool (Read).
@@ -87,8 +87,8 @@ check(
   !body2.tools.find((t) => t.type === "memory_20250818").input_schema,
 );
 
-// Case 3: Pi already supplies web_fetch + web_search → no server-side variant appended.
-// The last tool is Pi's own user-defined web_fetch, which safely carries the marker.
+// Case 3: the engine already supplies web_fetch + web_search → no server-side variant appended.
+// The last tool is the engine's own user-defined web_fetch, which safely carries the marker.
 const body3 = apiRequestBody({
   model: "claude-opus-4-7",
   messages: [{ role: "user", content: "hi" }],
@@ -99,21 +99,21 @@ const body3 = apiRequestBody({
   ],
 });
 check(
-  "case 3: no server-side web_search_20250305 appended (Pi version wins)",
+  "case 3: no server-side web_search_20250305 appended (caller version wins)",
   !body3.tools.some((t) => t.type === "web_search_20250305"),
 );
 check(
-  "case 3: no server-side web_fetch_20250910 appended (Pi version wins)",
+  "case 3: no server-side web_fetch_20250910 appended (caller version wins)",
   !body3.tools.some((t) => t.type === "web_fetch_20250910"),
 );
 check(
-  "case 3: last tool (Pi web_fetch, user-defined) carries the stable 1h marker",
+  "case 3: last tool (caller web_fetch, user-defined) carries the stable 1h marker",
   body3.tools[body3.tools.length - 1].name === "web_fetch"
     && body3.tools[body3.tools.length - 1].input_schema
     && body3.tools[body3.tools.length - 1].cache_control?.ttl === "1h",
 );
 
-// Case 4: Pi sends NO user-defined tools (edge case — hypothetical, mostly
+// Case 4: the engine sends NO user-defined tools (edge case — hypothetical, mostly
 // a safety net). After apiRequestBody, body.tools has only server-side
 // entries. Pass 2 should decline to mark anything (no user-defined tool to
 // receive the marker); Pass 3 still marks system[last].

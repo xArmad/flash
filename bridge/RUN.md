@@ -1,6 +1,6 @@
 # Run the bridge
 
-The Cursor app stays. The model call goes to the Pi slot on this machine. Pi calls OpenCode Go with DeepSeek V4.1 Flash and thinking high. The Go key stays in `C:\Users\armad\.pi\agent\auth.json`. It is not in this folder.
+The Cursor app stays. The model call goes to the the engine slot on this machine. the engine calls OpenCode Go with DeepSeek V4.1 Flash and thinking high. The Go key stays in `the old agent login file (removed)`. It is not in this folder.
 
 ## If Cursor must close
 
@@ -20,7 +20,7 @@ Do not use the byok app's takeover button. That button used to close Cursor.
 
 ```powershell
 $env:NODE_PATH = "$env:APPDATA\npm\node_modules"
-node C:\Users\armad\Documents\reversecursor\bridge\pi-slot.mjs
+node C:\Users\armad\Documents\reversecursor\bridge\the old slot (removed)
 ```
 
 Health: `http://127.0.0.1:8766/health`
@@ -41,7 +41,7 @@ Invoke-RestMethod -Method PUT -Uri "http://127.0.0.1:SERVICE_PORT/__byok-api__/a
 
 `SERVICE_PORT` is `service_port` inside `network_ports` in `%USERPROFILE%\.cursor-byok-v3\cursor-byok.db`.
 
-The model channel is display name `Pi Flash`, id `deepseek-v4.1-flash`, base URL `http://127.0.0.1:8766`, chat completions, local token `pi-slot-local`, header `x-reversecursor-session: {{SessionId}}`.
+The model channel is display name `the engine Flash`, id `deepseek-v4.1-flash`, base URL `http://127.0.0.1:8766`, chat completions, local token `the old slot-local`, header `x-reversecursor-session: {{SessionId}}`.
 
 Test in `C:\Users\armad\Documents\reversecursor-playground`, not in blooup.
 

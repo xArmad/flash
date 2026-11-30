@@ -279,7 +279,7 @@ export const PROVIDER_NAMES = { anthropic: "Claude", "opencode-go": "DeepSeek (O
  * move. Shared by both routes (the Claude transport writes it into its 429,
  * the slot writes it for a Go cook with no account left). It names the
  * account, the reset time, and what the owner can do; it contains "quota
- * exceeded" on purpose: that is Pi's own non-retryable marker (pi-ai
+ * exceeded" on purpose: that is the engine's own non-retryable marker (the removed agent's
  * utils/retry.js NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN), so the cook
  * reports it once instead of retrying a known-full account three more times,
  * and it is a limit to limitHit() so the slot's own failover logic sees it.
@@ -288,7 +288,7 @@ export function limitNotice({ provider, label, resetsAt, scope = "", others = 0,
   const name = PROVIDER_NAMES[provider] || String(provider || "The provider");
   const who = label ? `${name} account "${String(label).slice(0, 60)}"` : `The ${name} account`;
   // §86: an unfunded Console key is not a window that resets; the way out is
-  // billing, and the sentence says so (still "quota exceeded" for Pi's stop rule).
+  // billing, and the sentence says so (still "quota exceeded" for the engine's stop rule).
   if (unfunded) {
     const other = PROVIDER_NAMES[provider === "anthropic" ? "opencode-go" : "anthropic"];
     const rest = others > 0

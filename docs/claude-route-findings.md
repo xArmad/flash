@@ -99,13 +99,13 @@ After the owner logged out and back into Claude Desktop (which cleared the fresh
 - The historical mint returned `ok: true, oat: true, goUntouched: true`, scope `user:inference user:file_upload user:profile` (the narrow scope the account grants; the full Code scope still refuses this org). `auth.json` was backed up to `auth.json.bak-20261029-200046` beforehand.
 - `bridge/_claude_messages_api.mjs` was added and run; `bridge/claude-messages-probe.log` holds three 200s on `claude-sonnet-5-5` and `claude-opus-4-7`. The `cache_control_echo` was 0/0 because a one-token prompt is below the model's minimum cacheable prefix — the API accepted the breakpoint, there was just nothing to cache yet. Separately, a no-system call returned 429 while the same call with Claude Code's identity line returned 200: the identity line is required, not cosmetic.
 - `bridge/claude-desktop.mjs` now has `openApiCompletion` (Messages API) as the primary path, and the existing website path becomes a fallback. `FLASH_CLAUDE_WEBSITE=1` forces the old path.
-- Four body-shape adjustments were needed, found only by running Pi's real request against the API and reading the 400 reasons:
+- Four body-shape adjustments were needed, found only by running the engine's real request against the API and reading the 400 reasons:
   - `output_config` on a trailing system message → hoisted to top level (`messages.1.output_config: Extra inputs are not permitted`).
   - `thinking.adaptive.block_binding` → dropped (`type`/`display` kept).
   - no system prompt → prepend Claude Code identity line (otherwise 429).
-  - no cache breakpoints → add two (system, last block) when Pi sets none.
+  - no cache breakpoints → add two (system, last block) when the engine sets none.
 - End-to-end proof:
-  - Real Pi turn through `bridge/_smoke_claude_api.mjs` on a staging slot: `PONG-API`, 1.7 s, `{"status":200,"effort":"high","transport":"api"}`.
+  - Real the engine turn through `bridge/_smoke_claude_api.mjs` on a staging slot: `PONG-API`, 1.7 s, `{"status":200,"effort":"high","transport":"api"}`.
   - Caching: identical request twice through the transport — first wrote 7,637 tokens, second read 7,637 and wrote 0. The website route's growing 23k → 138k prompt pattern no longer applies on the API path.
   - Tool calls: native `content_block_start` → `tool_use` → `input_json_delta` `{"text":"pong"}` → `stop_reason: tool_use`, full event set, no narration.
 - Live slot restarted on PID 59272 after the edits; supervisor 11372 unchanged.
@@ -212,11 +212,11 @@ This is the full Claude Code benefit on a real Cursor-driven multi-tool task. Co
 
 ### 20. 2026-10-29 23:32 — Deeper read of Claude Code's wire pattern found two latent spec gaps
 
-Owner asked again for the full picture. The live cache numbers were real but the transport was still passing Pi's internal content aliases straight through to Anthropic. Two latent gaps found by inspecting both a real `~/.claude/projects/.../*.jsonl` session and this chat's live Pi session:
+Owner asked again for the full picture. The live cache numbers were real but the transport was still passing the engine's internal content aliases straight through to Anthropic. Two latent gaps found by inspecting both a real `~/.claude/projects/.../*.jsonl` session and this chat's live the engine session:
 
-**(a) `type: "toolCall"` instead of `type: "tool_use"`.** The Pi session has 263 content blocks tagged `toolCall`. Anthropic's spec is `tool_use`. The live transport was emitting `toolCall` without rewriting it; the API appears lenient today but that is not guaranteed.
+**(a) `type: "toolCall"` instead of `type: "tool_use"`.** The the engine session has 263 content blocks tagged `toolCall`. Anthropic's spec is `tool_use`. The live transport was emitting `toolCall` without rewriting it; the API appears lenient today but that is not guaranteed.
 
-**(b) `thinkingSignature` instead of `signature`.** 83 of 84 thinking blocks in the Pi session carry `thinkingSignature`. Anthropic's spec expects `signature`. For `interleaved-thinking-2025-05-14` to validate the model's prior reasoning on a continuation turn, the signature field must round-trip. Without it, Opus starts cold on every follow-up — losing the mid-loop context that is the whole point of the beta.
+**(b) `thinkingSignature` instead of `signature`.** 83 of 84 thinking blocks in the the engine session carry `thinkingSignature`. Anthropic's spec expects `signature`. For `interleaved-thinking-2025-05-14` to validate the model's prior reasoning on a continuation turn, the signature field must round-trip. Without it, Opus starts cold on every follow-up — losing the mid-loop context that is the whole point of the beta.
 
 **Both fixed by one normalizer.** `normalizeBlock` in `bridge/claude-desktop.mjs` runs inside `apiRequestBody`'s message map:
 
@@ -234,7 +234,7 @@ function normalizeBlock(block) {
 
 `redacted_thinking` passes through untouched; the API returns it when a safety filter hides a thinking block, and the caller must echo it back verbatim or the block is rejected. Image blocks pass through unchanged. The four cache_control breakpoints still land correctly.
 
-**Proof.** `bridge/_proof_api_body_depth.mjs` constructs a Pi-shaped body with `toolCall` + `thinkingSignature` + `image` + `tool_use` + `tool_result`, stubs fetch, and inspects the outgoing body. Output confirms:
+**Proof.** `bridge/_proof_api_body_depth.mjs` constructs a the engine-shaped body with `toolCall` + `thinkingSignature` + `image` + `tool_use` + `tool_result`, stubs fetch, and inspects the outgoing body. Output confirms:
 - `messages[1].content[0].signature` present (was unchanged input)
 - `messages[3].content[0].signature` **rewritten from `thinkingSignature`**
 - `messages[3].content[1].type` **rewritten from `toolCall` to `tool_use`**
@@ -269,7 +269,7 @@ messages[4][0]  cache ephemeral/5m   ← current turn (rolling)
 
 - The trigger would need to be above this chat's typical input (~620k tokens), otherwise clearing fires every turn and invalidates cache (per Anthropic docs: "Tool result clearing: Invalidates cached prompt prefixes when content is cleared"). Our live chat already runs at 600k cache_read per turn without a context limit; adding clearing here would be a loss.
 - For a user running a different task that approaches the model's context ceiling, the correct trigger depends on the ceiling. There is no one-size-fits-all default.
-- The header stays on so Pi can send a `context_management` block in a future version and it will pass through untouched.
+- The header stays on so the engine can send a `context_management` block in a future version and it will pass through untouched.
 
 ### 23. 2026-10-29 23:51 — Three more fields the forwarding was silently dropping
 
@@ -306,18 +306,18 @@ The `cacheWrite1h` field being non-zero on turns that touch the stable prefix is
 
 ### 24. 2026-10-29 23:59 — The §22 TTL fix was a lie on live traffic
 
-**Wrong turn.** §22 added 1h TTL to tools+system but gated the entire block on `cacheBreakpoints(body) === 0`. The §22 proof script passed because it sent a body with no pre-set markers. Real Cursor/Pi requests always arrive with cache_control markers somewhere (default 5-min TTL), so the gate was always true-skip. On the 2026-10-29 23:55:36 live wire line this showed up as `cacheWrite5m: 61391, cacheWrite1h: 0` — the stable prefix was still being rewritten every 5 minutes.
+**Wrong turn.** §22 added 1h TTL to tools+system but gated the entire block on `cacheBreakpoints(body) === 0`. The §22 proof script passed because it sent a body with no pre-set markers. Real Cursor/the engine requests always arrive with cache_control markers somewhere (default 5-min TTL), so the gate was always true-skip. On the 2026-10-29 23:55:36 live wire line this showed up as `cacheWrite5m: 61391, cacheWrite1h: 0` — the stable prefix was still being rewritten every 5 minutes.
 
 **Root cause.** I proved the output body shape with a toy input instead of a shape taken from live traffic. The §23 fields (`cacheWrite1h` / `cacheWrite5m`) are what caught this; without that split the lie would have gone on indefinitely.
 
 **Fix.** Replaced the single gated branch in `apiRequestBody` with four passes:
 
-1. **Upgrade pass** — any pre-existing `cache_control` on `tools` or `system` gets `ttl: "1h"` written in place. Mirrors the common case where Pi caches the stable prefix at the default 5m.
-2. **Fill tools pass** — if `tools[last]` has no marker and total markers < 4, add 1h. Covers the case where Pi caches messages but leaves tools unmarked.
+1. **Upgrade pass** — any pre-existing `cache_control` on `tools` or `system` gets `ttl: "1h"` written in place. Mirrors the common case where the engine caches the stable prefix at the default 5m.
+2. **Fill tools pass** — if `tools[last]` has no marker and total markers < 4, add 1h. Covers the case where the engine caches messages but leaves tools unmarked.
 3. **Fill system pass** — same for `system[last]`.
 4. **Rolling pass** — if the body arrived with zero markers (bare-traffic early turns), add 5m markers to `messages[N-1]` and `messages[N]` within the 4-breakpoint budget.
 
-**Proof.** `bridge/_proof_cache_markers.mjs` on disk exercises all four Pi input shapes and runs 15 assertions:
+**Proof.** `bridge/_proof_cache_markers.mjs` on disk exercises all four the engine input shapes and runs 15 assertions:
 
 ```
 A) no markers           → tools=1h  system=1h  messages=5m×2  total=4
@@ -377,7 +377,7 @@ The transport now sends the first seven as a comma-joined `anthropic-beta` heade
 3. **End of the N-1 message** — so turn N+1 reads the stable prefix of turn N.
 4. **End of the current message** — rolling head so a retry of the same turn reads instead of writes.
 
-Only applied when Pi set zero breakpoints; a Pi body with explicit `cache_control` is left alone.
+Only applied when the engine set zero breakpoints; a the engine body with explicit `cache_control` is left alone.
 
 **Other defaults bumped.**
 - `max_tokens` default: 8192 → 32000. Long replies were truncating mid-thought at 8K; 32K is the pre-`output-128k` ceiling and comfortably sized.
@@ -408,7 +408,7 @@ Slot restarted twice (the first restart at 10:14:56 PM landed before the file sa
 
 | Hop | Status |
 |---|---|
-| 1. Cursor sends the order again | Closed. Both paths are stateless from Pi's view (API: body carries history; website: fallback is per-request). |
+| 1. Cursor sends the order again | Closed. Both paths are stateless from the engine's view (API: body carries history; website: fallback is per-request). |
 | 2. Second turn starts while first is going | Closed. No join/claim code touched; `_proof_retry_join` unchanged. |
 | 3. Worker dies, compacts, keeps a queued instruction | Closed. No slot or supervisor code touched. |
 | 4. Tool call handed off twice, or a tool delivery starts a second turn | Closed and now proven. `_proof_claude_api_multitool` runs two turns with a real `tool_use`/`tool_result` pair end-to-end; no narration, no retranscription, no duplicate handoff. |

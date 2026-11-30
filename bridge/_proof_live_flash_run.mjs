@@ -1,12 +1,12 @@
 /**
  * Owner plan 2026-10-26, hop 2: "Full runs."
  *
- * A live Agent composer in the reversecursor workspace must be a normal Pi
+ * A live Agent composer in the reversecursor workspace must be a normal the engine
  * Flash run: provider `opencode-go`, model `deepseek-v4.1-flash`, the effort
  * the button shows, the same system prompt and request-context bytes as an
  * earlier normal turn, and the Cursor tools executing in the window.
  *
- * This reads the Pi session files. The supervisor discards the slot's stderr
+ * This reads the the engine session files. The supervisor discards the slot's stderr
  * (`flash-supervisor.mjs` uses `stdio: "ignore"`), so there is no slot log
  * file to read; the session is the durable record of what the worker ran.
  *

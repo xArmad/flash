@@ -2,7 +2,7 @@
  * Provider host — the one local process every provider transport and the
  * Flash control panel run behind.
  *
- * It replaces the Pi agent slot (`pi-slot.mjs`): no agent, no workers, no
+ * It replaces the the engine agent slot (`the old slot (removed)`): no agent, no workers, no
  * chat sessions, no chat engine. The host mounts:
  *
  *   :8771  the Claude Messages transport (claude-desktop.mjs), which also

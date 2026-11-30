@@ -281,16 +281,6 @@ function setHotProvider(provider) {
   return { ok: true, hot: provider, ttlMs: HOT_TTL_MS };
 }
 
-// §78: the bad-outcome census (outcome-census.mjs), written every ten minutes
-// by the slot's `_audit_outcomes.mjs --write` run. One small JSON file; the
-// pill shows today's count and the tooltip its classes.
-const OUTCOMES_PATH = process.env.FLASH_OUTCOMES || join(import.meta.dirname, "outcomes-today.json");
-function outcomesToday() {
-  const row = readJson(OUTCOMES_PATH, null);
-  if (!row || typeof row !== "object" || !Number.isFinite(Number(row.total))) return null;
-  return { day: String(row.day || ""), total: Number(row.total), week: Number(row.week) || 0, classes: row.classes && typeof row.classes === "object" ? row.classes : {}, at: String(row.at || "") };
-}
-
 // §86: the Claude model list as last fetched from Anthropic (claude-models.mjs,
 // written by _sync_claude_models.mjs). The panel shows it and offers a refresh.
 const MODELS_SNAPSHOT_PATH = process.env.FLASH_CLAUDE_MODELS_SNAPSHOT || join(accountPaths().dir, "claude-models.json");
@@ -411,7 +401,6 @@ export async function controlStatus({ fresh = false } = {}) {
     routing: routingStatus(),
     login: loginStatus(),
     hot: hotProviderNow(),
-    outcomes: outcomesToday(),
     claudeModels: claudeModelsSnapshot(), // §86
   };
 }
@@ -1138,8 +1127,8 @@ export async function pinAndLoadClaude(sessionId, failed = false, servedId = "",
 
 /**
  * §78b: the sentence for a Claude limit with nowhere to move. The transport
- * answers Pi with it as a non-retryable 429 (routing.mjs limitNotice: the
- * words carry Pi's own "quota exceeded" marker), so the chat reads one line
+ * answers the engine with it as a non-retryable 429 (routing.mjs limitNotice: the
+ * words carry the engine's own "quota exceeded" marker), so the chat reads one line
  * with the account, the reset time and the way out, instead of the raw 502
  * after four silent repeats (live 2026-11-08 11:52Z).
  */

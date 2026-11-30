@@ -3,7 +3,7 @@
  *
  * Static shape proof: parses the module source and asserts the body stanza
  * ships with the right trigger, keep, clear_at_least, and exclude_tools
- * fields, that it does not clobber a Pi-supplied value, and that the beta
+ * fields, that it does not clobber a caller-supplied value, and that the beta
  * header enabling it (`context-management-2025-06-27`) is still in the
  * CLAUDE_CODE_BETAS list. The live-wire exercise is: send a request with
  * `input_tokens >= 150_000` and verify the response's `context_management`
@@ -67,7 +67,7 @@ check(
 );
 
 check(
-  "Pi-supplied context_management wins (no clobber)",
+  "caller-supplied context_management wins (no clobber)",
   /if \(!body\.context_management \|\| typeof body\.context_management !== "object"\)/.test(src),
 );
 

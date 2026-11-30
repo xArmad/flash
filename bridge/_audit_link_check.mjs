@@ -27,7 +27,7 @@ async function linker(specifier, referencing) {
     return new vm.SyntheticModule(names, function () { for (const n of names) this.setExport(n, ns[n]); }, { context, identifier: specifier });
   }
   if (specifier.startsWith("file:")) {
-    // absolute package URL (pi-slot imports Pi's dist/index.js this way)
+    // absolute package URL (the old slot imports the engine's dist/index.js this way)
     const ns = await import(specifier);
     const names = Object.keys(ns);
     return new vm.SyntheticModule(names, function () { for (const n of names) this.setExport(n, ns[n]); }, { context, identifier: specifier });

@@ -8,7 +8,7 @@
 //
 // Options:
 //   --quiet                    per-file counts only
-//   --skip-recent-min=N        skip files modified in the last N minutes (default 15, protects a live Pi session; 0 disables)
+//   --skip-recent-min=N        skip files modified in the last N minutes (default 15, protects a live the engine session; 0 disables)
 //   --roles=assistant,user     only edit JSONL messages with these roles (default: all roles)
 //   --include-signed-thinking  also edit Claude thinking blocks that carry a signature (drops the signature)
 //   --exclude=a,b              folder names to skip (default: node_modules,.git,deepseek-harness,CCursor,rea)

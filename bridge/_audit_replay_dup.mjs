@@ -1,5 +1,5 @@
 // s74 audit: does an "opening replay" user message (Earlier reply: / Earlier
-// tool result:) repeat content that is ALREADY on Pi's active branch as real
+// tool result:) repeat content that is ALREADY on the engine's active branch as real
 // assistant/toolResult messages? If yes, the model sees those turns twice.
 // Usage: node bridge/_audit_replay_dup.mjs <file.jsonl>
 import { readFileSync } from "node:fs";

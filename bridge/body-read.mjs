@@ -4,7 +4,7 @@
  *
  * `for await (const chunk of req)` rejects when the socket dies mid-body. Both
  * HTTP servers used it inside an async handler with no catch, and
- * `pi-slot.mjs` turns an unhandled rejection into `process.exit(1)`. A Stop
+ * `the old slot (removed)` turns an unhandled rejection into `process.exit(1)`. A Stop
  * press, a chat switch, or a reload during a large upload therefore ended the
  * shared slot and every open reply. This returns a value instead of throwing.
  *

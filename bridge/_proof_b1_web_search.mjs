@@ -2,9 +2,9 @@
  * §27 proof — B1 server-side `web_search_20250305` fallback.
  *
  * Shape proof over the module source + two synthetic apiRequestBody runs:
- *   1. Pi already supplied a `web_search` tool → the server-side variant
+ *   1. the engine already supplied a `web_search` tool → the server-side variant
  *      is NOT appended (no name collision).
- *   2. Pi omitted `web_search` entirely → the server-side variant is
+ *   2. the engine omitted `web_search` entirely → the server-side variant is
  *      appended, name="web_search", max_uses=5.
  *
  * This proof must not reach the real Anthropic endpoint. The imported
@@ -39,7 +39,7 @@ check(
   /max_uses:\s*5/.test(src),
 );
 check(
-  "only appended when Pi's tools do not already include a web_search name",
+  "only appended when the caller's tools do not already include a web_search name",
   /hasWebSearch\s*=\s*body\.tools\.some/.test(src)
     && /if \(!hasWebSearch\)/.test(src),
 );
@@ -55,7 +55,7 @@ if (typeof mod.apiRequestBody !== "function") {
   // intentionally skipped, and continue.
   check("apiRequestBody exported for live check (soft)", false);
 } else {
-  // Case 1: Pi supplies web_search already.
+  // Case 1: the engine supplies web_search already.
   const bodyA = mod.apiRequestBody({
     model: "claude-opus-4-7",
     messages: [{ role: "user", content: "hi" }],
@@ -65,12 +65,12 @@ if (typeof mod.apiRequestBody !== "function") {
   });
   const toolNamesA = bodyA.tools.map((t) => t.name).filter(Boolean);
   check(
-    "case A: Pi's web_search is kept, no server variant appended",
+    "case A: the caller's web_search is kept, no server variant appended",
     toolNamesA.filter((n) => n === "web_search").length === 1
       && !bodyA.tools.some((t) => t.type === "web_search_20250305"),
   );
 
-  // Case 2: Pi omits web_search entirely.
+  // Case 2: the engine omits web_search entirely.
   const bodyB = mod.apiRequestBody({
     model: "claude-opus-4-7",
     messages: [{ role: "user", content: "hi" }],
@@ -78,7 +78,7 @@ if (typeof mod.apiRequestBody !== "function") {
   });
   const serverTool = bodyB.tools.find((t) => t && t.type === "web_search_20250305");
   check(
-    "case B: no Pi web_search → server-side variant appended",
+    "case B: no caller web_search → server-side variant appended",
     Boolean(serverTool),
   );
   check(

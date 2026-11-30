@@ -131,9 +131,7 @@ async function refreshUsage(fetchImpl = globalThis.fetch, onFresh = null) {
     const accounts = Array.isArray(data?.accounts) ? data.accounts.filter((a) => a && a.enabled !== false) : [];
     const go = Array.isArray(data?.go) ? data.go.filter((a) => a && a.enabled !== false) : [];
     const hot = data?.hot === "claude" || data?.hot === "go" ? data.hot : null;
-    // §78: today's bad-outcome census (/control.outcomes, outcome-census.mjs)
-    const outcomes = data?.outcomes && Number.isFinite(Number(data.outcomes.total)) ? data.outcomes : null;
-    usageCache = { at: Date.now(), active: data?.active || null, accounts, go, hot, outcomes, error: null };
+    usageCache = { at: Date.now(), active: data?.active || null, accounts, go, hot, error: null };
     if (onFresh) { try { onFresh(data); } catch { /* never breaks the pill */ } }
   } catch (err) {
     // Keep last-known accounts so the pill never blanks mid-chat. The error
@@ -317,8 +315,6 @@ function buildTooltip() {
       }
     }
   }
-  const outcomes = outcomesBlock(usageCache);
-  if (outcomes) md.appendMarkdown(outcomes);
   const ageS = Math.max(0, Math.round((Date.now() - (usageCache.at || Date.now())) / 1000));
   md.appendMarkdown(`---\n_Updated ${ageS}s ago · click to open Flash controls_`);
   return md;
@@ -332,31 +328,14 @@ function statusText() {
   if (engineState === "busy") return "$(zap) Flash starting";
   const pair = activePair(usageCache);
   // §86: the API key's pill reads "$0.37 today" (what this key cost so far today)
-  if (pair?.api) return `$(zap) api ${formatUsd(pair.spend?.usdToday ?? 0)} today${outcomesTag(usageCache)}`;
+  if (pair?.api) return `$(zap) api ${formatUsd(pair.spend?.usdToday ?? 0)} today`;
   if (!pair || (pair.session == null && pair.week == null)) return "$(zap) Flash";
   // §69n: when the composer is set to an OpenCode-routed model the pill
   // shows OpenCode's numbers. A leading `oc` tag disambiguates the glance
   // — otherwise a 17%/0% that only moves when you flip models would read
   // as broken. Claude mode stays untagged (default read path).
   const tag = pair.provider === "go" ? "oc " : "";
-  return `$(zap) ${tag}${formatPct(pair.session)} · ${formatPct(pair.week)}w${outcomesTag(usageCache)}`;
-}
-
-// §78: the census number. Owner: "a census script ... counting bad outcomes
-// per day, the number in the pill". Today's count of turns that went wrong
-// (idle timeouts, flat replays, empty replies, crashes...: outcome-census.mjs
-// classes), nothing when the day is clean. The tooltip names the classes.
-function outcomesTag(cache) {
-  const n = Number(cache?.outcomes?.total);
-  return Number.isFinite(n) && n > 0 ? ` · $(warning)${n}` : "";
-}
-
-function outcomesBlock(cache) {
-  const o = cache?.outcomes;
-  if (!o || !Number.isFinite(Number(o.total))) return "";
-  const classes = Object.entries(o.classes || {}).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k} ${v}`).join(", ");
-  const week = Number(o.week) || 0;
-  return `**Bad outcomes today:** ${Number(o.total)}${classes ? ` (${classes})` : ""} · 7 days: ${week}\n\n`;
+  return `$(zap) ${tag}${formatPct(pair.session)} · ${formatPct(pair.week)}w`;
 }
 
 function statusBackground() {

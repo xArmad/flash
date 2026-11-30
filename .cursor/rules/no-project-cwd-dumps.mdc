@@ -19,7 +19,7 @@ Do NOT write agent-authored transcripts, dig notes, raw chat dumps, prior-chat e
 
 - Durable chat-scoped notes: the `memory` tool under `/memories/<topic>.md` — scoped to this chat only (§66f).
 - Durable cross-chat notes the user wants to share: `/memories/shared/<topic>.md`.
-- Throwaway working files: `$env:TEMP\` or `C:\Users\armad\Documents\reversecursor\bridge\pi-sessions\<session>\scratch\` (does not reach another chat).
+- Throwaway working files: `$env:TEMP\` or `C:\Users\armad\Documents\reversecursor\bridge\the old session folder (removed)\<session>\scratch\` (does not reach another chat).
 
 ## Why
 

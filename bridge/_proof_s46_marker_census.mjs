@@ -120,7 +120,7 @@ function describeCacheMarkers(body) {
   const infoPrior = describeCacheMarkers(prior);
   check("B2a: prior turn has markerMsgIdxs [18,19]", JSON.stringify(infoPrior.markerMsgIdxs) === "[18,19]");
 
-  // Next turn: Pi placed markers on msgs[20] and msgs[21] (added 2 new messages)
+  // Next turn: the engine placed markers on msgs[20] and msgs[21] (added 2 new messages)
   // but ALSO left the old markers in place on msgs[18] and msgs[19]
   const next = {
     tools: [{ name: "a", cache_control: {} }],
@@ -143,9 +143,9 @@ function describeCacheMarkers(body) {
   check("B2e: diff shows added=[20,21] removed=[]", JSON.stringify(added) === "[20,21]" && JSON.stringify(removed) === "[]");
 }
 
-// B3: Alternative hypothesis — Pi strips old markers before placing new ones
+// B3: Alternative hypothesis — the engine strips old markers before placing new ones
 {
-  // Next turn: Pi placed markers on msgs[20] and msgs[21], removed the old
+  // Next turn: the engine placed markers on msgs[20] and msgs[21], removed the old
   // ones. The prefix cache up to msgs[19] should still hit, since the
   // CONTENT at those positions is identical.
   const next = {

@@ -3,7 +3,7 @@
  * conversations.
  *
  * Why: on a Claude subscription every request re-reads the whole cached
- * history, and cache reads are what drains the 5-hour bucket (Pi's own usage
+ * history, and cache reads are what drains the 5-hour bucket (the engine's own usage
  * rows: cacheRead ~75% of per-request cost; anthropics/claude-code#49302 shows
  * the subscription meters cache reads heavily). Long sessions here grow to the
  * 700k compaction point, and ~45% of that history is old tool output (web

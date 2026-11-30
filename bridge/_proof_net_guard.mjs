@@ -3,7 +3,7 @@
  *
  * Loaded with `node --import ./_proof_net_guard.mjs` (the runner puts it in
  * NODE_OPTIONS, so every node process a proof spawns — an isolated slot copy,
- * a Pi child — inherits it).
+ * a the engine child — inherits it).
  *
  * Why: `_run_proofs.mjs --offline` classified proofs by regex over their
  * source. Four "offline" proofs reached the LIVE engine anyway (`port: 8766`,

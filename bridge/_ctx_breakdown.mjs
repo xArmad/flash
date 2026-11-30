@@ -1,5 +1,5 @@
 // §62 measurement: what is the live Claude context made of, and how much of
-// it is losslessly removable? Reads a Pi session jsonl (the exact history Pi
+// it is losslessly removable? Reads a the engine session jsonl (the exact history the engine
 // sends to the Claude service), walks the leaf→root chain, keeps everything
 // after the last compaction, applies context_edit removals, then buckets chars.
 //

@@ -249,14 +249,14 @@ const IIFE_BODY =
   //   Go:      qwen | deepseek | gpt | grok | kimi | glm | llama |
   //            mistral | gemini | minimax | yi | cohere | nova | phi |
   //            flash | pi flash (anything Cursor exposes via the OpenCode
-  //            Go gateway — including the "Pi Flash Max" label the Flash
+  //            Go gateway — including the "the engine Flash Max" label the Flash
   //            bridge itself installs into the model picker)
   // Default: claude. The Claude ratecap is the one that matters for the
   // 5h / weekly limits Flash exists to manage; if we can't tell, show it.
-  // §69n-fix 2026-11-06: owner changed picker to "Pi Flash Max" and the
+  // §69n-fix 2026-11-06: owner changed picker to "the engine Flash Max" and the
   // footer still painted Claude's 5% number. The old regex had neither
   // 'flash' nor 'pi' so detectProvider() returned null → paint used
-  // claude-branch pickPair. Added \\bflash\\b (also matches 'Pi Flash')
+  // claude-branch pickPair. Added \\bflash\\b (also matches 'the engine Flash')
   // and \\bpi\\s*flash\\b for the two-word variant some pickers show.
   "var RE_GO = /qwen|deepseek|\\bgpt\\b|grok|kimi|glm|llama|mistral|gemini|minimax|\\byi\\b|cohere|nova|\\bphi\\b|\\bflash\\b|\\bpi\\s*flash\\b/i;" +
   "var RE_CLAUDE = /opus|sonnet|haiku|claude/i;" +

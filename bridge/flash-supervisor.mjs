@@ -152,7 +152,7 @@ const restarts = new Map();
  *
  * The first attempt passed an `openSync` fd as the child's stdio. It works in
  * isolation (`_proof_slot_log.mjs`), but the live supervisor's slot wrote
- * nothing to `flash-slot.log` while `pi-slot-crash.log` captured the same
+ * nothing to `flash-slot.log` while `the old slot-crash.log` captured the same
  * crash. A pipe read in the parent avoids fd inheritance entirely: every line
  * the slot writes is appended by the supervisor, and a restart reuses the same
  * two pipes.
@@ -311,7 +311,7 @@ function startSlot() {
     // them (reading data chunks on prompt arrival triggers window flashes).
     //
     // Fix: switch detached slot stdio to "ignore". The slot's §56
-    // stderr-to-file dual-write (pi-slot.mjs) already appends every stderr
+    // stderr-to-file dual-write (the old slot (removed)) already appends every stderr
     // chunk to flash-slot.log directly via appendFileSync, so we don't lose
     // log data. The §43 rotation path that used to fire inline on pipe-data
     // now falls back to the supervisor-startup size check (line 75) which

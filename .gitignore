@@ -25,7 +25,6 @@
 /logs/
 
 # Conversations and per-chat state written by the slot
-/bridge/pi-sessions/
 # Screenshot -> Anthropic file id map and the request size census (runtime state)
 /bridge/image-offload-cache.json
 /bridge/claude-size-census.log
@@ -56,7 +55,6 @@
 /bridge/outcomes-today.json
 /bridge/*-result.txt
 /bridge/*-prompt.txt
-/bridge/pi-slot-*.txt
 /bridge/_s74_*.txt
 /bridge/context-pipeline.log*
 /bridge/*.cpuprofile

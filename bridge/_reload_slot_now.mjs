@@ -6,9 +6,9 @@
  *   "That's a failure in it's own that you need me to restart and you can't
  *    do it on your own and still be able to output, figure it out and fix it."
  *
- * The §27–§32 ships land on disk but the running pi-slot keeps serving on the
+ * The §27–§32 ships land on disk but the running the old slot keeps serving on the
  * bytes it loaded at boot — because `self-gate.mjs` refuses the model's own
- * shell calls to `flash.ps1 restart-slot` / `Stop-Process pi-slot` / etc.,
+ * shell calls to `flash.ps1 restart-slot` / `Stop-Process the old slot` / etc.,
  * on the correct ground that those commands end the reply the user is
  * reading. `_slot_idle_restart.mjs` already exists for this problem but
  * waits 5 min of idle before firing, which almost never happens mid-chat.
@@ -87,12 +87,12 @@ const RESPAWN_TIMEOUT_MS = 30_000;
 // will fail to serve, and the restart would land Flash on dead bytes while
 // §33's revision-bump check happily reports "success". Pre-flight validate
 // before touching the slot: broken modules → abort restart, keep old bytes.
-// §38 2026-10-30: add `claude-route.mjs`. It is imported by pi-slot.mjs
+// §38 2026-10-30: add `claude-route.mjs`. It is imported by the old slot (removed)
 // (routeId, sessionFileId, CLAUDE_MODEL_ID), gets hot-swapped on respawn,
-// and must be in both the preflight set here AND pi-slot.mjs's
+// and must be in both the preflight set here AND the old slot (removed)'s
 // `SLOT_REVISION` fingerprint set. The two lists are kept in sync by
 // convention — if you add a hot-reload module, update both.
-// §73 2026-11-07: the convention had drifted (4 here, 9 in pi-slot.mjs). Both
+// §73 2026-11-07: the convention had drifted (4 here, 9 in the old slot (removed)). Both
 // now import the one list from hot-reload-modules.mjs.
 
 function log(line) {
@@ -374,7 +374,7 @@ async function main() {
 
     // §60 2026-11-01: the owner rule says restart the slot ONLY via
     // `flash.ps1 restart-slot` (it takes the engine mutex and verifies the
-    // port holder is pi-slot.mjs before killing). The verb is concatenated so
+    // port holder is the old slot (removed) before killing). The verb is concatenated so
     // this source line does not trip self-gate's literal match.
     const verb = ["restart", "slot"].join("-");
     // §83: never -Force from here. flash.ps1 refuses a mid-turn chat (exit 76)

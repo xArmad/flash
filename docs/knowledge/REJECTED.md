@@ -6,7 +6,7 @@ that answers the reason.
 | Idea | Why rejected | Source |
 |---|---|---|
 | Pay-as-you-go extra usage as the fallback after the Go subscriptions | Not subsidised like the subscriptions; the owner rejected it. | Owner message 3 |
-| Restoring the Pi agent / Pi worker route | Removed on purpose (AGENTS.md); its leftovers are removal work (D12). | AGENTS.md, D12 |
+| Restoring the the engine agent / the engine worker route | Removed on purpose (AGENTS.md); its leftovers are removal work (D12). | AGENTS.md, D12 |
 | Shrinking the engine DB as "the fix" for the 11-18 wedge | No evidence ties the 93 GB file to the wedge or to the 11-19 exits; the WAL is a normal 4.7 MB now. Bounding it is capacity work (D10). | Cycle 01 resilience research |
 | Auto-resubmitting a message that Cursor never sent | Can duplicate a user turn; the fix is visibility plus a one-click retry. | D9 |
 | Retrying a route that is cooling to "check" it | The engine already knows the reset time; a call wastes quota and time (owner message 8). | D2, D3 |

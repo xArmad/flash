@@ -1,6 +1,6 @@
 /**
  * @proof-kind live  (queries the running byok service)
- * Prove Tab stays Public (not Pi Flash) under takeover.
+ * Prove Tab stays Public (not the engine Flash) under takeover.
  * Reads byok settings API — StreamCpp forwards to PUBLIC_TAB_SERVICE_URL.
  */
 const port = Number(process.env.BYOK_SERVICE_PORT || 56374);

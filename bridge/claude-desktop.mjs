@@ -41,7 +41,7 @@ import { offloadCache, makeUploader } from "./image-offload-store.mjs";
 // on the way OUT by fitBodyToLimit; this only bounds local memory.
 const INCOMING_BODY_CEILING_BYTES = 256 * 1024 * 1024;
 // §74: the revert-refusal strip and the context dedupe no longer run here.
-// They are shared passes (bridge/context-pipeline.mjs) that the Pi extension
+// They are shared passes (bridge/context-pipeline.mjs) that the the engine extension
 // runs before EVERY provider request, so DeepSeek gets them too. This file
 // keeps only Anthropic-specific passes (PROVIDER_PASSES.anthropic there).
 import { elideStale, shouldElideForWindow } from "./stale-elide.mjs";
@@ -137,7 +137,7 @@ export function noteWire({ model, effort, status, promptChars, transport, usage,
   // requests 18 seconds apart. promptChars grew by 1,193 (0.07%),
   // systemChars/toolsChars unchanged, no compact event in flash-slot.log.
   // The only remaining explanation is a cache_control MARKER POSITION
-  // shift — either Pi placed the marker on a different message index this
+  // shift — either the engine placed the marker on a different message index this
   // turn, or there were >4 markers and Anthropic silently dropped the
   // oldest. §46 logs the total marker count and WHERE they sit so the
   // next drift occurrence pinpoints the movement:
@@ -146,8 +146,8 @@ export function noteWire({ model, effort, status, promptChars, transport, usage,
   //   markersInSystem: how many are in body.system
   //   markerMsgIdxs:   positions (indexes) of markers inside body.messages
   // A drift pair where markerMsgIdxs differs by 1 (e.g. [18,19] → [19,20])
-  // confirms Pi is placing markers on moving targets; the fix would be to
-  // either pin markers to stable positions or override Pi's placement.
+  // confirms the engine is placing markers on moving targets; the fix would be to
+  // either pin markers to stable positions or override the engine's placement.
   if (markerInfo) {
     if (typeof markerInfo.markerCount === "number") row.markerCount = markerInfo.markerCount;
     if (typeof markerInfo.markersInTools === "number") row.markersInTools = markerInfo.markersInTools;
@@ -893,14 +893,14 @@ export function describeCacheMarkers(body) {
 }
 
 /**
- * Pi already sends Anthropic-shaped messages, so the API body is its body.
+ * the engine already sends Anthropic-shaped messages, so the API body is its body.
  * Two things are added: Claude Code's identity line, which the oat token is
  * refused without (a bare call answered 429, the same call with it 200), and
- * cache breakpoints when Pi set none. output_config is moved from the trailing
+ * cache breakpoints when the engine set none. output_config is moved from the trailing
  * system message to the top level; see apiRequestBody.
  */
 /**
- * Rewrite Pi's content-block aliases to Anthropic's schema. Pi stores an
+ * Rewrite the engine's content-block aliases to Anthropic's schema. the engine stores an
  * assistant turn with `type: "toolCall"` + `thinkingSignature`; Anthropic
  * expects `tool_use` + `signature`. A thinking block without `signature`
  * fails the interleaved-thinking continuity check and is treated as if
@@ -1102,7 +1102,7 @@ export function loadClaudeCodeSkills(overrideRoot) {
  *
  * Safety:
  *   - Idempotent (block carries a stable `<always_apply_skills>` opener; the
- *     push guards against re-adding when Pi's system already has it).
+ *     push guards against re-adding when the engine's system already has it).
  *   - Per-skill body cap of 24 KiB so a pathologically large SKILL.md cannot
  *     blow up the prompt (current largest: document-changes @ 17.6 KiB).
  *   - Process-lifetime cache keyed by resolved skills root + list hash so a
@@ -1113,8 +1113,8 @@ export function loadClaudeCodeSkills(overrideRoot) {
  *     result returns null so the push is suppressed.
  */
 // §72 2026-11-07 — The always-apply loader moved to bridge/always-skills.mjs
-// so pi-slot.mjs (the OpenCode/Pi route) can inject the SAME block. The
-// Claude route and the Pi route now share one content source, one list, one
+// so the old slot (removed) (the OpenCode/the engine route) can inject the SAME block. The
+// Claude route and the the engine route now share one content source, one list, one
 // skipped-set, one cache. Keeping the names re-exported preserves the §71
 // proof's import surface (`loadAlwaysApplySkills`, `ALWAYS_APPLY_SKILLS`,
 // `parseAlwaysSkillsMdc`, `resolveAlwaysApplyList`).
@@ -1134,10 +1134,10 @@ export {
 import { loadAlwaysApplyBlock, bodyHasAlwaysBlock } from "./always-skills.mjs";
 // §82: the max_tokens cap arithmetic lives with the compaction policy (one
 // source for how a chat uses its window: trigger, verbatim share, output room).
-import { charsPerTokenMeter, outputRoom } from "./compaction-policy.mjs";
+import { charsPerTokenMeter, outputRoom } from "./output-room.mjs";
 
 // §57 → §61b 2026-11-01 — the revert-refusal detector and strip moved to
-// bridge/revert-refusal.mjs (shared with pi-slot.mjs). See that file's header
+// bridge/revert-refusal.mjs (shared with the old slot (removed)). See that file's header
 // for why §57/§57b/§57c never reached the wire (the strip ran after fetch had
 // sent the body) and why the detector was tightened. openApiCompletion now
 // applies it BEFORE serializing the request.
@@ -1151,12 +1151,12 @@ export function noteBodyTokens(bodyChars, contextTokens) {
 
 /**
  * §82: cap `body.max_tokens` so input + max_tokens stays under the model's
- * window (the Messages API refuses otherwise, with an error Pi does not
+ * window (the Messages API refuses otherwise, with an error the engine does not
  * treat as overflow). Mutates the body; returns what happened for the log.
- * The window is the Claude models' 1M (CLAUDE_CONTEXT_WINDOW in pi-slot is
+ * The window is the Claude models' 1M (CLAUDE_CONTEXT_WINDOW in the old slot is
  * the same figure; a per-model override is not needed while every live Claude
  * model is a 1M model, and a smaller one only makes the API's own "prompt is
- * too long" fire earlier, which Pi recovers from).
+ * too long" fire earlier, which the engine recovers from).
  */
 export function applyOutputRoom(body, { windowTokens = 1_000_000, meter = bodyTokenMeter } = {}) {
   const requested = Number(body?.max_tokens) || 0;
@@ -1216,7 +1216,7 @@ function noteThinkingShape(model, from, effort) {
 
 export function apiRequestBody(anthropicBody, { apiKey = false, effective = effectiveRequest(anthropicBody) } = {}) {
   const body = { ...anthropicBody, stream: true };
-  // §92 2026-11-10: Pi adds a top-level `fallbacks` array when the model entry
+  // §92 2026-11-10: the engine adds a top-level `fallbacks` array when the model entry
   // carries `compat.allowedFallbackModels`. Its models-store entry for
   // claude-fable-5-2 does (opus-5), and the API answered every Fable 5.2 turn
   // 400 "fallbacks: Extra inputs are not permitted" (claude-wire.log
@@ -1235,14 +1235,14 @@ export function apiRequestBody(anthropicBody, { apiKey = false, effective = effe
     }
   }
   delete body.output_config;
-  // output-128k-2025-02-19 lifts the ceiling to 128k; keep Pi's own value when
+  // output-128k-2025-02-19 lifts the ceiling to 128k; keep the engine's own value when
   // it set one, else 64000. 32000 was still clipping Opus replies that mixed
   // long thinking with long tool arguments (§25). 128000 is reserved for a
   // client that explicitly requests it; a blanket default that high can waste
   // quota on short turns. 64000 covers every reply shape we've seen in the
   // wire log over the past week without approaching the subscription cap.
   if (!Number(body.max_tokens)) body.max_tokens = 64000;
-  // Pi sends the active effort as output_config on a trailing system message
+  // the engine sends the active effort as output_config on a trailing system message
   // with empty content; the API answers "messages.1.output_config: Extra
   // inputs are not permitted". It does accept effort at the top level, so the
   // last one is hoisted there and the empty carrier messages are dropped.
@@ -1252,7 +1252,7 @@ export function apiRequestBody(anthropicBody, { apiKey = false, effective = effe
     .map((message) => {
       if (!message || typeof message !== "object") return message;
       const { output_config, ...rest } = message;
-      // Pi stores assistant content as `toolCall` and `thinkingSignature`;
+      // the engine stores assistant content as `toolCall` and `thinkingSignature`;
       // Anthropic expects `tool_use` and `signature`. Without `signature`
       // on a thinking block, the interleaved-thinking beta cannot validate
       // the model's prior reasoning and treats the block as unattested, so
@@ -1312,14 +1312,14 @@ export function apiRequestBody(anthropicBody, { apiKey = false, effective = effe
     delete body.output_config;
   }
   // §87 2026-11-10 (restored in §88): Fable 5.2 and the other adaptive-always
-  // families refuse Pi's legacy `thinking: { type: "enabled", budget_tokens }`
+  // families refuse the engine's legacy `thinking: { type: "enabled", budget_tokens }`
   // with 400 "thinking.type.enabled is not supported for this model". The
   // legacy shape arrives when the worker's models.json entry for the model
   // has no request shape (the §86 sync wrote such an entry for
   // claude-fable-5-2; §88 makes the sync inherit the shape, so a worker
   // started since then sends adaptive thinking and the picked effort itself).
   // This is the net under that: the request is rewritten to adaptive so the
-  // turn is served, and because a rewritten request carries NO effort (Pi sent
+  // turn is served, and because a rewritten request carries NO effort (the engine sent
   // none: it had clamped the pick and spent it as a budget), every rewrite is
   // logged and marked on the wire row. It ran silently on 2026-11-10 and the
   // owner's xhigh pick went out as the model default for every request.
@@ -1340,7 +1340,7 @@ export function apiRequestBody(anthropicBody, { apiKey = false, effective = effe
   // compaction, a different tool list — makes the API refuse the whole
   // request: 400 "Invalid `signature` in `thinking` block. The block is bound
   // to a different conversation" (platform.claude.com/docs/en/build-with-claude/
-  // thinking-troubleshooting). The documented remedy is the one Pi already
+  // thinking-troubleshooting). The documented remedy is the one the engine already
   // sends: `thinking.block_binding.prefix_mismatch_behavior: "drop_block"`
   // with the `thinking-binding-controls-2026-08-01` beta, under which the API
   // drops the stale block itself and lists it in `input_transformations`.
@@ -1403,10 +1403,10 @@ export function apiRequestBody(anthropicBody, { apiKey = false, effective = effe
   // SKILL.md named in ALWAYS_APPLY_SKILLS so the model sees the content
   // directly instead of being told to Read the files first (which it
   // demonstrably fails to do; see loadAlwaysApplySkills header). Idempotent
-  // via the `<always_apply_skills>` opener check so Pi's own copy, a retry,
+  // via the `<always_apply_skills>` opener check so the engine's own copy, a retry,
   // or a second turn never duplicates the block.
-  // §73: the check covers messages too — Pi's first user message already
-  // carries the block on every Pi-routed chat, so adding it here doubled it.
+  // §73: the check covers messages too — the engine's first user message already
+  // carries the block on every engine-routed chat, so adding it here doubled it.
   const alwaysApply = loadAlwaysApplyBlock();
   if (alwaysApply && !bodyHasAlwaysBlock(system, body.messages)) {
     system.push({ type: "text", text: alwaysApply });
@@ -1416,7 +1416,7 @@ export function apiRequestBody(anthropicBody, { apiKey = false, effective = effe
   // §30 2026-10-30 — Tool-set mutations run BEFORE the cache-breakpoint pass
   // so the stable-prefix marker lands on the FINAL tool position. Before this
   // reorder:
-  //   - Pass 2 marked body.tools[last] with STABLE_TTL (the Pi tool at the
+  //   - Pass 2 marked body.tools[last] with STABLE_TTL (the the engine tool at the
   //     tail of the array).
   //   - Then §28 memory promotion could swap that tail element and drop its
   //     cache_control along with the schema.
@@ -1428,7 +1428,7 @@ export function apiRequestBody(anthropicBody, { apiKey = false, effective = effe
   // real final tool list. Comments on each stanza are preserved for context.
 
   // §28 2026-10-30 — Server-side `memory_20250818` promotion. The §27 ship
-  // registered the memory logic on Pi as `cc_memory` / `memory` with a full
+  // registered the memory logic on the engine as `cc_memory` / `memory` with a full
   // schema and did the dispatch locally. That works, but Anthropic's server
   // adds a trained "check memory first" nudge to Claude's system prompt
   // ONLY when the tools array carries the magic marker
@@ -1438,7 +1438,7 @@ export function apiRequestBody(anthropicBody, { apiKey = false, effective = effe
   //   2. Keeps one and replaces it with the magic marker.
   //   3. Drops the other alias so the server does not see two tools with
   //      colliding roles.
-  // Pi registers both names on the same handler (see pi-cursor-memory.ts),
+  // the engine registers both names on the same handler (see the removed the engine bridge),
   // so the model's `tool_use(name="memory")` still dispatches locally.
   if (Array.isArray(body.tools)) {
     const memoryIdx = body.tools.findIndex(
@@ -1458,9 +1458,9 @@ export function apiRequestBody(anthropicBody, { apiKey = false, effective = effe
 
   // §27 2026-10-30 — Backlog B1: server-side `web_search_20250305` tool as
   // a fallback. Cursor exposes its own `web_search` tool in Agent mode, and
-  // Pi forwards it to the API as a user-defined tool with the same name. In
+  // the engine forwards it to the API as a user-defined tool with the same name. In
   // Ask and Plan modes Cursor strips mutating tools; if it also strips
-  // `web_search` (or Pi omits it for any reason), the model loses web
+  // `web_search` (or the engine omits it for any reason), the model loses web
   // access. Adding Anthropic's server-side variant **only when the name is
   // not already in `tools`** gives the model search in those modes without
   // double-registering and without stealing the result shape Cursor's own
@@ -1504,7 +1504,7 @@ export function apiRequestBody(anthropicBody, { apiKey = false, effective = effe
   stabilizePrefix(body);
 
   // Up to four cache breakpoints per request. Two cases to handle:
-  //   (a) Pi/Cursor already placed cache_control markers (common on real
+  //   (a) the engine/Cursor already placed cache_control markers (common on real
   //       traffic). The default TTL is 5 min, so even the stable prefix
   //       (tools + system) gets evicted every ~5 min idle. We upgrade any
   //       marker on tools or on system to 1h in place.
@@ -1521,12 +1521,12 @@ export function apiRequestBody(anthropicBody, { apiKey = false, effective = effe
   // instead of 1.25x; break-even on the stable prefix is ~10 min of idle.
   const STABLE_TTL = { type: "ephemeral", ttl: "1h" };
   const ROLLING_TTL = { type: "ephemeral" };
-  // §74 2026-11-07 — Pass 0: strip Pi's message markers and Pi's non-last
+  // §74 2026-11-07 — Pass 0: strip the engine's message markers and the engine's non-last
   // system markers FIRST (this is the §49 pre-step; it used to run after
   // Pass 3). Pass 2/3 check `cacheBreakpoints(body) < 4`, and that count
-  // still included markers this strip was about to delete. When Pi already
+  // still included markers this strip was about to delete. When the engine already
   // used all four breakpoints, Pass 3 skipped system[last], the strip then
-  // removed Pi's system[0] marker, and the request went out with NO system
+  // removed the engine's system[0] marker, and the request went out with NO system
   // breakpoint (_proof_cache_markers case D: tools 1 + system 0 + messages 2).
   // It surfaced when §71 made system two blocks long. Stripping first makes
   // the count honest; the final layout is tools 1 + system 1 + messages 2.
@@ -1552,18 +1552,18 @@ export function apiRequestBody(anthropicBody, { apiKey = false, effective = effe
     });
   }
   // Pass 1: upgrade any pre-existing marker on tools/system to 1h in place.
-  // This handles Pi/Cursor already caching the stable prefix at the default
+  // This handles the engine/Cursor already caching the stable prefix at the default
   // 5-min TTL (the common live-traffic case).
   //
   // §37 2026-10-30: STRIP cache_control from any tool with `defer_loading: true`.
   // Anthropic refuses that combination with HTTP 400 "Tools with defer_loading
-  // cannot use prompt caching". Pi's `__pi_deferred_placeholder__` tool is the
-  // live case — Pi marks it with cache_control for its own 5m-default
+  // cannot use prompt caching". the engine's `deferred-placeholder` tool is the
+  // live case — the engine marks it with cache_control for its own 5m-default
   // prefix bookkeeping, and until §37 Pass 1 blindly upgraded that marker to
   // 1h instead of stripping it. The 400 cascades: every subsequent turn
   // retries with the same bad body, the slot log fills with "api refused
   // (400)" + "website: refused create", and the parent agent sees "No active
-  // Pi turn for this session" on every tool call because the conversation
+  // the engine turn for this session" on every tool call because the conversation
   // state can't advance past the refusal. See docs/CHANGES.md §37.
   if (Array.isArray(body.tools)) {
     body.tools = body.tools.map((tool) => {
@@ -1606,7 +1606,7 @@ export function apiRequestBody(anthropicBody, { apiKey = false, effective = effe
   //   - If the body has only server-side tools (no user-defined ones), no
   //     tool-position marker is placed — passes 3 and 4 still mark system
   //     and messages, so the stable prefix is still cached.
-  //   - If Pi already placed a cache_control anywhere in body.tools (Pass 1
+  //   - If the engine already placed a cache_control anywhere in body.tools (Pass 1
   //     upgraded it to 1h), this pass skips (hasCacheControl check on the
   //     last user-defined tool).
   const hasCacheControl = (b) => b && typeof b === "object" && b.cache_control;
@@ -1649,14 +1649,14 @@ export function apiRequestBody(anthropicBody, { apiKey = false, effective = effe
   // message pair). Full dataset in prefix-drift-detect.mjs --window=400
   // across 2026-10-31T18:50 through 21:32: five drifts, all +2 shifts.
   //
-  // Root cause: Pi (or an upstream layer) placed cache_control on the LAST
+  // Root cause: the engine (or an upstream layer) placed cache_control on the LAST
   // message each turn. Anthropic's cache lookup matches content hashes up
   // to AND INCLUDING the marker position. Turn T had its marker at [N-1
   // of turn T]; turn T+1 has it at [N+1 of turn T] (= [N-1 of turn T+1]).
   // Those are DIFFERENT content hashes because turn T+1's hash includes
   // the new user+assistant pair. Cache miss, 400k+ token rebuild.
   //
-  // The fix: STRIP all Pi-placed message markers so Pi's single moving
+  // The fix: STRIP all caller-placed message markers so the engine's single moving
   // marker doesn't fight ours, then unconditionally place TWO rolling
   // markers at [N-3] and [N-1]:
   //   - [N-1] = new rolling head, for next turn's prefix (standard pattern)
@@ -1664,9 +1664,9 @@ export function apiRequestBody(anthropicBody, { apiKey = false, effective = effe
   //     so this turn's cache lookup at [N-3] matches the previous turn's
   //     stored cache at [N-1 of prior].
   //
-  // Trade-off: pre-§49 kept Pi's own 5m-TTL marker on real traffic (never
-  // ran this pass when any marker existed). §49 overwrites Pi's placement.
-  // Pi's own prefix bookkeeping may use that marker — if so, Pi fetches
+  // Trade-off: pre-§49 kept the engine's own 5m-TTL marker on real traffic (never
+  // ran this pass when any marker existed). §49 overwrites the engine's placement.
+  // the engine's own prefix bookkeeping may use that marker — if so, the engine fetches
   // without a cache hit, pays full tokens once, then benefits from the
   // stable 2-marker layout on every subsequent turn. Net: observed drift
   // rate 3.75% × ~400k tokens/drift goes to 0.
@@ -1681,15 +1681,15 @@ export function apiRequestBody(anthropicBody, { apiKey = false, effective = effe
   // (already in CLAUDE_CODE_BETAS). 1h costs 2x base per cache-write
   // instead of 1.25x; break-even on the stable prefix is ~10 min of idle.
   //
-  // §49 PRE-STEP (REVISED 17:05): strip Pi's message markers AND Pi's extra
+  // §49 PRE-STEP (REVISED 17:05): strip the engine's message markers AND the engine's extra
   // system markers (keep only system[last] from Pass 3). Observation after
   // first §49 ship: live rows at 22:03 showed markerMsgIdxs=[4] (single
   // marker at N-3) because the breakpoint cap was already 4 before §49's
-  // [N-1] placement could fire. Breakdown: tools:1 + system:2 (Pi placed
+  // [N-1] placement could fire. Breakdown: tools:1 + system:2 (the engine placed
   // one on system[0], Pass 3 planned another on system[last]) + messages:1
   // from §49's N-3 placement = 4. Then N-1 placement skipped.
   //
-  // Fix: strip Pi's system markers too. Pass 3 will add exactly one at
+  // Fix: strip the engine's system markers too. Pass 3 will add exactly one at
   // system[last]. Final layout: tools:1 + system:1 + messages:2 = 4. Both
   // [N-3] and [N-1] message markers now fit under the cap.
   //
@@ -1732,7 +1732,7 @@ export function apiRequestBody(anthropicBody, { apiKey = false, effective = effe
   //   - exclude_tools keeps results that carry durable state: memory /
   //     cc_memory (the scratch would vanish), Read (keeps the model from
   //     re-reading a file), cc_skill / web_search / web_fetch.
-  //   - Pi's own `context_management` wins if it set one.
+  //   - the engine's own `context_management` wins if it set one.
   // History (§74d: the old §27 bullets described 150k/10k, values that no
   // longer ship, and contradicted the code; they are summarised here):
   // §27 2026-10-30 introduced it at 150k / clear_at_least 10k.
@@ -1813,7 +1813,7 @@ const CLAUDE_CODE_BETAS = [
   "context-1m-2025-08-07",
   // §25 2026-10-30: The on-demand compaction block. Pure header until a client
   // sends a `compaction` body field; we don't send one, so this is dormant.
-  // Kept on so a future Pi/Cursor version can switch it on without a redeploy.
+  // Kept on so a future the engine/Cursor version can switch it on without a redeploy.
   // Probe confirmed 200 OK.
   "compact-2026-09-04",
   // §86 2026-11-10: lets `thinking.block_binding.prefix_mismatch_behavior`
@@ -1883,7 +1883,7 @@ function stableUserId(token) {
  * handle is a transient server bounce — 529 overloaded_error, 500, 502,
  * 503 — which Anthropic recommends retrying with exponential backoff.
  * Without a retry, a 1-second blip on Anthropic's side becomes a user-facing
- * tool_use failure, Pi aborts the turn, and Cursor sees "Claude Messages
+ * tool_use failure, the engine aborts the turn, and Cursor sees "Claude Messages
  * API refused". This policy:
  *
  *   - Retry 529/503 (overloaded / unavailable) and 500/502 (upstream flake)
@@ -2019,7 +2019,7 @@ export async function openApiCompletion(anthropicBody, sessionId = "", auth = nu
     if (revert.forget) forgetKeepalive(sessionId);
   } catch {}
   // §62 (context dedupe + shell compaction) runs here, in the one API request
-  // path, before the body is serialized. Pi used to run it upstream in its
+  // path, before the body is serialized. the engine used to run it upstream in its
   // context hook; that hook no longer exists, so the transport owns the pass.
   let dedupeStats = null;
   try {
@@ -2062,15 +2062,15 @@ export async function openApiCompletion(anthropicBody, sessionId = "", auth = nu
       process.stderr.write(`claude-desktop §63 elide skipped: ${String(error?.message || error).slice(0, 160)}\n`);
     }
   }
-  // Only attach metadata.user_id if Pi didn't already set a metadata block.
-  // Pi has first dibs on this field; our fallback is strictly additive.
+  // Only attach metadata.user_id if the engine didn't already set a metadata block.
+  // the engine has first dibs on this field; our fallback is strictly additive.
   if (!body.metadata || typeof body.metadata !== "object") {
     body.metadata = { user_id: stableUserId(token) };
   } else if (!body.metadata.user_id) {
     body.metadata = { ...body.metadata, user_id: stableUserId(token) };
   }
   const model = String(body.model || "claude-sonnet-5-5");
-  // §83: the effort that actually goes out. Pi sets the top-level
+  // §83: the effort that actually goes out. the engine sets the top-level
   // output_config to a fixed "high" placeholder and carries the real level in
   // a trailing system message; apiRequestBody hoists that one into
   // body.output_config. The wire log used to read the placeholder, so every
@@ -2078,14 +2078,14 @@ export async function openApiCompletion(anthropicBody, sessionId = "", auth = nu
   // (verified with _audit_s83_effort_levels.mjs: max reaches the provider).
   const effort = typeof body?.output_config?.effort === "string" ? body.output_config.effort : "";
   // §82 (PROVIDER_PASSES "output-room"): the Messages API refuses a request
-  // whose input + max_tokens exceeds the window, with an error Pi does not
-  // recognise as overflow, so a chat that reached window − 128K (Pi's catalog
+  // whose input + max_tokens exceeds the window, with an error the engine does not
+  // recognise as overflow, so a chat that reached window − 128K (the engine's catalog
   // max_tokens for every Claude model) would be stuck there. Shrink max_tokens
   // toward the floor as the input nears the top; the estimate uses the
   // chars-per-token the wire measured on the last replies (4.0 on the owner's
   // chats, 3.5 until measured). The window is the model's 1M; a body that
   // leaves less than the floor goes out as is and the API's "prompt is too
-  // long" is the error Pi compacts and retries on.
+  // long" is the error the engine compacts and retries on.
   const outputRoomStats = applyOutputRoom(body, { windowTokens: factsFor(model).contextWindow || 1_000_000 });
   // 2026-11-20: never send a body the API will refuse for size. Only acts
   // when the request is over the budget; then it removes the OLDEST images
@@ -2433,14 +2433,14 @@ const FORWARD = new Set([
   "content_block_delta",
   "content_block_stop",
   // §74: Anthropic's mid-stream error (overloaded_error, api_error) must reach
-  // Pi. Dropped, the stream then "ended" and a synthetic end_turn made a
-  // truncated answer look finished. Forwarded, Pi's own retry re-sends the
+  // the engine. Dropped, the stream then "ended" and a synthetic end_turn made a
+  // truncated answer look finished. Forwarded, the engine's own retry re-sends the
   // request and completes it (_audit_pi_stream_error.mjs: 2 requests, full
   // answer, versus 1 request and the half answer accepted as final).
   "error",
 ]);
 
-/** §74: an SSE error event for Pi, for a stream that broke before message_stop. */
+/** §74: an SSE error event for the engine, for a stream that broke before message_stop. */
 function streamCutError(detail) {
   return { type: "error", error: { type: "api_error", message: `Claude stream ended before message_stop (${detail}); retry the request` } };
 }
@@ -2465,7 +2465,7 @@ export function startClaudeTransport(port = 8771, { background = !SANDBOXED } = 
    // §35 2026-10-30: outer guard. §32 was a one-line typo (`opened.requestId`
    // read before `opened` was assigned) that threw inside this async callback,
    // outside any try. Node turned it into an unhandledRejection, the
-   // pi-slot.mjs handler called process.exit(1), the supervisor respawned on
+   // the old slot (removed) handler called process.exit(1), the supervisor respawned on
    // the same bad bytes, and every real completion was dead while /health
    // stayed 200. The inner try/catch blocks around pinAndLoad/openCompletion
    // (:1588–1620) and the SSE loop (:1671–1750) are kept exactly as freebuff
@@ -2474,7 +2474,7 @@ export function startClaudeTransport(port = 8771, { background = !SANDBOXED } = 
    // a throw in the gaps (dynamic import, handleControl, body read, routing,
    // writeHead between the inner blocks) answers the one request with 500 or
    // just logs instead of taking down the whole slot. The process-level
-   // uncaughtException handler in pi-slot.mjs is unchanged, so a throw that
+   // uncaughtException handler in the old slot (removed) is unchanged, so a throw that
    // somehow escapes this wrapper (e.g. from a timer callback already
    // detached) still ends the process the way it did before.
    try {
@@ -2565,9 +2565,9 @@ export function startClaudeTransport(port = 8771, { background = !SANDBOXED } = 
       //
       // §78b: one move per saved account with room (MAX_ACCOUNT_MOVES), not
       // one in total: with three accounts, the second one full too used to
-      // end as a raw 502. A limit with nowhere left to move answers Pi with
+      // end as a raw 502. A limit with nowhere left to move answers the engine with
       // a non-retryable 429 carrying the notice (account, reset, way out), so
-      // Pi reports it once instead of repeating the full account three times.
+      // the engine reports it once instead of repeating the full account three times.
       let pinnedSession = null;
       // §88: a limit moves the TURN, not the owner's pick. When the row the
       // owner picked can serve again (its limit's reset has passed), this
@@ -2635,7 +2635,7 @@ export function startClaudeTransport(port = 8771, { background = !SANDBOXED } = 
       const message = error instanceof Error ? error.message : String(error);
       const status = Number(error?.status) === 429 ? 429 : 502;
       const headers = { "content-type": "application/json" };
-      // Pi's provider-level retry honours this (pi-ai provider-retry.js); its
+      // the engine's provider-level retry honours this (the removed agent's provider-retry.js); its
       // agent-level retry stops on the notice's own words.
       if (error?.noRetry) headers["x-should-retry"] = "false";
       res.writeHead(status, headers);
@@ -2720,7 +2720,7 @@ export function startClaudeTransport(port = 8771, { background = !SANDBOXED } = 
             const kind = String(event.content_block?.type || "unknown");
             turnUsage.blocks = `${turnUsage.blocks ? `${turnUsage.blocks},` : ""}${kind}`;
           }
-          // §86: pi-ai reads input_transformations on message_delta as well as
+          // §86: the removed agent's reads input_transformations on message_delta as well as
           // message_start; whichever event carries the list, the row gets it.
           if (event.type === "message_delta" && turnUsage && Array.isArray(event.input_transformations) && event.input_transformations.length) {
             turnUsage.thinkingDropped = event.input_transformations.length;
@@ -2766,7 +2766,7 @@ export function startClaudeTransport(port = 8771, { background = !SANDBOXED } = 
           }
           if (event.type === "ping") continue;
           if (event.type === "error") {
-            // §74: hand the error to Pi (it retries) and end the reply.
+            // §74: hand the error to the engine (it retries) and end the reply.
             sawError = true;
             writeEvent(res, event);
             process.stderr.write(`claude-desktop stream error forwarded: ${JSON.stringify(event.error || {}).slice(0, 200)}\n`);

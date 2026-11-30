@@ -25,7 +25,6 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
-import { legacyPiFilePresent } from "./credentials.mjs";
 
 const run = promisify(execFile);
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -165,7 +164,6 @@ function flashInstall() {
     opencodeKeys: count(path.join(HERE, "go-accounts")),
     claudeAccounts: count(path.join(HERE, "claude-accounts")),
     claudeOAuth: Boolean(credentials?.anthropic?.access),
-    legacyPiFile: legacyPiFilePresent(),
     engineState: readJson(path.join(HERE, "flash-engine-state.json")),
   };
 }
@@ -189,7 +187,6 @@ export function findings(r) {
   add("extension", Boolean(r.cursor.extension?.hasExtensionJs && r.cursor.extension?.linkedToThisInstall), r.cursor.extension ? `extension ${r.cursor.extension.folder} linked=${r.cursor.extension.linkedToThisInstall}` : "Flash extension not installed in Cursor", "Run the installer again (it re-links the extension; a Cursor update can drop it).");
   const keys = r.flash.opencodeKeys;
   add("deepseek-rows", keys === 0 || r.engine.db.deepseekRows >= 1, `${keys} OpenCode key(s), ${r.engine.db.deepseekRows ?? 0} DeepSeek picker row(s)`, "The host writes one row per key within a minute; if this stays 0, see slot.log 'go rows'.");
-  add("no-pi", true, r.flash.legacyPiFile ? "an old Pi login file exists (read once for import, never needed)" : "no Pi file (not needed)");
   return out;
 }
 

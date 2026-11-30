@@ -5,7 +5,7 @@
  *
  * The old handlers did `for await (const chunk of req)` with no catch. A Stop
  * press, a chat switch, or a reload during a large upload rejected that read;
- * `pi-slot.mjs` turns an unhandled rejection into `process.exit(1)`. This
+ * `the old slot (removed)` turns an unhandled rejection into `process.exit(1)`. This
  * server uses the same `readRequestBody`, sends a partial body, destroys the
  * socket, and then requires the server to answer a normal request.
  */

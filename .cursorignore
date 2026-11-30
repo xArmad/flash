@@ -3,7 +3,6 @@
 **/.next/
 **/dist/
 **/build/
-bridge/pi-sessions/
 bridge/*.log
 bridge/*.log.*
 bridge/claude-login-profile/

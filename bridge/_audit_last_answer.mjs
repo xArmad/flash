@@ -1,4 +1,4 @@
-// s74: print the final assistant text of a Pi session file (a subagent's report).
+// s74: print the final assistant text of a the engine session file (a subagent's report).
 // Usage: node bridge/_audit_last_answer.mjs <file.jsonl> [maxChars=12000]
 import { readFileSync } from "node:fs";
 

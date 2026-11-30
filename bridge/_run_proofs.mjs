@@ -70,7 +70,7 @@ const MANUAL = /process\.argv\.slice\(2\)/;
 const STATE = /go-accounts|claude-accounts\.mjs/;
 
 const KIND_HEADER = /@proof-kind\s+(offline|live|switch|state|manual)\b/;
-// §74: a proof that boots real Pi workers needs longer than the default
+// §74: a proof that boots real the engine workers needs longer than the default
 // bound (_proof_s74_slot_offline: 39 s). It states its own floor in the
 // header (`@proof-timeout 90000`); an explicit --timeout still wins.
 const TIMEOUT_HEADER = /@proof-timeout\s+(\d+)\b/;

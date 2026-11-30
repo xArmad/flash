@@ -1,4 +1,4 @@
-// s74: are consecutive <rules> re-sends in a Pi session real content changes,
+// s74: are consecutive <rules> re-sends in a the engine session real content changes,
 // or the same rule bodies in a different order? Usage: node _audit_rules_order.mjs <file.jsonl>
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";

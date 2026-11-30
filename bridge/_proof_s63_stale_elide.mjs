@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-// @proof-timeout 60000 — the real Pi replay takes ~14.4s alone; the default
+// @proof-timeout 60000 — the real the engine replay takes ~14.4s alone; the default
 // 15s cap kills it under full-suite load after all 23 checks have printed.
 // §63 proof: stale tool-output elision is cache-stable, valid, and saves.
-// A = unit checks, B = real Pi session replay (every request of the active
+// A = unit checks, B = real the engine session replay (every request of the active
 // chain), C = wiring in claude-desktop.mjs.
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
@@ -87,85 +87,7 @@ check("A17 the floor scales with a 200k model window",
   `below=${smallWindowBelow.estimate}/${smallWindowBelow.floor} above=${smallWindowAbove.estimate}/${smallWindowAbove.floor}`);
 check("A18 live estimate is the measured ~355k tokens (JSON envelope included)", liveGate.estimate >= 354_000 && liveGate.estimate <= 356_000, `estimate=${liveGate.estimate}`);
 
-// ---------- B. real session replay ----------
-const sessDir = path.join(here, "pi-sessions");
-// A fresh clone has no local chats to replay; section B then has no input.
-const files = (existsSync(sessDir) ? readdirSync(sessDir) : []).filter((f) => f.endsWith(".jsonl") && f.includes("anthropic"))
-  .map((f) => path.join(sessDir, f)).sort((x, y) => statSync(y).mtimeMs - statSync(x).mtimeMs);
-// §74e 2026-11-07: section B used to replay only the NEWEST session, so its
-// verdict changed with whatever chat ran last. A 110-request session that
-// had just paid its first jump read as a net loss (-0.1% at weight 0.1)
-// while the 25 newest sessions together were a clear win
-// (_audit_s74e_elide_all.mjs). A jump is paid once and earned back over
-// later requests, so the honest judge is the aggregate over every real
-// session; prefix stability (B1) must still hold in each one.
-const chosen = process.argv[2] ? files.filter((f) => f.includes(process.argv[2])) : files;
-if (!chosen.length) console.log("SKIP B no local pi-sessions/*anthropic*.jsonl to replay");
-else {
-  let reqs = 0, jumps = 0, unstable = 0, sentBase = 0, sentNew = 0, rewriteNew = 0;
-  for (const sessFile of chosen) {
-  const entries = readFileSync(sessFile, "utf8").split(/\r?\n/).filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
-  const byId = new Map(entries.map((e) => [e.id, e]));
-  const chain = [];
-  for (let e = entries[entries.length - 1]; e; e = byId.get(e.parentId)) chain.push(e);
-  chain.reverse();
-  // replay EVERY compaction segment, like the live sessions did
-  const segments = [];
-  let cur = [];
-  for (const e of chain) {
-    if (e.type === "compaction") { if (cur.length) segments.push(cur); cur = [{ role: "user", content: [{ type: "text", text: String(e.summary || "summary") }] }]; continue; }
-    if (e.type !== "message") continue;
-    const m = e.message;
-    if (m.role === "toolResult") {
-      cur.push({ role: "user", content: [{ type: "tool_result", tool_use_id: m.toolCallId, content: (m.content || []).filter((c) => c.type === "text" || c.type === "image").map((c) => (c.type === "text" ? { type: "text", text: c.text } : { type: "image", source: { type: "base64", media_type: c.mimeType || "image/png", data: String(c.data || "").slice(0, 64) } })) }] });
-    } else if (m.role === "user") {
-      cur.push({ role: "user", content: Array.isArray(m.content) ? m.content.filter((c) => c.type === "text").map((c) => ({ type: "text", text: c.text })) : [{ type: "text", text: String(m.content) }] });
-    } else if (m.role === "assistant") {
-      const content = [];
-      for (const c of m.content || []) {
-        if (c.type === "thinking") content.push({ type: "thinking", thinking: c.thinking || "", signature: c.thinkingSignature || "" });
-        else if (c.type === "text") content.push({ type: "text", text: c.text });
-        else if (c.type === "toolCall") content.push({ type: "tool_use", id: c.id, name: c.name, input: c.arguments || {} });
-      }
-      cur.push({ role: "assistant", content: content.length ? content : [{ type: "text", text: "." }] });
-    }
-  }
-  if (cur.length) segments.push(cur);
-  // A request is sent after every assistant message (tool loop) -> cut after each user message.
-  for (const hist of segments) {
-    let prevB = 0, prevOut = null, prevLen = 0;
-    for (let k = 1; k <= hist.length; k += 1) {
-      if (hist[k - 1].role !== "user") continue;
-      const part = dedupeContext(hist.slice(0, k)).messages;
-      const o = elideStale(part);
-      reqs += 1;
-      const base = JSON.stringify(part).length;
-      const now = JSON.stringify(o.messages).length;
-      sentBase += base; sentNew += now;
-      if (o.boundary < prevB) unstable += 1000;
-      if (prevOut && o.boundary !== prevB) {
-        jumps += 1;
-        // rewrite = everything from the first changed message to the end
-        let first = 0;
-        while (first < prevOut.length && JSON.stringify(prevOut[first]) === JSON.stringify(o.messages[first])) first += 1;
-        rewriteNew += JSON.stringify(o.messages.slice(first)).length;
-      } else if (prevOut) {
-        for (let i = 0; i < prevOut.length; i += 1) if (JSON.stringify(prevOut[i]) !== JSON.stringify(o.messages[i])) { unstable += 1; break; }
-      }
-      prevB = o.boundary; prevOut = o.messages; prevLen = k;
-    }
-  }
-  }
-  check("B1 real sessions: boundary monotone and prefix byte-stable except at jumps", unstable === 0, `sessions=${chosen.length} requests=${reqs} jumps=${jumps}`);
-  const pct = (100 * (sentBase - sentNew)) / sentBase;
-  check("B2 real session: total history chars sent per request drops", sentNew < sentBase, `base=${(sentBase / 1e6).toFixed(1)}M new=${(sentNew / 1e6).toFixed(1)}M saved=${pct.toFixed(1)}%`);
-  // cost model in read-equivalents (chars): reads at r, jump rewrites at 1.25
-  for (const rw of [0.05, 0.1, 0.25]) {
-    const baseCost = rw * sentBase;
-    const newCost = rw * sentNew + (1.25 - rw) * rewriteNew;
-    check(`B3 net cheaper incl. jump rewrites at read weight ${rw}`, newCost < baseCost, `net saving ${(100 * (baseCost - newCost) / baseCost).toFixed(1)}% (rewrites ${(rewriteNew / 1e6).toFixed(2)}M chars)`);
-  }
-}
+// Sections that replayed the the engine agent's session files are gone: Flash has no the engine.
 
 // ---------- C. wiring ----------
 const src = readFileSync(path.join(here, "claude-desktop.mjs"), "utf8");

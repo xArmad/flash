@@ -25,7 +25,7 @@ const here = path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z
 const dry = process.argv.includes("--dry-run");
 const byokDb = process.env.FLASH_BYOK_DB || path.join(os.homedir(), ".cursor-byok-v3", "cursor-byok.db");
 const snapshot = process.env.FLASH_CLAUDE_MODELS_SNAPSHOT || path.join(process.env.FLASH_CLAUDE_ACCOUNTS || path.join(here, "claude-accounts"), "claude-models.json");
-// §152: the Pi agent's auth.json is gone; read the token Flash actually holds.
+// §152: the the engine agent's auth.json is gone; read the token Flash actually holds.
 const oauthAuth = process.env.FLASH_OAUTH_AUTH || DEFAULT_OAUTH_AUTH;
 
 async function credential() {

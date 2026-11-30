@@ -30,7 +30,7 @@
  * versus 1.25 for one cold rewrite.
  *
  * Safety (hop map in docs/CHANGES.md §61):
- *   - A ping is not a turn: no Pi, no Cursor stream, no output tokens. Its
+ *   - A ping is not a turn: no the engine, no Cursor stream, no output tokens. Its
  *     response is discarded except for the usage row (transport "keepalive").
  *   - A new real request for the same conversation replaces the entry, so
  *     Cursor resends / tool results never produce a second ping series.

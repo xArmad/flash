@@ -3,10 +3,10 @@
  *
  * 1. anthropic-beta header carries the nine accepted flags (seven from §17
  *    plus context-1m and compact-2026 added this turn).
- * 2. apiRequestBody attaches metadata.user_id when Pi did not send metadata.
- * 3. apiRequestBody preserves Pi's metadata.user_id when Pi did send one.
- * 4. apiRequestBody preserves Pi's own max_tokens (does not clobber).
- * 5. apiRequestBody fills max_tokens to 64000 when Pi omits it.
+ * 2. apiRequestBody attaches metadata.user_id when the engine did not send metadata.
+ * 3. apiRequestBody preserves the engine's metadata.user_id when the engine did send one.
+ * 4. apiRequestBody preserves the engine's own max_tokens (does not clobber).
+ * 5. apiRequestBody fills max_tokens to 64000 when the engine omits it.
  *
  * All assertions run in-process; no live API call. The outgoing body shape
  * is inspected after the module's apiRequestBody transforms it, and the
@@ -53,7 +53,7 @@ line(!flags.includes("zzz"), "no bogus flag leaked in");
 line(/if \(!Number\(body\.max_tokens\)\) body\.max_tokens = 64000;/.test(text), "max_tokens default raised to 64000");
 line(/stableUserId\s*\(token\)/.test(text), "stableUserId helper exported into openApiCompletion");
 line(/body\.metadata = \{ user_id: stableUserId\(token\) \};/.test(text), "metadata.user_id attached when absent");
-line(/!body\.metadata\.user_id/.test(text), "Pi-supplied metadata.user_id preserved");
+line(/!body\.metadata\.user_id/.test(text), "caller-supplied metadata.user_id preserved");
 
 // Shape of the stable user id: 24 hex chars, prefixed cc-.
 const sampleToken = "sk-ant-oat-sample-token-xyz";

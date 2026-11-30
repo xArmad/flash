@@ -1,4 +1,4 @@
-// s74: print the LONGEST assistant text in a Pi session (a subagent's full
+// s74: print the LONGEST assistant text in a the engine session (a subagent's full
 // report when its last message is only a follow-up). Usage: <file.jsonl> [maxChars]
 import { readFileSync } from "node:fs";
 

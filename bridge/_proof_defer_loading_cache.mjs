@@ -2,15 +2,15 @@
  * §37 2026-10-30 — proof: `apiRequestBody` must never emit a tool that has
  * BOTH `defer_loading: true` AND `cache_control`. Anthropic refuses the
  * combination with HTTP 400 "Tools with defer_loading cannot use prompt
- * caching", which cascades into "No active Pi turn for this session" on
+ * caching", which cascades into "No active the engine turn for this session" on
  * every subsequent tool call because the parent agent's conversation
  * state can't advance past the refusal.
  *
- * Four Pi-input shapes:
- *   A) Pi marks `__pi_deferred_placeholder__` with cache_control (the live case
+ * Four the engine-input shapes:
+ *   A) the engine marks `deferred-placeholder` with cache_control (the live case
  *      from flash-slot.log 2026-10-30 ~17:03). Pass 1 must STRIP it.
- *   B) Pi marks a regular tool with cache_control. Pass 1 must UPGRADE to 1h.
- *   C) Pi marks a deferred tool AND a regular tool. Deferred gets stripped,
+ *   B) the engine marks a regular tool with cache_control. Pass 1 must UPGRADE to 1h.
+ *   C) the engine marks a deferred tool AND a regular tool. Deferred gets stripped,
  *      regular gets upgraded to 1h.
  *   D) Last tool in body.tools is deferred, no cache_control anywhere. Pass 2
  *      must SKIP the deferred tool and place the stable 1h marker on the
@@ -58,7 +58,7 @@ async function run(name, body) {
   return got;
 }
 
-const A = await run("A) deferred tool with 5m marker (Pi live case)", {
+const A = await run("A) deferred tool with 5m marker (live case)", {
   model: "claude-opus-4-7", max_tokens: 50, system: baseSystem, messages: baseMessages(),
   tools: [{ ...deferredTool("__pi_deferred_placeholder__"), cache_control: { type: "ephemeral" } }],
 });

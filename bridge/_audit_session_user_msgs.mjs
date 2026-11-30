@@ -1,5 +1,5 @@
-// s74 audit: what Pi actually received per user turn (ground truth from the
-// Pi session JSONL). Usage: node bridge/_audit_session_user_msgs.mjs <file.jsonl>
+// s74 audit: what the engine actually received per user turn (ground truth from the
+// the engine session JSONL). Usage: node bridge/_audit_session_user_msgs.mjs <file.jsonl>
 // Prints each user message: chars, top-level tags with their sizes, and whether
 // a tagged block is byte-identical to one already sent earlier in the session.
 import { readFileSync } from "node:fs";

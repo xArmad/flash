@@ -236,7 +236,7 @@ check("N3 the adapter hook call is unconditional", () => {
     const bodyStart = impl.text.indexOf("{");
     assert(
       !insideConditional(impl.masked, bodyStart, impl.masked.length, at),
-      `${impl.file} ${impl.name} calls shape_direct_body inside a conditional or loop; only the Pi-slot predicate may skip it`,
+      `${impl.file} ${impl.name} calls shape_direct_body inside a conditional or loop; only the old-slot predicate may skip it`,
     );
   }
 });

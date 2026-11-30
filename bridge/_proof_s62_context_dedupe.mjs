@@ -1,6 +1,6 @@
 // §62 proof: context dedupe + lossless tool-result compaction.
 //  A. unit behavior of dedupeContext / compactToolText
-//  B. PREFIX STABILITY on a real Pi session: rendering of message i is the
+//  B. PREFIX STABILITY on a real the engine session: rendering of message i is the
 //     same whether the history ends at k or at N (so the cache prefix never
 //     moves as turns are appended)
 //  C. savings on the real session
@@ -59,81 +59,11 @@ const tr = [
 const trR = dedupeContext(tr);
 check("A18 shell tool_result compacted, Read tool_result with same text untouched", trR.messages[1].content[0].content[0].text === "line one\nline two\n" && trR.messages[1].content[1].content[0].text === shellOut && trR.toolSaved > 0 && trR.messages[1].content[0].tool_use_id === "t1");
 
-// ---------- B/C. real session ----------
-// §74e 2026-11-07: B and C ran on the NEWEST session only, so the verdict
-// followed whichever chat wrote last. They now run on every real session.
-const sessDir = path.join(here, "pi-sessions");
-let sessFiles = [];
-try {
-  sessFiles = readdirSync(sessDir).filter((f) => f.endsWith(".jsonl") && f.includes("anthropic")).map((f) => path.join(sessDir, f)).sort((x, y) => statSync(y).mtimeMs - statSync(x).mtimeMs);
-} catch { /* none */ }
-function historyOf(sessFile) {
-  const entries = readFileSync(sessFile, "utf8").split(/\r?\n/).filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
-  const byId = new Map(entries.map((e) => [e.id, e]));
-  const removed = new Set(entries.filter((e) => e.type === "context_edit" && e.replacement == null).map((e) => e.targetId));
-  const chain = [];
-  for (let e = entries[entries.length - 1]; e; e = byId.get(e.parentId)) chain.push(e);
-  chain.reverse();
-  let start = 0;
-  chain.forEach((e, i) => { if (e.type === "compaction") start = i; });
-  // Anthropic-shaped history (what claude-desktop sends): toolResult -> user tool_result
-  const hist = [];
-  for (const e of chain.slice(start)) {
-    if (e.type !== "message" || removed.has(e.id)) continue;
-    const m = e.message;
-    if (m.role === "toolResult") hist.push({ role: "user", content: [{ type: "tool_result", tool_use_id: m.toolCallId, content: (m.content || []).filter((c) => c.type === "text").map((c) => ({ type: "text", text: c.text })) }] });
-    else if (m.role === "user") hist.push({ role: "user", content: Array.isArray(m.content) ? m.content.filter((c) => c.type === "text").map((c) => ({ type: "text", text: c.text })) : [{ type: "text", text: String(m.content) }] });
-    else if (m.role === "assistant") {
-      const content = [];
-      for (const c of m.content || []) {
-        if (c.type === "text") content.push({ type: "text", text: c.text });
-        else if (c.type === "toolCall") content.push({ type: "tool_use", id: c.id, name: c.name, input: c.arguments || {} });
-      }
-      hist.push({ role: "assistant", content: content.length ? content : [{ type: "text", text: "." }] });
-    }
-  }
-  return hist;
-}
-// Section B replays local chats; a fresh clone has none, which is not a failure.
-if (!sessFiles.length) {
-  console.log("SKIP B no local pi-sessions/*anthropic*.jsonl to replay");
-} else {
-  let unstable = 0, cutsTotal = 0, msgsTotal = 0, before = 0, after = 0, secondSaved = 0, emptyQuery = 0, maxPct = 0, maxFile = "";
-  for (const sessFile of sessFiles) {
-    const hist = historyOf(sessFile);
-    if (!hist.length) continue;
-    const full = dedupeContext(hist);
-    const fullR = full.messages.map((m) => JSON.stringify(m));
-    const cuts = [];
-    for (let k = 2; k <= hist.length; k += Math.max(1, Math.floor(hist.length / 40))) cuts.push(k);
-    cuts.push(hist.length);
-    for (const k of cuts) {
-      const part = dedupeContext(hist.slice(0, k)).messages;
-      for (let i = 0; i < k; i += 1) if (JSON.stringify(part[i]) !== fullR[i]) unstable += 1;
-    }
-    cutsTotal += cuts.length; msgsTotal += hist.length;
-    const b = JSON.stringify(hist).length, a = JSON.stringify(full.messages).length;
-    before += b; after += a;
-    if (100 * (b - a) / b > maxPct) { maxPct = 100 * (b - a) / b; maxFile = path.basename(sessFile).slice(0, 40); }
-    // §74e: was "newest session shrinks >= 20%" - that measured how much
-    // duplicate context the newest chat HAPPENED to carry. Once the §74
-    // reopen/stable fixes stopped writing duplicates at the source, a clean
-    // session saved 0.1% and the check failed for the right outcome. The
-    // pass owes this instead: ONE pass removes every duplicate it can, so a
-    // second pass over its output finds nothing.
-    const again = dedupeContext(full.messages);
-    secondSaved += again.saved + again.toolSaved;
-    const lastUser = [...full.messages].reverse().find((m) => m.role === "user" && m.content.some((c) => c.type === "text"));
-    if (lastUser && !/\S/.test(lastUser.content.map((c) => c.text || "").join(""))) emptyQuery += 1;
-  }
-  check("B1 prefix stable: message i renders the same for every history length (every session)", unstable === 0, `sessions=${sessFiles.length} cuts=${cutsTotal} msgs=${msgsTotal} unstable=${unstable}`);
-  check("C1 one pass removes every duplicate: a second pass saves 0 (every session)", secondSaved === 0 && before > after, `before=${before} after=${after} saved=${(100 * (before - after) / before).toFixed(1)}% max=${maxPct.toFixed(1)}% (${maxFile}) second=${secondSaved}`);
-  check("C2 newest user text survives (every session)", emptyQuery === 0, `empty=${emptyQuery}`);
-}
+// Sections that replayed the the engine agent's session files are gone: Flash has no the engine.
 
 // ---------- D. wiring ----------
 // The dedupe runs in claude-desktop's one API request path, before elision and
-// before the body is serialized. There is no upstream Pi context hook anymore.
+// before the body is serialized. There is no upstream the engine context hook anymore.
 const claudeSrc = readFileSync(path.join(here, "claude-desktop.mjs"), "utf8");
 const live = claudeSrc.replace(/\/\/[^\n]*/g, "");
 check("D1 claude-desktop imports dedupeContext", /import \{ dedupeContext \} from "\.\/context-dedupe\.mjs";/.test(live));

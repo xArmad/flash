@@ -1,11 +1,11 @@
 /**
- * Does apiRequestBody preserve the fancy content types Pi sends? Specifically:
+ * Does apiRequestBody preserve the fancy content types the engine sends? Specifically:
  *   - thinking + signature blocks on prior assistant turns (needed for
  *     interleaved thinking to validate on continuation)
  *   - image content blocks on user turns (Cursor sends images; we must not
  *     drop them)
  *   - tool_use with correct keys (name, id, input)
- *   - Pi's "toolCall" alias → does it reach the API as "toolCall" (which
+ *   - the engine's "toolCall" alias → does it reach the API as "toolCall" (which
  *     Anthropic may 400) or get rewritten to "tool_use"?
  */
 import * as mod from "./claude-desktop.mjs";
@@ -27,7 +27,7 @@ globalThis.fetch = async (url, init) => {
   throw new Error("unexpected url " + url);
 };
 
-// Pi/Cursor-shaped body: tools and system ALREADY carry cache_control markers
+// the engine/Cursor-shaped body: tools and system ALREADY carry cache_control markers
 // with the default 5-min TTL (no explicit ttl field). This mirrors live
 // traffic. The transport must UPGRADE them to 1h, not skip them.
 const anthropicBody = {
@@ -49,8 +49,8 @@ const anthropicBody = {
     { role: "user", content: [
       { type: "tool_result", tool_use_id: "toolu_1", content: "ok" },
     ] },
-    // Pi might save this shape instead; see if apiRequestBody passes it through
-    // or rewrites it. "toolCall" is Pi's alias.
+    // the engine might save this shape instead; see if apiRequestBody passes it through
+    // or rewrites it. "toolCall" is the engine's alias.
     { role: "assistant", content: [
       { type: "thinking", thinking: "Second pass thinking", thinkingSignature: "sig_pi_shape_xyz" },
       { type: "toolCall", id: "toolu_2", name: "echo", input: { t: "pi shape" } },

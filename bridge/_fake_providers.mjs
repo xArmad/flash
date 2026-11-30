@@ -10,8 +10,8 @@
  * is the next item of `plan` (a queue the proof fills), or a plain text answer
  * `answer-N` when the queue is empty. Plan items, both servers unless noted:
  *   { kind: "text", text?, inputTokens? }     one text block, clean finish (inputTokens: the usage the
- *                                             provider reports, to push Pi into compaction)
- *   { kind: "tool", path }                    one tool call `read` {file_path} (the Pi tool name)
+ *                                             provider reports, to push the engine into compaction)
+ *   { kind: "tool", path }                    one tool call `read` {file_path} (the the engine tool name)
  *   { kind: "hold" }                          park until release(); then a text answer (mid-stream restarts)
  *   { kind: "slow" }                          200 + a whitespace text delta every 1.5 s until release(); then the
  *                                             answer (a long reply that keeps the turn alive and busy)
@@ -23,8 +23,8 @@
  *   { kind: "idle" }                          200 headers, then only keepalive comments/pings forever
  *   { kind: "cut" }                           200 + the start of an answer, then the socket is destroyed
  *
- * Nothing here is clever: the point is that the WHOLE slot (pi-slot.mjs, a real
- * Pi worker, the real extension, the real claude-desktop transport) runs against
+ * Nothing here is clever: the point is that the WHOLE slot (the old slot (removed), a real
+ * the engine worker, the real extension, the real claude-desktop transport) runs against
  * these in a temp folder, so a lifecycle event is a plan item plus a process
  * action, not something that has to happen to the owner first.
  */

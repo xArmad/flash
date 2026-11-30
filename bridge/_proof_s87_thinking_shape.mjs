@@ -1,7 +1,7 @@
 /**
  * @proof-kind offline
  * §87 2026-11-10 — Fable 5.2 and the other adaptive-always Claude families
- * reject Pi's legacy `thinking: { type: "enabled", budget_tokens }` with
+ * reject the engine's legacy `thinking: { type: "enabled", budget_tokens }` with
  * "thinking.type.enabled is not supported for this model". The request body
  * must carry adaptive thinking (and no budget) before the §86 block_binding
  * pass. Families that still support legacy enabled thinking must not change.

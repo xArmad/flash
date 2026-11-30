@@ -1,15 +1,15 @@
-# Full Cursor surface on Pi/Go — checklist (historical)
+# Full Cursor surface on the engine/Go — checklist (historical)
 
-> **Historical, not current.** This documents the removed Pi route. The current
-> engine is `bridge/provider-host.mjs`; there is no Pi and no website fallback.
+> **Historical, not current.** This documents the removed the engine route. The current
+> engine is `bridge/provider-host.mjs`; there is no the engine and no website fallback.
 >
 
-Backend: Pi → OpenCode Go → `deepseek-v4.1-flash`. Cursor UI stays.
+Backend: the engine → OpenCode Go → `deepseek-v4.1-flash`. Cursor UI stays.
 
 | Surface | Status | Proof / notes |
 | --- | --- | --- |
 | Agent → Go Flash | **DONE** | byok BYOK routing |
-| Text streaming | **DONE** | live Pi `text_delta` → SSE (no fake drip); `flush`+NoDelay only |
+| Text streaming | **DONE** | live the engine `text_delta` → SSE (no fake drip); `flush`+NoDelay only |
 | Thoughts / Effort | **DONE** | live `thinking_delta` → `reasoning_content`; Flash may look fast because it is |
 | Stop / abort | **DONE** | client close → `RpcClient.abort`; `_proof_abort_honest.mjs` → `stopReason: aborted` |
 | Multitask / Task | **DONE** | prior TASK_OK + bridge |
@@ -19,11 +19,11 @@ Backend: Pi → OpenCode Go → `deepseek-v4.1-flash`. Cursor UI stays.
 | Plan/Ask/Debug mode gates | **DONE** | mode notes + Write/Shell/Task blocked in ask; Write/Shell blocked in plan |
 | Design Mode pin | **DONE** | byok `selected_context` → `<ui_element>`; slot `design_browser_compact`; proof `_proof_design_browser.mjs` → `checkout /cart DESIGN_OK` |
 | Browser tags | **DONE** | `<browser id=` in compile + compact; same proof; MCP via `CallMcpTool` / `GetMcpTools` |
-| Images | **DONE** | `imagesOf` (image_url / data-URL variants) → Pi `prompt(..., images)`; proof `_proof_images.mjs` → `IMAGE_OK` |
+| Images | **DONE** | `imagesOf` (image_url / data-URL variants) → the engine `prompt(..., images)`; proof `_proof_images.mjs` → `IMAGE_OK` |
 | File revert timeline | **DONE** | bridged Write → Cursor `checkpointId`; CLI restore+backup unrevert on `020eea83…` / `REVERT-PROOF.txt`; **stress:** `Documents\revert-lab` dual Agent chats A/B (`3a297188…` / `e39de82b…`) multi-prompt + random restore/unrevert + edit-after-revert — see `revert-lab\STRESS-REPORT.md`; UI arrow = same data (`patch_restore_ui` if icons missing) |
-| Chat rewind → Pi memory | **DONE** | user-turn count drop → `RpcClient.newSession()`; `POST /__bridge__/rewind` fork/newSession; proof `_proof_rewind.mjs` |
-| Tab (Cpp/StreamCpp) | **LOCAL (not Pi)** | Public/Custom tab service (still works); not Flash — intentional separate product |
-| Cmd-K / inline | **DONE** | `CmdKService/StreamCmdK` (+ siblings) local in `cmdk.rs` → BYOK/Pi; `supports_cmd_k: true`; content-shape proof `_proof_cmdk_style.mjs`; vendor binary has `StreamCmdK` |
+| Chat rewind → the engine memory | **DONE** | user-turn count drop → `RpcClient.newSession()`; `POST /__bridge__/rewind` fork/newSession; proof `_proof_rewind.mjs` |
+| Tab (Cpp/StreamCpp) | **LOCAL (not the engine)** | Public/Custom tab service (still works); not Flash — intentional separate product |
+| Cmd-K / inline | **DONE** | `CmdKService/StreamCmdK` (+ siblings) local in `cmdk.rs` → BYOK/the engine; `supports_cmd_k: true`; content-shape proof `_proof_cmdk_style.mjs`; vendor binary has `StreamCmdK` |
 | Rules / @context | **DONE** | compact `<rules_compact>` + `bridge/pi-stable-rules.md` + MCP name list; fat system prompt still dropped |
 | GetMcpTools / FetchMcpResource / ListMcpResources | **DONE** | bridged; `_proof_wave5_tools.mjs` (GetMcpTools); `_proof_list_mcp.mjs`; byok dispatch+codec wired + soft vendor swap |
 | Ask/Plan mutating gates | **DONE** | last-user `detectMode`; per-session mode file read **before** activeTurns; MUTATING includes CallMcpTool/GenerateImage; `_proof_mode_detect` / `_proof_bridge_mode_file` / `_proof_ask_gate` / `_proof_plan_gate` |
@@ -42,7 +42,7 @@ Backend: Pi → OpenCode Go → `deepseek-v4.1-flash`. Cursor UI stays.
 | ReadLints/CreatePlan/AskQuestion/FetchMcpResource/EditNotebook | **DONE** | `_proof_wave9_tools.mjs` |
 | WebSearch / CallMcpTool / Effort high | **DONE** | `_proof_wave9b.mjs` |
 | Ask blocks CallMcpTool | **DONE** | `_proof_ask_mcp_block.mjs` |
-| http(s) image URL → Pi | **DONE** | `resolveImages` + `_proof_image_http.mjs` |
+| http(s) image URL → the engine | **DONE** | `resolveImages` + `_proof_image_http.mjs` |
 | Task handoff / multi-tool one turn | **DONE** | `_proof_task_handoff.mjs`; `_proof_multitool.mjs` (Grep+Glob) |
 | Voice TranscribeAudio | **DONE** | Windows Speech dictation on the posted wav. Empty audio stays empty. `_proof_voice_stt.json` |
 | UX RPCs (title/cache/features/genimage/feedback/token/number) | **DONE (stub)** | `ux_stubs.rs`; `_proof_ux_stubs.json` / wave19 |
@@ -64,7 +64,7 @@ Backend: Pi → OpenCode Go → `deepseek-v4.1-flash`. Cursor UI stays.
 
 ### Wave 1 — Thoughts + Stop (2026-10-22)
 
-- [bridge/pi-slot.mjs](../bridge/pi-slot.mjs): parse Effort, `setThinkingLevel`, stream `thinking_delta` → `reasoning_content`, abort on disconnect
+- [bridge/the old slot (removed)](../bridge/the old slot (removed)): parse Effort, `setThinkingLevel`, stream `thinking_delta` → `reasoning_content`, abort on disconnect
 - [cursor-byok/.../compile/model.rs](../cursor-byok/server/src/cursor/compile/model.rs): `off`/`none` disable thinking
 - Proofs: `_proof_wave1.mjs high` → reasoningChars=138; `_proof_abort.mjs` → aborted
 
@@ -83,9 +83,9 @@ Backend: Pi → OpenCode Go → `deepseek-v4.1-flash`. Cursor UI stays.
 
 | Gap | Resolution |
 | --- | --- |
-| Tab | Stays `TAB_PATHS` → Public/Custom tab service (not Pi Flash). Documented intentional. |
+| Tab | Stays `TAB_PATHS` → Public/Custom tab service (not the engine Flash). Documented intentional. |
 | Cmd-K | `cmdk.rs` local StreamCmdK/Hypermode/Terminal + empty rerank/chunks; catalog `supports_cmd_k: true` |
-| Chat rewind → Pi | Count-drop → `newSession`; `/__bridge__/rewind` |
+| Chat rewind → the engine | Count-drop → `newSession`; `/__bridge__/rewind` |
 | Fat rules/@ | Compact extract + `pi-stable-rules.md` |
 
 ### Wave 5 — Tool bridges + compact context (2026-10-22)
@@ -94,7 +94,7 @@ Backend: Pi → OpenCode Go → `deepseek-v4.1-flash`. Cursor UI stays.
 | --- | --- |
 | Grep/Glob/Delete/TodoWrite/SwitchMode/ReadLints/WebSearch/WebFetch/EditNotebook/GenerateImage | Bridged in `pi-cursor-bridge.ts` |
 | ApplyPatch | N/A — not a byok Agent dispatch tool; edits are Write/StrReplace |
-| MCP catalog names | Compact injection in `pi-slot.mjs` (`mcp_catalog_compact`) |
+| MCP catalog names | Compact injection in `the old slot (removed)` (`mcp_catalog_compact`) |
 | Thinking + tool-round | Proof `_proof_think_tool.mjs` (reasoningChars=108 + Grep) |
 | Review / Bugbot | Cloud product — out of Flash slot scope |
 
@@ -102,7 +102,7 @@ Backend: Pi → OpenCode Go → `deepseek-v4.1-flash`. Cursor UI stays.
 
 | Gap | Resolution |
 | --- | --- |
-| Design Mode / browser unproven | `design_browser_compact` in `pi-slot.mjs`; `_proof_design_browser.mjs` |
+| Design Mode / browser unproven | `design_browser_compact` in `the old slot (removed)`; `_proof_design_browser.mjs` |
 | Images unproven | Hardened `imagesOf`; `_proof_images.mjs` |
 | Cmd-K content path | `_proof_cmdk_style.mjs` + vendor `StreamCmdK` |
 | GetMcpTools / FetchMcpResource / ListMcpResources | Bridged + byok dispatch/codec; proofs `_proof_wave5_tools` / `_proof_list_mcp` |
@@ -171,7 +171,7 @@ Backend: Pi → OpenCode Go → `deepseek-v4.1-flash`. Cursor UI stays.
 
 | Gap | Resolution |
 | --- | --- |
-| ApplyPatch silent fail | Pi tool maps Codex patch → Write/Delete/StrReplace |
+| ApplyPatch silent fail | the engine tool maps Codex patch → Write/Delete/StrReplace |
 
 ### Wave 15–16 — GenImage soft-fail + BC local stubs (2026-10-22)
 
@@ -197,7 +197,7 @@ Backend: Pi → OpenCode Go → `deepseek-v4.1-flash`. Cursor UI stays.
 | Gap | Resolution |
 | --- | --- |
 | Number/token/grace/suggestions 401 | More `ux_stubs` paths; prove 200 |
-| Await not bridged | Pi `Await` → SubagentAwait; `_proof_await_handoff.mjs` |
+| Await not bridged | the engine `Await` → SubagentAwait; `_proof_await_handoff.mjs` |
 
 ### Wave 20 — more stubs + WriteShellStdin (2026-10-22)
 
@@ -211,7 +211,7 @@ Backend: Pi → OpenCode Go → `deepseek-v4.1-flash`. Cursor UI stays.
 | Gap | Resolution |
 | --- | --- |
 | GetHardLimit 401 | Local high limit in `account.rs` |
-| Ls not bridged | Pi `Ls` → Exec LsArgs; `_proof_ls_handoff.mjs` |
+| Ls not bridged | the engine `Ls` → Exec LsArgs; `_proof_ls_handoff.mjs` |
 
 ### Wave 22 — GenerateImage placeholder PNG (2026-10-22)
 
@@ -238,13 +238,13 @@ Backend: Pi → OpenCode Go → `deepseek-v4.1-flash`. Cursor UI stays.
 
 | Gap | Resolution |
 | --- | --- |
-| Reflect / CreateGoal / SendFinalSummary | Local acks + Pi bridges; `_proof_wave25.json` |
+| Reflect / CreateGoal / SendFinalSummary | Local acks + the engine bridges; `_proof_wave25.json` |
 
 ### Wave 26 — UpdateGoal + SendToUser (2026-10-22)
 
 | Gap | Resolution |
 | --- | --- |
-| UpdateGoal / SendToUser | Local acks + Pi bridges; `_proof_wave26.json` |
+| UpdateGoal / SendToUser | Local acks + the engine bridges; `_proof_wave26.json` |
 
 ### Wave 27 — SetActiveBranch + ApplyAgentDiff (2026-10-22)
 
@@ -266,15 +266,15 @@ Backend: Pi → OpenCode Go → `deepseek-v4.1-flash`. Cursor UI stays.
 
 ### Identity (2026-10-23)
 
-The route is Pi, then OpenCode Go, then `deepseek-v4.1-flash`. `pi-stable-rules.md` must not tell the model what to call itself. The owner later said the name it gives is irrelevant. Do not add a sentence to correct it.
+The route is the engine, then OpenCode Go, then `deepseek-v4.1-flash`. `pi-stable-rules.md` must not tell the model what to call itself. The owner later said the name it gives is irrelevant. Do not add a sentence to correct it.
 
 ### DeepSeek harness checkout (2026-10-23)
 
-`deepseek-harness` is cloned at commit `687f282` (0.2.1-rc.2). The Pi route keeps Cursor's tools. The shared file tools now use the harness names and descriptions (`read`, `write`, `edit` with `old_string`/`new_string`, `grep`, `glob`, `web_search`, `web_fetch`). A successful Read is wrapped in the harness line-number envelope (`N: text` plus the end-of-file footer). A read past 2000 lines, 2000 characters on a line, or 50 KiB stops and names the next offset. The `N: ` prefix is not file text. A shell result whose exit code is not zero is an error and ends with `[exit code: N]`. A write or edit is refused until that path has been read in the session. The guidance is the system prompt. Effort low/high/max sends `reasoning_effort` on the Go request. Default thinking stays off. Details are the newest `docs/CHANGES.md` entry.
+`deepseek-harness` is cloned at commit `687f282` (0.2.1-rc.2). The the engine route keeps Cursor's tools. The shared file tools now use the harness names and descriptions (`read`, `write`, `edit` with `old_string`/`new_string`, `grep`, `glob`, `web_search`, `web_fetch`). A successful Read is wrapped in the harness line-number envelope (`N: text` plus the end-of-file footer). A read past 2000 lines, 2000 characters on a line, or 50 KiB stops and names the next offset. The `N: ` prefix is not file text. A shell result whose exit code is not zero is an error and ends with `[exit code: N]`. A write or edit is refused until that path has been read in the session. The guidance is the system prompt. Effort low/high/max sends `reasoning_effort` on the Go request. Default thinking stays off. Details are the newest `docs/CHANGES.md` entry.
 
 ### Allowance (2026-10-23)
 
-Off-peak, this model is $0.15 per million new tokens, $0.003 per million remembered tokens, and $0.60 per million tokens it writes. Peak hours double that (weekdays 8–11pm and 1–5am Central). The monthly allowance is $80 on Go and $160 on Go Plus. Rules and the MCP name list go out once per chat. Pi's "read the Pi manual" block is not sent. Thinking stays off unless the effort control says otherwise, because reasoning is billed as writing.
+Off-peak, this model is $0.15 per million new tokens, $0.003 per million remembered tokens, and $0.60 per million tokens it writes. Peak hours double that (weekdays 8–11pm and 1–5am Central). The monthly allowance is $80 on Go and $160 on Go Plus. Rules and the MCP name list go out once per chat. the engine's "read the the engine manual" block is not sent. Thinking stays off unless the effort control says otherwise, because reasoning is billed as writing.
 
 ### Wave 29 — the five leftover surfaces (2026-10-22)
 

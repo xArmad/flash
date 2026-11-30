@@ -1,5 +1,5 @@
 /**
- * §49 2026-10-31 — proof: Pi's single-moving cache_control marker is
+ * §49 2026-10-31 — proof: the engine's single-moving cache_control marker is
  * stripped and replaced with TWO rolling markers at [N-3] and [N-1], so
  * cache hits survive the dominant +2-message-per-turn growth pattern.
  *
@@ -23,14 +23,14 @@ const check = (name, cond, note = "") => checks.push({ name, pass: !!cond, note 
 
 // ===== A: source shape =====
 // §74: the pre-step now runs as Pass 0, BEFORE Pass 1-3 (it used to run after
-// Pass 3, which dropped the system breakpoint when Pi sent four markers; the
+// Pass 3, which dropped the system breakpoint when the engine sent four markers; the
 // behaviour is proven by _proof_cache_markers case D). Check code, not comments.
 {
-  const iPass0 = SRC.indexOf("§74 2026-11-07 — Pass 0: strip Pi's message markers");
+  const iPass0 = SRC.search(/Pass 0: strip the engine's message markers/);
   const iKeepLast = SRC.indexOf("if (idx === lastIdx) return block;");
   const iPass1 = SRC.indexOf("// Pass 1: upgrade any pre-existing marker on tools/system to 1h in place.");
   check(
-    "A1: §49 PRE-STEP strips Pi's message AND extra-system markers, as Pass 0 before Pass 1",
+    "A1: §49 PRE-STEP strips the caller's message AND extra-system markers, as Pass 0 before Pass 1",
     iPass0 > 0 && iKeepLast > iPass0 && iPass1 > iKeepLast,
   );
 }
@@ -80,7 +80,7 @@ function cacheBreakpoints(body) {
 }
 
 function applyS49(body) {
-  // Strip Pi's message markers
+  // Strip the engine's message markers
   if (Array.isArray(body.messages)) {
     body.messages = body.messages.map((msg) => {
       if (!Array.isArray(msg?.content)) return msg;
@@ -92,7 +92,7 @@ function applyS49(body) {
       return { ...msg, content: stripped };
     });
   }
-  // §49 revised: strip Pi's extra system markers so system[last] is the only one
+  // §49 revised: strip the engine's extra system markers so system[last] is the only one
   if (Array.isArray(body.system) && body.system.length > 0) {
     const lastIdx = body.system.length - 1;
     body.system = body.system.map((block, idx) => {
@@ -155,7 +155,7 @@ function findMarkerIdxs(body) {
   return idxs;
 }
 
-// Turn T: 20 messages, Pi placed marker at [19] (last message).
+// Turn T: 20 messages, the engine placed marker at [19] (last message).
 function buildTurnT() {
   const messages = Array.from({ length: 20 }, (_, i) => ({
     role: i % 2 === 0 ? "user" : "assistant",
@@ -164,7 +164,7 @@ function buildTurnT() {
   return { tools: [], system: [{ type: "text", text: "sys" }], messages };
 }
 
-// Turn T+1: 22 messages (added user+assistant pair). Pi placed marker at [21].
+// Turn T+1: 22 messages (added user+assistant pair). the engine placed marker at [21].
 function buildTurnT1(turnTMessages) {
   const messages = turnTMessages.map((m) => ({
     ...m,
@@ -175,7 +175,7 @@ function buildTurnT1(turnTMessages) {
   return { tools: [], system: [{ type: "text", text: "sys" }], messages };
 }
 
-// B1: Without §49 (Pi's single-moving marker), cache misses between turns
+// B1: Without §49 (the engine's single-moving marker), cache misses between turns
 {
   const turnT = buildTurnT();
   const turnT1 = buildTurnT1(turnT.messages);
@@ -212,12 +212,12 @@ function buildTurnT1(turnTMessages) {
     hashT1_at21 !== hashT_at19);
 }
 
-// B3: Strip removed Pi's cache_control (regression check)
+// B3: Strip removed the engine's cache_control (regression check)
 {
   const turnT1 = applyS49(buildTurnT1(buildTurnT().messages));
-  // The marker Pi had placed at [21] should have been stripped THEN replaced
+  // The marker the engine had placed at [21] should have been stripped THEN replaced
   // via Pass 4. The content at [21] should still have ONE cache_control
-  // (ours, not Pi's), but no stale state.
+  // (ours, not the engine's), but no stale state.
   const idx21 = turnT1.messages[21];
   const markers21 = idx21.content.filter(hasMarker);
   check("B3: after §49, message[21] has exactly 1 cache_control (ours)", markers21.length === 1);
@@ -237,7 +237,7 @@ function buildTurnT1(turnTMessages) {
   applyS49(body);
   check("C1: 3-pre-marker body (post-revised-§49) ends at 4 breakpoints (strip system[0] → room for both message markers)",
     cacheBreakpoints(body) === 4);
-  // Revised §49 strips Pi's extra system markers so BOTH [N-3] and [N-1] fit.
+  // Revised §49 strips the engine's extra system markers so BOTH [N-3] and [N-1] fit.
   // Breakdown: tools:1 + system:1 (stripped system[0], kept system[1]=last) + messages:2 = 4
   const msgIdxs = findMarkerIdxs(body);
   check("C2: both [N-3]=7 and [N-1]=9 message markers placed under cap",

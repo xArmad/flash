@@ -1,6 +1,6 @@
 # What this is
 
-Cursor stays the window you open. The model behind the agent is not a Cursor cloud model. A local proxy sits in front of Cursor. Agent work currently goes through Pi, then the OpenCode Go subscription, then `deepseek-v4.1-flash`. Pi is a replaceable model-side harness: OpenCode Go is an API-key provider and does not require it.
+Cursor stays the window you open. The model behind the agent is not a Cursor cloud model. A local proxy sits in front of Cursor. Agent work currently goes through the engine, then the OpenCode Go subscription, then `deepseek-v4.1-flash`. the engine is a replaceable model-side harness: OpenCode Go is an API-key provider and does not require it.
 
 You still use Cursor: the chat, the tools, revert, Cmd-K, the editor. The bill for that agent work is the Go allowance, not a Cursor model charge. Off-peak, Flash is $0.15 per million new tokens, $0.003 per million tokens Go already remembers, and $0.60 per million tokens the model writes. Peak hours (weekdays 8–11pm and 1–5am Central) double those prices. The monthly allowance is $80 on Go and $160 on Go Plus.
 
@@ -10,7 +10,7 @@ The other file, `CHAT-TRANSCRIPT.md`, sits next to this one in the project folde
 
 1. Cursor starts already pointed at the local proxy, `http://127.0.0.1:54370`, when the switch is on.
 2. The proxy is `cursor-byok`. It accepts Cursor's agent calls and hands the work to the slot on port 8766.
-3. The slot runs Pi with the bridge in `bridge/pi-cursor-bridge.ts`. Pi calls OpenCode Go. Go runs `deepseek-v4.1-flash`.
+3. The slot runs the engine with the bridge in `bridge/the removed the engine bridge`. the engine calls OpenCode Go. Go runs `deepseek-v4.1-flash`.
 4. When the model asks for a tool, the bridge runs that tool inside Cursor (read, edit, shell, search, and the rest) and sends the result back.
 
 Thinking stays off unless you pick low, high, or max on the effort control. Fast is gone from the picker. The effort choices are off, low, high, and max.
@@ -32,7 +32,7 @@ Covered and checked, in plain terms:
 - Ask and Plan block tools that would change files. Debug and Agent can change files.
 - A live chat cannot restart or stop the engine that is serving it, swap the proxy, reload the window, or turn the switch off. The attempt comes back as a refused tool result, so the reply survives. The owner restarts from a plain PowerShell window or the Flash panel.
 - Revert and unrevert, including a second chat editing the same files after a revert.
-- Rewinding the chat starts a fresh Pi memory so it does not keep talking about the cut branch.
+- Rewinding the chat starts a fresh the engine memory so it does not keep talking about the cut branch.
 - Cmd-K inline edit goes through the same route.
 - Design Mode can send the selected element through. The pen button itself is not on the empty Agents home screen.
 - Generate Image draws a picture of the description (color, shape, short caption). There is no diffusion model on this route.
@@ -44,7 +44,7 @@ The day-by-day list of each of those, with the proof next to it, is `docs/FULL-C
 
 ## What we changed so the model works better
 
-These are changes to what the model reads back, taken from the DeepSeek harness source that is checked out in `deepseek-harness` (commit `687f282`). The route did not switch over to the `dsh` program. Cursor's tools were not replaced by the harness's three-tool preset. On 2026-11-12 the published `dsh` CLI was run headless in a controlled A/B; both it and Flash passed the fixture, and the live route remains Pi because replacing Cursor's tool execution is a separate port (see `docs/AB-DSH-VS-FLASH.md`).
+These are changes to what the model reads back, taken from the DeepSeek harness source that is checked out in `deepseek-harness` (commit `687f282`). The route did not switch over to the `dsh` program. Cursor's tools were not replaced by the harness's three-tool preset. On 2026-11-12 the published `dsh` CLI was run headless in a controlled A/B; both it and Flash passed the fixture, and the live route remains the engine because replacing Cursor's tool execution is a separate port (see `docs/AB-DSH-VS-FLASH.md`).
 
 - Instructions for how to use tools sit in the system prompt. They are not pasted again on every message. They do not tell the model what name to call itself.
 - A file has to be read before it is overwritten or edited.
@@ -52,7 +52,7 @@ These are changes to what the model reads back, taken from the DeepSeek harness 
 - A successful edit comes back as one sentence, not a diff that can be cut off in the middle. An empty search string, or a search string that matches the replacement, is refused before the edit runs.
 - A shell result drops the Visual Studio PowerShell login banner. A long result keeps the last 16,000 characters. A command that exits with a code other than zero is marked failed and ends with `[exit code: N]`.
 
-Pi's own extensions still load. The DeepSeek cache extension was already installed. It records cache numbers. It is not what writes the tool rules, and it is not what creates DeepSeek's cache.
+the engine's own extensions still load. The DeepSeek cache extension was already installed. It records cache numbers. It is not what writes the tool rules, and it is not what creates DeepSeek's cache.
 
 ## What we left alone on purpose
 

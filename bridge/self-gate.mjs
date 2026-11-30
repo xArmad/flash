@@ -5,7 +5,7 @@
  * "The agent does not kill its own mind"). A live run in this repo may edit
  * the slot, the bridge, the extension, and the Rust sources. It may not run
  * `flash.ps1 restart-slot` / `off` / `on` / `toggle`, stop `cursor-byok-desktop`
- * or `pi-slot` or `flash-supervisor`, swap the proxy exe, reload the Cursor
+ * or `the old slot` or `flash-supervisor`, swap the proxy exe, reload the Cursor
  * window, or taskkill Cursor. Each of those ends the process that is streaming
  * the answer the owner is reading.
  *
@@ -27,7 +27,7 @@ const READER =
   /^(?:select-string|get-content|gc|cat|type|grep|rg|findstr|get-childitem|gci|dir|ls|test-path|get-item|gi|head|tail|where|sort-object|measure-object)\b/i;
 
 const ENGINE =
-  /(?:pi-slot|flash-supervisor|cursor-byok-desktop)/i;
+  /(?:provider-host|flash-supervisor|cursor-byok-desktop)/i;
 
 const COPY = /(?:copy-item|\bcopy\b|\bcp\b|move-item|\bmove\b|\bmv\b|robocopy|xcopy)/i;
 
@@ -54,7 +54,7 @@ const KILL_TARGET =
 
 // Helpers that restart or swap the engine on their own. Running one of these
 // by name would bypass the checks below, because the command line never names
-// `flash.ps1`, `pi-slot`, or the exe. `_after_restart.ps1` calls
+// `flash.ps1`, `the old slot`, or the exe. `_after_restart.ps1` calls
 // `flash.ps1 restart-slot`; `_restart_slot.ps1` stops the 8766 pid itself;
 // `_swap_engine.ps1`, `_swap_proxy_only.ps1`, `verify-catalog-reopen.ps1`, and
 // `swap-byok-and-reenable.ps1` stop `cursor-byok-desktop` and copy a new exe;
@@ -182,7 +182,7 @@ function reasonFor(statement, whole = "") {
     if (ENGINE.test(text)) return "stopping the Flash engine";
     if (/(?<![-\w.])cursor(?:\.exe)?\b/i.test(text)) return "stopping Cursor";
     // The slot and the supervisor run on node. A kill that names every node
-    // process takes them with it even though it never spells `pi-slot`.
+    // process takes them with it even though it never spells `the old slot`.
     if (/(?<![\w.-])node(?:\.exe)?(?![\w.-])/i.test(text)) {
       return "stopping every node process (the Flash slot runs on node)";
     }

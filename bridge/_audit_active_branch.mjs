@@ -1,5 +1,5 @@
-// s74 audit: Pi session JSONL is a tree (id/parentId). Only the path from the
-// last leaf back to the root is what Pi sends to the model. This walks that
+// s74 audit: the engine session JSONL is a tree (id/parentId). Only the path from the
+// last leaf back to the root is what the engine sends to the model. This walks that
 // path and reports what the model actually saw: message count, chars by role,
 // duplicated tagged blocks on the ACTIVE branch only, and the row types.
 // Usage: node bridge/_audit_active_branch.mjs <file.jsonl>
@@ -19,7 +19,7 @@ for (const line of readFileSync(file, "utf8").split("\n")) {
 const path = [];
 for (let cur = last; cur; cur = cur.parentId ? byId.get(cur.parentId) : null) path.push(cur);
 path.reverse();
-// A compaction row means Pi summarized everything before firstKeptEntryId.
+// A compaction row means the engine summarized everything before firstKeptEntryId.
 let start = 0;
 for (let i = path.length - 1; i >= 0; i -= 1) {
   if (path[i].type === "compaction") {

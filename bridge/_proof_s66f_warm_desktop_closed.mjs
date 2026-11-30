@@ -4,7 +4,7 @@
  * ("No claude.exe process found"). The old shape — a setImmediate callback
  * that calls accountIdentity(loadLiveDesktopSession()) directly — leaked the
  * throw to process.on("uncaughtException") → process.exit(1). The panel's
- * /control poll ran every ~8 s, so pi-slot died mid-stream every 8 s and Cursor
+ * /control poll ran every ~8 s, so the old slot died mid-stream every 8 s and Cursor
  * surfaced "error decoding response body". Fix: wrap the sync call in a
  * Promise.resolve().then(...) callback so the throw lands in the chain.
  *

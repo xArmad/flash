@@ -1,4 +1,4 @@
-// s74 audit: for consecutive re-sends of the stable context on a Pi session's
+// s74 audit: for consecutive re-sends of the stable context on a the engine session's
 // active branch, report which stable tag changed (user_info / rules /
 // agent_skills / mcp_meta_tool_servers / always_apply_skills) — i.e. whether
 // a re-send was caused by a content change or by a reset of slot.lastStable.

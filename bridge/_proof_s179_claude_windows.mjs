@@ -211,7 +211,7 @@ try {
   const notice6 = accountsMod.claudeLimitNotice(new Error('Claude Messages API refused (429): {"type":"exceeded_limit","resetsAt":1}'), pinned6, { model: "claude-opus-5-5" });
   check("P7 the 429 the chat reads names the account, the weekly window and the exact reset", () => {
     assert.match(notice6, /^Claude account "Weekly dry" hit its weekly usage limit \(quota exceeded; resets at .+, in 2 days\)\./);
-    assert.ok(routing.limitHit(0, notice6), "still a non-retryable limit for Pi");
+    assert.ok(routing.limitHit(0, notice6), "still a non-retryable limit for the engine");
   });
 
   // ---- a Fable refusal benches the account for Fable only ------------------

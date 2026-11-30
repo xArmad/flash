@@ -24,7 +24,7 @@ $bridge = Join-Path $root "bridge"
 $flashPs1 = Join-Path $bridge "flash.ps1"
 $logFile = Join-Path $bridge "flash-recover.log"
 # Each live file and its known-good copy.
-$modules = @("pi-slot", "live-turn", "claude-secret", "event-loop-watch", "flash-supervisor")
+$modules = @("provider-host", "claude-desktop", "claude-secret", "flash-supervisor")
 
 function Say([string]$Text) {
     Write-Host $Text

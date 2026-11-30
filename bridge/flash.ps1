@@ -607,7 +607,7 @@ switch ($Action) {
         # respawning children that collided on :8766 and died in <2s.
         #
         # New policy: kill the LISTENER on $slotPort as long as it's a node
-        # process whose command line contains `pi-slot.mjs`. This is strict
+        # process whose command line contains `the old slot (removed)`. This is strict
         # enough to avoid killing an unrelated port owner, but no longer
         # depends on parent lineage so an orphaned slot is reclaimable.
         if (-not (Lock-Engine 0)) {

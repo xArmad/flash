@@ -148,7 +148,7 @@
  *   0  both runs finished (regardless of 200/400 outcome — the diff IS the
  *      verdict, and each outcome is informative; a probe that calls 400
  *      "beta unavailable" a failure would mask the owner's real finding).
- *   1  no OAT available in C:\Users\armad\.pi\agent\auth.json or token
+ *   1  no OAT available in bridge/state/credentials.json or token
  *      expired — can't probe.
  *   2  network failed on BOTH runs — probe inconclusive, print the errors.
  *   64 bad arguments.
@@ -173,7 +173,7 @@
 
 import fs from "node:fs";
 
-const OAUTH_AUTH = "C:\\Users\\armad\\.pi\\agent\\auth.json";
+const OAUTH_AUTH = (await import("./credentials.mjs")).CREDENTIALS_PATH;
 const DEFAULT_MODEL = "claude-opus-4-7";
 
 // The shared beta set claude-desktop sends on every real turn. Mirror it

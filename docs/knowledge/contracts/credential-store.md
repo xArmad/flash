@@ -4,7 +4,7 @@ Status: v1, fixed for cycle 01 PLAN. Proposer: P4. The coordinator commits the a
 
 ## Purpose
 
-One canonical, encrypted source for every provider credential. Legacy files (`~/.pi/agent/auth.json`, `bridge/go-accounts/homes/*/auth.json`, engine `model_configs.api_key`) become *generated compatibility outputs* written by exactly one writer, then are deleted after a measured week of zero live reads. This resolves notes.md:22-25 (`Yj` vs `zG` drift) instead of adding another plaintext copy.
+One canonical, encrypted source for every provider credential. Legacy files (`the old agent login file (removed)`, `bridge/go-accounts/homes/*/auth.json`, engine `model_configs.api_key`) become *generated compatibility outputs* written by exactly one writer, then are deleted after a measured week of zero live reads. This resolves notes.md:22-25 (`Yj` vs `zG` drift) instead of adding another plaintext copy.
 
 ## Data shapes
 
@@ -84,7 +84,7 @@ type DriftReport = {
 - Future single writer (cycle 02): one module, e.g. `bridge/credential-store.mjs`, imported by `bridge/go-accounts.mjs` and `bridge/claude-accounts.mjs`. Today's two plaintext writers at `go-accounts.mjs:133-145` (`writeGoKeyFile`), `:165-174` (`pinGoHome`), `:224-247` (`addGoAccount`) and `claude-accounts.mjs:1360-1363` (`replaceGoKey`) are consolidated behind it. Cycle 01 creates only the *detector*, not the writer.
 - Detector producer (cycle 01): `bridge/credential-drift.mjs` + `bridge/_proof_credential_drift.mjs`. It reads path/tail/digest metadata, never a real file unless `FLASH_DRIFT_REAL_ROOT=1` and the coordinator explicitly runs it.
 - Consumers: panel account rows (P2 surfaces, read-only), engine credential resolver (cycle 02), publishability gate (P3, pure-function use only). No consumer writes a legacy file.
-- Compat readers: legacy `~/.pi/agent/auth.json` and pinned homes are read-only to Flash after migration; the week-long zero-read window is measured by a probe that records *observed reads*, not an assumed timer.
+- Compat readers: legacy `the old agent login file (removed)` and pinned homes are read-only to Flash after migration; the week-long zero-read window is measured by a probe that records *observed reads*, not an assumed timer.
 
 ## Error semantics
 

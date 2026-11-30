@@ -11,9 +11,9 @@ This file answers the "did we do the task?" question with evidence. It is not a 
 
 > "Use Cursor fully. Do not pick a feature list and call the rest out of scope. Browser, Design Mode, Agent, Plan, multitask, revert, Tab, rules, MCP, images, and anything else the Cursor app already does stay in the goal. If one of them cannot be wired yet, say which call is missing. Do not drop it because it is expensive or because it was not in an older paragraph."
 
-> "The backend is not Cursor's models. The backend is the stack already on this machine: Pi, OpenCode Go, DeepSeek V4.1 Flash."
+> "The backend is not Cursor's models. The backend is the stack already on this machine: the engine, OpenCode Go, DeepSeek V4.1 Flash."
 
-> "The bridge is a slot. First occupant is Pi plus OpenCode Go. After that works, the same slot should be able to take a Claude subscription."
+> "The bridge is a slot. First occupant is the engine plus OpenCode Go. After that works, the same slot should be able to take a Claude subscription."
 
 ## The three phases the owner asked for, verbatim
 
@@ -24,10 +24,10 @@ This file answers the "did we do the task?" question with evidence. It is not a 
 Top-level dirs: `bridge/` (387+ files), `cursor-byok/` (Rust proxy server, ~207 files), `CCursor/` (TypeScript Cursor++ reference), `rea/` (REA toolkit for reverse engineering), `deepseek-harness/` (a real agent-harness source checkout, v0.2.1-rc.2; the published CLI is `@deepseek-ai/dsh@0.2.2-rc.1`), `docs/` (architecture and change log).
 
 Already shipped and verified across sessions this week:
-- `bridge/pi-slot.mjs` — the slot HTTP server on port 8766
+- `bridge/the old slot (removed)` — the slot HTTP server on port 8766
 - `bridge/claude-desktop.mjs` — Claude Messages API transport on port 8771
 - `bridge/flash-supervisor.mjs` — supervisor that spawns slot + engine children
-- `bridge/pi-cursor-bridge.ts` — Pi SDK integration; 42 tools registered for Cursor, with the 21-tool model-facing allowlist from `agent-profile.mjs` since §83
+- `bridge/the removed the engine bridge` — the engine SDK integration; 42 tools registered for Cursor, with the 21-tool model-facing allowlist from `agent-profile.mjs` since §83
 - `cursor-byok/server/*` — Rust BYOK proxy serving port 54370
 - `cursor-byok/server/src/local_app/proxy.rs` — hudsucker-based HTTPS MITM proxy for intercepting Cursor requests
 
@@ -82,7 +82,7 @@ Supervisor pid **40100** (fresh after §56 restart #2 proving slot adoption). En
 
 Per `docs/FULL-CURSOR-PORT.md`, every surface the owner named ("Browser, Design Mode, Agent, Plan, multitask, revert, Tab, rules, MCP, images, and anything else") plus the complete tool surface is shipped:
 
-- **Agent / Plan / Multitask / Ask**: DONE — mode gates in `pi-slot.mjs::detectMode`, `_proof_mode_detect.mjs`, `_proof_ask_gate.mjs`, `_proof_plan_gate.mjs`
+- **Agent / Plan / Multitask / Ask**: DONE — mode gates in `the old slot (removed)::detectMode`, `_proof_mode_detect.mjs`, `_proof_ask_gate.mjs`, `_proof_plan_gate.mjs`
 - **Design Mode pin + Browser tags**: DONE — `_proof_design_browser.mjs` returns `checkout /cart DESIGN_OK`
 - **File revert timeline**: DONE — owner's `tools/cursor-checkpoints` tool, stress-tested in `revert-lab/STRESS-REPORT.md`
 - **Tab (Cpp)**: LOCAL public tab service (intentional — not Flash, separate product per the row's note)
@@ -143,8 +143,8 @@ None of the 5 deferred items would block the owner from using Cursor fully with 
 | 53 | 2026-11-01 ~02:30 | 4 preexisting proof failures fixed: `_ext_resolve.mjs` for extensionless imports + LIVE classifier broadening in `_run_proofs.mjs` + cache_markers docstring sync | offline sweep 58/62 → 62/62 |
 | 54 | 2026-11-01 02:59 | `_proof_prefix_cost.mjs` filter fix for `-<accountHash>` suffix on session files | now diagnostic |
 | 55 | 2026-11-01 04:30 | Honest hop-mapping ship (no code changes): documented 2 wrong turns, kept `_reap_proof_orphans.mjs` as future-insurance | documentation |
-| 56 | 2026-11-01 04:53 | **Slot adoption** via `tryAdoptSlot` + `watchAdoptedSlot` + pi-slot `pi-slot.pid` self-advertise + stderr dual-write + supervisor-liveness watchdog + reentry guard. Hop 7 at TRUE zero (engine 0s + slot 0s). | `_proof_s56_slot_adoption.mjs` 25/25 |
-| 57 | 2026-11-01 05:17 | **Revert-refusal detector + opt-in strip** — owner-reported bug (2026-11-01 00:08) where reverting a model-B refusal in Cursor's UI did not prevent subsequent model-A turns from seeing the refusal context (Cursor sends full history, §49 cache re-feeds it). Detector always on, strip gated by `PI_SLOT_STRIP_REVERT_REFUSAL=1`. | `_proof_s57_revert_refusal.mjs` 24/24 |
+| 56 | 2026-11-01 04:53 | **Slot adoption** via `tryAdoptSlot` + `watchAdoptedSlot` + the old slot `the old slot.pid` self-advertise + stderr dual-write + supervisor-liveness watchdog + reentry guard. Hop 7 at TRUE zero (engine 0s + slot 0s). | `_proof_s56_slot_adoption.mjs` 25/25 |
+| 57 | 2026-11-01 05:17 | **Revert-refusal detector + opt-in strip** — owner-reported bug (2026-11-01 00:08) where reverting a model-B refusal in Cursor's UI did not prevent subsequent model-A turns from seeing the refusal context (Cursor sends full history, §49 cache re-feeds it). Detector always on, strip gated by `a removed knob=1`. | `_proof_s57_revert_refusal.mjs` 24/24 |
 
 **Total: 32 §-ships (plus §39 skipped and §51b as sub-ship), 100%+ proof coverage per ship (sum of all proof asserts > 470).**
 
@@ -152,7 +152,7 @@ Live revision `2026-11-01T05:15:26.618Z` = §57 bytes active.
 
 ## 7 user-rule hops (per `stay-on-point/SKILL.md`)
 
-1. **Cursor sends the order again** — **Closed.** `_reload_slot_now.pid` + `_reload_supervisor_now.pid` locks prevent concurrent restart instances. `recentBridgeCallIds` dedup in `pi-slot::handleBridgeCursorTool`. §38 subagent-verify catches hallucinated REA.
+1. **Cursor sends the order again** — **Closed.** `_reload_slot_now.pid` + `_reload_supervisor_now.pid` locks prevent concurrent restart instances. `recentBridgeCallIds` dedup in `the old slot::handleBridgeCursorTool`. §38 subagent-verify catches hallucinated REA.
 2. **Second turn on same scope** — **Closed.** §33 grace+idle wait pattern.
 3. **Worker dies / keeps queued instruction** — **Closed.** §40 `compactFailedAt` flag survives on slot (not slot.client) across worker respawn. Supervisor child-exit handler respawns both slot and engine. §34 freebuff rescue + §35 outer guard catch handler crashes.
 4. **Tool call handed off twice** — **Closed.** §38 + §27 `recentBridgeCallIds` dedup + pid locks.
@@ -185,8 +185,8 @@ This session had failures worth documenting so the next agent doesn't repeat:
   - **42M tokens read from cache / 3M written = 13.50× savings** (up from 11.12×)
   - **~$113 saved** in Anthropic input-token costs during the 6.5h window (42M × ($3 - $0.30) / 1M)
   - Drift detector avg-hit: **99.43%** across last 20 pairs (up from 98.65%)
-  - Pre-§49 effective hit rate on long contexts was ~0% due to Pi's marker moving every turn
-  - The hit rate is **still trending up** — Pi's responses are converging to a very stable prefix as the conversation grows, so the cache alignment holds longer each turn
+  - Pre-§49 effective hit rate on long contexts was ~0% due to the engine's marker moving every turn
+  - The hit rate is **still trending up** — the engine's responses are converging to a very stable prefix as the conversation grows, so the cache alignment holds longer each turn
 - UI "stuck" during thinking — §47 (downstream SSE heartbeat) + §48 (`input_json_delta` → reasoning tick) + **§50 (thinking-active heartbeat on reasoning_content)** fill ALL three silence gaps:
   - Transport-level timeout (§47)
   - Tool-argument streaming phase (§48)

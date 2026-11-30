@@ -9,13 +9,13 @@
  *
  * Before §72 the always-skills block was defined inside `claude-desktop.mjs`
  * and only the Claude route (`apiRequestBody`) injected it. The owner asked
- * for every bridge-managed route (Claude AND Pi/DeepSeek on OpenCode Go) to
+ * for every bridge-managed route (Claude AND the engine/DeepSeek on OpenCode Go) to
  * get the same benefit. Cursor-native routes (Grok, GPT models that go
  * straight from Cursor to the provider without hitting this proxy) are
  * genuinely out of scope — we never see those requests.
  *
  * This module is the single source of truth. `claude-desktop.mjs` and
- * `pi-slot.mjs` both import `loadAlwaysApplyBlock()` and inject the same
+ * `the old slot (removed)` both import `loadAlwaysApplyBlock()` and inject the same
  * byte-identical text. The old names re-exported from `claude-desktop.mjs`
  * (`loadAlwaysApplySkills`, `ALWAYS_APPLY_SKILLS`, `parseAlwaysSkillsMdc`,
  * `resolveAlwaysApplyList`) still work, so the §71 proof is unchanged.
@@ -135,7 +135,7 @@ export function loadAlwaysApplyBlock(overrideRoot, overrideList) {
 }
 
 // §73 2026-11-07 — One copy per payload, whichever hop injected it first.
-// Pi puts the block in its first user message; the Claude egress
+// the engine puts the block in its first user message; the Claude egress
 // (apiRequestBody) used to look only at system[] and added a second copy
 // (~44 KB per Claude chat). Every hop now asks this one question about the
 // WHOLE payload before injecting. The match is the opener plus the fixed

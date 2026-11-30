@@ -10,7 +10,7 @@
  *   T1 an account with only session.bin is usable and becomes the active one
  *      (before: activeAccountId required a Cookies copy, so it fell back to
  *      "desktop" while the panel showed the new account selected)
- *   T3 Messages API stream stalls mid-answer -> an `error` event reaches Pi
+ *   T3 Messages API stream stalls mid-answer -> an `error` event reaches the engine
  *      (it retries) after the idle window, instead of hanging
  *   T4 fetchHeaders: a server that accepts and never answers -> rejected
  *      after the header timeout
@@ -89,7 +89,7 @@ try {
   check("T1 a session.bin-only account is usable and active", desktop.accountUsable?.("fake01") === true && desktop.activeAccountId() === "fake01", `active=${desktop.activeAccountId()}`);
 
   const t3 = await post(body);
-  check("T3 API stall: error event to Pi after the idle window", t3.status === 200 && /event: error/.test(t3.text) && /before message_stop/.test(t3.text) && t3.ms < 8000, `${t3.ms} ms`);
+  check("T3 API stall: error event to the engine after the idle window", t3.status === 200 && /event: error/.test(t3.text) && /before message_stop/.test(t3.text) && t3.ms < 8000, `${t3.ms} ms`);
 
   const sink = net.createServer(() => { /* accept, never answer */ });
   await new Promise((resolve) => sink.listen(0, "127.0.0.1", resolve));

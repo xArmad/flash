@@ -12,7 +12,7 @@
  * req_011CgvmAJmz…, 2026-11-11).
  *
  *   K1 an API-key body has no Claude Code identity
- *   K2 an identity Pi itself sent is stripped for a key too
+ *   K2 an identity the engine itself sent is stripped for a key too
  *   K3 the OAuth body keeps the identity (Claude Code requires it)
  *   K4 the whole transport path sends no identity: openApiCompletion against a
  *      fake Messages API, with the key, carries no "You are Claude Code"
@@ -42,7 +42,7 @@ try {
   check("K1 an API-key body has no Claude Code identity", !hasIdentity(keyBody) && Array.isArray(keyBody.system), JSON.stringify(keyBody.system || []).slice(0, 160));
 
   const piSent = mod.apiRequestBody({ ...base, system: [{ type: "text", text: "You are Claude Code, Anthropic's official CLI for Claude." }, { type: "text", text: "rules" }] }, { apiKey: true });
-  check("K2 an identity Pi sent is stripped for a key", !hasIdentity(piSent) && (piSent.system || []).some((b) => String(b?.text || "") === "rules"), JSON.stringify(piSent.system || []).slice(0, 160));
+  check("K2 an identity the caller sent is stripped for a key", !hasIdentity(piSent) && (piSent.system || []).some((b) => String(b?.text || "") === "rules"), JSON.stringify(piSent.system || []).slice(0, 160));
 
   const oauthBody = mod.apiRequestBody(base, { apiKey: false });
   check("K3 the OAuth body keeps the identity", hasIdentity(oauthBody), JSON.stringify(oauthBody.system || []).slice(0, 160));

@@ -5,7 +5,7 @@
  * Owner, 02:26 local: "There's REAL mods like headroom smth, look into them
  * and MORE. REALLY OPTIMIZE CLAUDE."
  *
- * Measured on this conversation's live Pi history (_ctx_breakdown.mjs,
+ * Measured on this conversation's live the engine history (_ctx_breakdown.mjs,
  * _ctx_user_blocks.mjs): 47% of all context chars were user text, and 77% of
  * that was IDENTICAL boilerplate Cursor re-sends on every user turn —
  * <agent_skills> (23.9k chars), <mcp_meta_tool_servers> (11.5k),
@@ -73,7 +73,7 @@ function dedupeText(text, seen, stats) {
  * routes through bridge/context-pipeline.mjs:
  *   - Anthropic shape: tool output is a `tool_result` block inside a user
  *     message; the tool name comes from the assistant `tool_use` block.
- *   - Pi shape (what Pi's `context` hook sees for every provider): tool output
+ *   - the engine shape (what the engine's `context` hook sees for every provider): tool output
  *     is its own `{ role: "toolResult", toolName, content: [...] }` message.
  */
 export function dedupeContext(messages) {

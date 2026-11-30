@@ -76,7 +76,7 @@ Always fail, with `kind: "path"`, unless the caller passes `{ publishProfile: "o
 - `workspace/**`
 - `.cursor/rules/workspace-state.mdc`
 - `docs/source-chats/**`
-- `bridge/pi-sessions/**`
+- `bridge/the old session folder (removed)/**`
 - `bridge/go-accounts/**`
 - `bridge/*.log`, `bridge/transcript-watcher-state.json`
 

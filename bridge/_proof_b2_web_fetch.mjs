@@ -2,8 +2,8 @@
  * §28 proof — B2 server-side `web_fetch_20250910` fallback (mirror of B1).
  *
  * Exercises `apiRequestBody` live against two bodies:
- *   case A: Pi already supplies a `web_fetch` tool → server variant NOT appended.
- *   case B: Pi omits `web_fetch` → server variant IS appended with name=web_fetch, max_uses=5.
+ *   case A: the engine already supplies a `web_fetch` tool → server variant NOT appended.
+ *   case B: the engine omits `web_fetch` → server variant IS appended with name=web_fetch, max_uses=5.
  */
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -27,14 +27,14 @@ check(
 
 const mod = await import("./claude-desktop.mjs");
 
-// Case A: Pi supplies web_fetch
+// Case A: the engine supplies web_fetch
 const bodyA = mod.apiRequestBody({
   model: "claude-opus-4-7",
   messages: [{ role: "user", content: "hi" }],
   tools: [{ name: "web_fetch", description: "Cursor web fetch", input_schema: { type: "object" } }],
 });
 check(
-  "case A: Pi's web_fetch is kept, no server variant appended",
+  "case A: the caller's web_fetch is kept, no server variant appended",
   bodyA.tools.filter((t) => t.name === "web_fetch").length === 1
     && !bodyA.tools.some((t) => t.type === "web_fetch_20250910"),
 );

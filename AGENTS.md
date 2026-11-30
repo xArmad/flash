@@ -20,7 +20,7 @@ bridge/flash-supervisor.mjs (:8779) keeps the provider host and byok alive.
 bridge/flash-switch/ is the Cursor extension (installed as a junction: edits load on window reload).
 ```
 
-There is no Pi agent, no Pi worker, no web/website completion fallback, and no
+There is no the engine agent, no the engine worker, no web/website completion fallback, and no
 second chat engine. The provider host is provider-neutral: it knows transports
 and in-flight turns, not any provider's request shapes.
 

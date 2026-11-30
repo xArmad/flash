@@ -1,25 +1,25 @@
 /**
  * Does apiRequestBody produce the right cache_control markers across every
- * Pi/Cursor input shape?
+ * the engine/Cursor input shape?
  *
- * §49 (2026-10-31) redesigned this layer: regardless of what Pi placed, the
- * bridge strips Pi's message markers and Pi's non-last system markers, then
+ * §49 (2026-10-31) redesigned this layer: regardless of what the engine placed, the
+ * bridge strips the engine's message markers and the engine's non-last system markers, then
  * unconditionally places rolling markers at `[N-3]` and `[N-1]` on messages
  * (both 5m), and upgrades `tools[last]` and `system[last]` to 1h. The point
- * is to make the layout independent of Pi's drifting single marker so turn-
+ * is to make the layout independent of the engine's drifting single marker so turn-
  * to-turn cache hits survive the +2-messages/turn growth pattern.
  *
- *   A) Pi sends NO markers at all.
+ *   A) the engine sends NO markers at all.
  *      Expect: tools[last]+system[last] at 1h, messages[0]+messages[2] at 5m
  *      (N-3=0 and N-1=2 for the 3-message fixture).
- *   B) Pi sends 5m markers on tools+system only.
+ *   B) the engine sends 5m markers on tools+system only.
  *      Expect: tools[last]+system[last] upgraded to 1h, PLUS fresh rolling
  *      markers at messages[0] and messages[2] (§49 is unconditional).
- *   C) Pi sends a 5m marker on message[2] only.
- *      Expect: Pi's message marker stripped, replaced with §49's own at
+ *   C) the engine sends a 5m marker on message[2] only.
+ *      Expect: the engine's message marker stripped, replaced with §49's own at
  *      messages[0] and messages[2]; tools[last]+system[last] get 1h.
- *   D) Pi sends 4 markers already (full cap: tools, system[0], msgs[1], msgs[2]).
- *      Expect: Pi's message/system[0] markers stripped (§49 pre-step),
+ *   D) the engine sends 4 markers already (full cap: tools, system[0], msgs[1], msgs[2]).
+ *      Expect: the engine's message/system[0] markers stripped (§49 pre-step),
  *      tools[last]+system[last] upgraded to 1h, §49 places messages[0] +
  *      messages[2] at 5m. Final: 4 markers total.
  */
@@ -119,7 +119,7 @@ const checks = [
   ["B §49 places msgs[0]+msgs[2] 5m", B.messages.length === 2 && B.messages.every(x => x.m === "ephemeral/5m") && B.messages[0].i === 0 && B.messages[1].i === 2],
   ["C tools added 1h", C.tools.length === 1 && C.tools[0].m === "ephemeral/1h"],
   ["C system added 1h", C.system.length === 1 && C.system[0].m === "ephemeral/1h"],
-  ["C §49 strips Pi msg mark, places msgs[0]+msgs[2] 5m", C.messages.length === 2 && C.messages.every(x => x.m === "ephemeral/5m") && C.messages[0].i === 0 && C.messages[1].i === 2],
+  ["C §49 strips caller msg mark, places msgs[0]+msgs[2] 5m", C.messages.length === 2 && C.messages.every(x => x.m === "ephemeral/5m") && C.messages[0].i === 0 && C.messages[1].i === 2],
   ["C total ≤ 4", C.total <= 4],
   ["D tools upgraded 1h", D.tools.length === 1 && D.tools[0].m === "ephemeral/1h"],
   ["D system upgraded 1h", D.system.length === 1 && D.system[0].m === "ephemeral/1h"],

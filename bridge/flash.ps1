@@ -312,13 +312,35 @@ function Start-Supervisor {
     return $p.Id
 }
 
-function Wait-Ready {
-    $deadline = (Get-Date).AddSeconds(15)
-    do {
-        if ((Test-Slot) -and (Test-Port $proxyPort) -and (Test-Port $servicePort) -and (Test-ProxySetting)) {
-            return $true
+# What is still missing, in words. Empty when ready. The service port is
+# re-read every time: on a new machine the engine creates its store and picks
+# a port only after it starts, so a port read before that was a guess and the
+# check could never pass ("Flash did not become ready", owner's laptop
+# 2026-11-29).
+function Get-NotReady {
+    if (-not $env:FLASH_SERVICE_PORT) { $script:servicePort = Get-ConfiguredServicePort }
+    $missing = @()
+    if (-not (Test-Slot)) { $missing += "the provider host (port $slotPort) is not answering" }
+    if (-not (Test-Port $proxyPort)) {
+        $engineLog = Join-Path $root "engine-stderr.log"
+        $why = ""
+        if (Test-Path -LiteralPath $engineLog) {
+            $why = (Get-Content -LiteralPath $engineLog -Tail 40 -ErrorAction SilentlyContinue | Select-String -Pattern "takeover failed|CA initialization failed|error" | Select-Object -Last 1).Line
         }
-        Start-Sleep -Milliseconds 100
+        $missing += ("the Cursor proxy (port $proxyPort) is not listening" + $(if ($why) { " - engine said: $($why.Trim())" } else { "" }))
+    }
+    if (-not (Test-Port $servicePort)) { $missing += "the engine's service port ($servicePort) is not answering" }
+    if (-not (Test-ProxySetting)) { $missing += "Cursor's settings.json does not point at the proxy yet" }
+    return $missing
+}
+
+function Wait-Ready {
+    # A first start creates the engine's database and CA; give it a minute.
+    $deadline = (Get-Date).AddSeconds($(if ($env:FLASH_READY_SECONDS) { [int]$env:FLASH_READY_SECONDS } else { 60 }))
+    do {
+        $script:notReady = @(Get-NotReady)
+        if ($script:notReady.Count -eq 0) { return $true }
+        Start-Sleep -Milliseconds 500
     } while ((Get-Date) -lt $deadline)
     return $false
 }
@@ -515,7 +537,7 @@ switch ($Action) {
                     Write-EngineState $state
                 } else {
                     $state = "failed"
-                    Write-EngineState $state "ensure did not become ready"
+                    Write-EngineState $state ("not ready: " + ($script:notReady -join "; "))
                     $code = 77
                 }
             }
@@ -558,7 +580,7 @@ switch ($Action) {
                         if (Test-Path -LiteralPath $deadHold) { Remove-Item -LiteralPath $deadHold -Force -ErrorAction SilentlyContinue }
                         if (Test-Path -LiteralPath $pauseMarker) { Remove-Item -LiteralPath $pauseMarker -Force -ErrorAction SilentlyContinue }
                     } else {
-                        $failed = "engine did not become ready"
+                        $failed = "not ready: " + ($script:notReady -join "; ")
                         Write-EngineState "failed" $failed
                     }
                 }

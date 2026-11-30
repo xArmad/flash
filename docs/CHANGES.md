@@ -1,5 +1,25 @@
 # Changes
 
+## 2026-11-30 - 203: a new laptop works from the one-liner, and Flash reports its own problems
+
+**Request.** Owner, after installing on a new laptop: the one-liner stopped for Node; after a Cursor update and four OpenCode keys, no DeepSeek model appeared; every Cursor start said "Flash did not become ready"; selecting an account failed with ENOENT on `c:\users\<you>\.pi\agent\auth.json`. "WHY ARE WE STILL USING PI", "there has to be a better way to auto-debug and auto-find these issues", "FIX ALL OF THIS".
+
+**Causes, each read in the code.**
+- Pi: `go-accounts.mjs` wrote every selected OpenCode key into Pi's `~/.pi/agent/auth.json` (read-modify-write, so a missing file threw ENOENT), and the Claude OAuth token lived in the same file. Pi has not run since the provider host replaced it.
+- No DeepSeek row: nothing in Flash ever created a picker row. The rows on the first machine had been inserted by hand.
+- Not ready: on a fresh engine store the saved ports default to 0/0, so the engine bound random ports and the proxy never sat on 54370. The CA was created only by the byok window's button, which Flash never opens. Trust was read only from `LocalMachine\Root`, which needs admin. `flash.ps1` waited 15 s and read the service port once, before the engine had chosen it.
+
+**What changed.**
+- No Pi: OpenCode keys live only in `bridge/go-accounts/<id>/key.bin` (DPAPI). The Claude OAuth token is in Flash's own `bridge/state/credentials.json` (`credentials.mjs`, where a missing file reads as empty). An old Pi file is read once, for import. `pinGoHome`/`writeGoKeyFile`/`withProviderKey`/`goCookNeedsRepin`/`replaceGoKey` are removed.
+- `go-model-rows.mjs`: every enabled key is one DeepSeek row (the first is plain "DeepSeek V4.1 Flash"), matched by the engine's own model_hash (checked against the 4 live rows: 4/4). The host reconciles at boot, on every key change and every minute. A forgotten or disabled key's row is hidden, never deleted. `/health.goRows` shows the last sync.
+- Engine (cursor-byok `1724123`): ports default to 54370/56374; a Flash start creates the CA; a CurrentUser trust counts; a takeover failure is logged and the service keeps answering. 502 lib tests pass.
+- `install.ps1`: installs Node via winget when it is missing and re-reads PATH, so the same window works. It creates and trusts the CA for the user (no admin), turns Flash on, and runs the doctor.
+- `flash.ps1`: waits 60 s, re-reads the service port, and names what is missing instead of saying "did not become ready".
+- `flash-doctor.mjs`: one redacted report (Node, engine exe/store/CA/ports, host, Cursor proxy setting and extension link, DeepSeek rows vs keys, Pi). After a failed start the extension shows the first failing check, with a "Send report" button that opens a pre-filled issue on this repo. "Flash: Report a Problem" does the same on demand.
+- `.github/workflows/clean-install.yml` + `_e2e_clean_install.mjs`: after every release a fresh Windows runner runs the public one-liner and checks E1-E7 (install, engine store+CA, CA trusted + proxy on 54370, settings.json, 4 keys -> 4 rows, no ~/.pi, doctor ok). A failure files an issue with the report.
+
+**Proof.** `_proof_new_machine` 6/6; old go-accounts fails N4. `_proof_dead_pi` 3/3; old code 0/3. Offline suite green. Engine 502 passed. The doctor here: all ok, no secret, email or user name in the report. Hash rule vs the live engine rows: 4/4.
+
 ## 2026-11-29 - 202: an account cools until the window that refused it resets (§179 built)
 
 **Request.** Owner: "Are you done? if not finish everything." The one open item was §179, the owner's rule from 2026-11-18: *"if you already know the limits are exhausted and you know when it'll be back, why would you keep retrying"* - for every Claude and Go account, any count.

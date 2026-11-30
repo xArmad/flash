@@ -22,15 +22,34 @@ function Install-Flash {
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     function Say([string]$text) { Write-Host "[flash] $text" }
 
-    if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
-        Say "Node.js is required (22.5 or newer). Install it with: winget install OpenJS.NodeJS.LTS"
-        Say "Then open a new PowerShell window and run this installer again."
-        return $false
+    # Node is installed here when it is missing or too old (owner's laptop,
+    # 2026-11-29: the first run stopped at "Node.js is required", and after a
+    # winget install the same window still could not see node). PATH is
+    # re-read from the registry so this window finds it without reopening.
+    function Update-PathFromRegistry {
+        $machine = [Environment]::GetEnvironmentVariable("Path", "Machine")
+        $user = [Environment]::GetEnvironmentVariable("Path", "User")
+        $env:Path = (@($machine, $user) | Where-Object { $_ }) -join ";"
     }
-    $parts = (& node -p "process.versions.node").Trim().Split(".") | ForEach-Object { [int]$_ }
-    if ($parts[0] -lt 22 -or ($parts[0] -eq 22 -and $parts[1] -lt 5)) {
-        Say "Node.js $($parts -join '.') is too old; Flash needs 22.5 or newer. Run: winget install OpenJS.NodeJS.LTS"
-        return $false
+    function Get-NodeVersion {
+        if (-not (Get-Command node -ErrorAction SilentlyContinue)) { return $null }
+        try { return [version]((& node -p "process.versions.node").Trim()) } catch { return $null }
+    }
+    $nodeVersion = Get-NodeVersion
+    if (-not $nodeVersion -or $nodeVersion -lt [version]"22.5.0") {
+        if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
+            Say "Flash needs Node.js 22.5 or newer and winget is not available to install it. Install Node from https://nodejs.org, then run this again."
+            return $false
+        }
+        Say "Installing Node.js (Flash needs 22.5 or newer)"
+        & winget install --id OpenJS.NodeJS.LTS -e --silent --accept-package-agreements --accept-source-agreements | Out-Null
+        Update-PathFromRegistry
+        $nodeVersion = Get-NodeVersion
+        if (-not $nodeVersion -or $nodeVersion -lt [version]"22.5.0") {
+            Say "Node.js did not install (winget exit $LASTEXITCODE). Install it from https://nodejs.org, then run this again."
+            return $false
+        }
+        Say "Node.js $nodeVersion installed"
     }
 
     $cursorCli = Get-Command cursor -ErrorAction SilentlyContinue
@@ -78,6 +97,37 @@ function Install-Flash {
         return $false
     }
 
+    # The engine's local certificate authority: created now (the engine would
+    # create it on first start too) and trusted for THIS user, which needs no
+    # admin. Without the trust the engine refuses to start its proxy and Flash
+    # never becomes ready (owner's laptop, 2026-11-29).
+    $caDir = Join-Path $env:USERPROFILE ".cursor-byok-v3\ca"
+    $caCert = Join-Path $caDir "ca.crt"
+    if (-not (Test-Path -LiteralPath $caCert)) {
+        Say "Creating the engine's local certificate"
+        $env:REVERSECURSOR_FLASH = "1"
+        $p = Start-Process -FilePath $engine -ArgumentList "--autostart" -WindowStyle Hidden -PassThru
+        $deadline = (Get-Date).AddSeconds(45)
+        while (-not (Test-Path -LiteralPath $caCert) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+        try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {}
+        Remove-Item Env:REVERSECURSOR_FLASH -ErrorAction SilentlyContinue
+    }
+    if (Test-Path -LiteralPath $caCert) {
+        $thumb = (New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($caCert)).Thumbprint
+        $trusted = (Get-ChildItem Cert:\CurrentUser\Root | Where-Object Thumbprint -eq $thumb) -or (Get-ChildItem Cert:\LocalMachine\Root | Where-Object Thumbprint -eq $thumb)
+        if (-not $trusted) {
+            Say "Trusting the engine's certificate for your user (Windows asks once; choose Yes)"
+            & certutil -user -f -addstore Root $caCert | Out-Null
+            $trusted = [bool](Get-ChildItem Cert:\CurrentUser\Root | Where-Object Thumbprint -eq $thumb)
+            if (-not $trusted) {
+                Say "The certificate was not trusted, so Flash cannot route Cursor yet. Run the installer again and choose Yes."
+                return $false
+            }
+        }
+    } else {
+        Say "The engine did not create its certificate; 'Flash: Report a Problem' in Cursor shows why."
+    }
+
     if (-not $SkipExtension) {
         $pkg = Get-Content -Raw -LiteralPath (Join-Path $bridge "flash-switch\package.json") | ConvertFrom-Json
         $extDir = Join-Path $env:USERPROFILE (".cursor\extensions\" + $pkg.publisher + "." + $pkg.name + "-" + $pkg.version)
@@ -106,7 +156,19 @@ function Install-Flash {
         }
     }
 
-    Say "Done. Restart Cursor, then click the Flash pill in the status bar to sign in and turn Flash on."
+    # Turn Flash on so the first Cursor start is already routed, then check
+    # everything that decides whether it works and say what is wrong.
+    New-Item -ItemType File -Force -Path (Join-Path $bridge "flash.on") | Out-Null
+    Say "Starting Flash"
+    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $bridge "flash.ps1") on | Out-Null
+    Say "Checking the install"
+    & node --no-warnings (Join-Path $bridge "flash-doctor.mjs")
+    $healthy = ($LASTEXITCODE -eq 0)
+    if ($healthy) {
+        Say "Done. Restart Cursor (close every window), then click Flash in the status bar to add your accounts."
+    } else {
+        Say "Flash is installed but something above failed. In Cursor run 'Flash: Report a Problem' to send the report."
+    }
     Say "Updates install by themselves; 'Flash: Check for Updates' in the command palette checks now."
     return $true
 }

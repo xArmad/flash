@@ -87,3 +87,5 @@
 /bridge/google-client.json
 # Google account logins (refresh tokens), same rule as claude-accounts
 /bridge/google-accounts/
+# Flash's own runtime state: credentials.json (Claude OAuth), doctor-last.json
+/bridge/state/

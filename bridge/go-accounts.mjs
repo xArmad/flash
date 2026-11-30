@@ -1,18 +1,17 @@
 /**
  * More than one OpenCode Go key.
  *
- * Pi reads a single opencode-go key from ~/.pi/agent/auth.json. Pi 1.4.0
- * reads that file again on the next request when the file changes
- * (AuthStorage.readLatestData). A second chat writing its key would move
- * the cook already going. Each Go cook therefore gets a private copy, and
- * the shared file stays the one the panel last chose. OPENCODE_API_KEY does
- * not override a key that is already in the file (withEnvApiKey). The key
+ * Each key lives in its own folder under bridge/go-accounts/<id>/ (key.bin,
+ * protected with Windows DPAPI). The engine serves DeepSeek from one picker
+ * row per key (go-model-rows.mjs writes them); nothing here reads or writes
+ * Pi's ~/.pi/agent/auth.json any more: Flash has no Pi agent. A Pi key from
+ * an old install is imported once (credentials.mjs legacyGoKey). The key
  * itself is never returned on /control and never written to a log.
  */
 import { createHash, randomUUID, randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync, rmSync, renameSync, linkSync, copyFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { homedir } from "node:os";
+import { legacyGoKey } from "./credentials.mjs";
 import { clearSecretCache, protectText, unprotectTextAsync } from "./claude-secret.mjs";
 import { cooldownUntil, limitHit, limitNotice, limitResetAt, nextAccountAfterLimit, otherAccounts, pickAccount, tightest, usageLookupSignal } from "./routing.mjs";
 import { writeJsonFile } from "./atomic-json.mjs";
@@ -27,9 +26,12 @@ const ACTIVE = join(ROOT, "active.json");
 // redirected by an offline proof. FLASH_CLAUDE_ROUTING redirects this one; a
 // proof that only moved FLASH_CLAUDE_ACCOUNTS used to write the live file.
 const ROUTING = process.env.FLASH_CLAUDE_ROUTING || join(import.meta.dirname, "claude-accounts", "routing.json");
-const GO_AUTH = process.env.FLASH_GO_AUTH || join(homedir(), ".pi", "agent", "auth.json");
-const GO_MODELS = join(dirname(GO_AUTH), "models.json");
 const usageCache = new Map();
+// go-model-rows.mjs registers itself here: every add/forget/enable/rank change
+// re-derives the engine's DeepSeek rows from the saved keys.
+let onAccountsChanged = () => {};
+export function setGoAccountsChangedHook(hook) { onAccountsChanged = typeof hook === "function" ? hook : () => {}; }
+function changed() { try { onAccountsChanged(); } catch { /* the rows are re-derived on the next host start */ } }
 
 function readJson(path, fallback) {
   try {
@@ -94,9 +96,8 @@ function listMeta() {
   return rows;
 }
 
-// ?74d: keys the owner forgot, by SHA-256 (never the key). The importer below
-// re-adds the key it finds in Pi's auth.json when no account is saved, so
-// forgetting the last account used to bring it back on the next poll.
+// ?74d: keys the owner forgot, by SHA-256 (never the key). The one-time Pi
+// importer below must not bring a forgotten key back.
 const FORGOTTEN = join(ROOT, "forgotten.json");
 
 function keyHash(key) {
@@ -123,97 +124,16 @@ export function listGoAccounts() {
   return listMeta().map(publicGo).sort((a, b) => a.rank - b.rank || String(a.label).localeCompare(String(b.label)));
 }
 
-export function withProviderKey(auth, provider, key) {
-  const next = auth && typeof auth === "object" ? { ...auth } : {};
-  const current = next[provider] && typeof next[provider] === "object" ? next[provider] : {};
-  next[provider] = { ...current, type: "api_key", key };
-  return next;
-}
-
-export function writeGoKeyFile(path, key) {
-  // Re-read, change only the Go key, and replace the file by rename. The
-  // panel is the only writer now; the old engine-side file lock is gone.
-  const release = lockAuth(path);
-  try {
-    const auth = JSON.parse(readFileSync(path, "utf8"));
-    const next = withProviderKey(auth, "opencode-go", key);
-    const tmp = `${path}.flash-${randomBytes(4).toString("hex")}`;
-    writeFileSync(tmp, JSON.stringify(next, null, 2) + "\n");
-    renameSync(tmp, path);
-  } finally {
-    release();
-  }
-}
-
-function lockAuth() {
-  // The panel owns the write; the process-wide rename below is atomic. No
-  // engine-side lock file is needed.
-  return () => {};
-}
-
-function writeAuthKey(key) {
-  writeGoKeyFile(GO_AUTH, key);
-}
-
-/**
- * Copy the login the panel just chose into a folder only this cook reads.
- * A later chat can rewrite the shared file. This copy stays, so the cook
- * keeps its account. DeepSeek and the other entries are copied with it.
- * The model list is linked so the Claude website address stays the one
- * already configured.
- */
-export function pinGoHome(dir, sourceAuth = GO_AUTH) {
-  mkdirSync(dir, { recursive: true });
-  const release = lockAuth(sourceAuth);
-  let auth;
-  try {
-    auth = JSON.parse(readFileSync(sourceAuth, "utf8"));
-  } finally {
-    release();
-  }
-  writeJsonFile(join(dir, "auth.json"), auth);
-  const modelsLink = join(dir, "models.json");
-  if (existsSync(GO_MODELS) && !existsSync(modelsLink)) {
-    try {
-      linkSync(GO_MODELS, modelsLink);
-    } catch {
-      copyFileSync(GO_MODELS, modelsLink);
-    }
-  }
-  return dir;
-}
-
 export function activeGoAccountId() {
   return String(readJson(ACTIVE, {}).id || "");
 }
 
-/**
- * The panel writes the chosen account into the shared login file. A cook
- * that is already running keeps the private copy it started with, so the
- * click would never reach the next order. A cook that has not started yet
- * pins whatever is current. A started cook with no recorded account also
- * restarts once an account is selected.
- */
-export function goCookNeedsRepin(pinnedId, activeId, started) {
-  if (started !== true) return false;
-  const pinned = String(pinnedId || "");
-  const active = String(activeId || "");
-  if (!active) return false;
-  if (!pinned) return true;
-  return pinned !== active;
-}
-
+/** One-time import of the key an old Pi-era install kept in ~/.pi/agent/auth.json. */
 function ensureImported() {
   if (listMeta().length) return;
-  try {
-    const auth = JSON.parse(readFileSync(GO_AUTH, "utf8"));
-    const key = String(auth?.["opencode-go"]?.key || "");
-    if (key.length < 8) return;
-    if (forgottenHashes().has(keyHash(key))) return;
-    addGoAccount("OpenCode", key, { select: true, authPath: GO_AUTH, alreadyWritten: true });
-  } catch {
-    // no key yet
-  }
+  const key = legacyGoKey();
+  if (key.length < 8 || forgottenHashes().has(keyHash(key))) return;
+  try { addGoAccount("OpenCode", key, { select: true, imported: true }); } catch { /* unreadable: the owner adds it in the panel */ }
 }
 
 export function addGoAccount(label, key, options = {}) {
@@ -231,18 +151,15 @@ export function addGoAccount(label, key, options = {}) {
     enabled: true,
     savedAt: new Date().toISOString(),
   };
-  // ?74d: everything that can fail runs before anything is committed: the
-  // key is protected, and (when selecting) Pi's login file takes the key,
-  // first. A missing lock library used to leave a saved, selected account
-  // that Pi was not using.
+  // ?74d: everything that can fail runs before anything is committed
   const sealed = protectText(next);
   const select = options.select !== false;
-  if (select && !options.alreadyWritten) writeAuthKey(next);
   mkdirSync(folder, { recursive: true });
   writeFileSync(join(folder, "key.bin"), sealed);
   writeJsonFile(join(folder, "meta.json"), meta);
-  if (!options.alreadyWritten) setForgotten(next, false); // the owner added it again
+  if (!options.imported) setForgotten(next, false); // the owner added it again
   if (select) writeJsonFile(ACTIVE, { id });
+  changed();
   return publicGo(meta);
 }
 
@@ -253,9 +170,10 @@ export function addGoAccount(label, key, options = {}) {
 export async function useGoAccount(id) {
   const meta = listMeta().find((row) => row.id === id);
   if (!meta) throw new Error("That OpenCode account is not on this machine.");
-  const key = await unprotectTextAsync(readFileSync(join(accountDir(ROOT, id), "key.bin"), "utf8"));
-  writeAuthKey(key);
+  // the key must still unlock on this machine before it becomes the pick
+  await unprotectTextAsync(readFileSync(join(accountDir(ROOT, id), "key.bin"), "utf8"));
   writeJsonFile(ACTIVE, { id });
+  changed();
   return { active: id };
 }
 
@@ -270,6 +188,7 @@ export async function forgetGoAccount(id) {
   usageCache.delete(id);
   clearSecretCache();
   if (readJson(ACTIVE, {}).id === id) writeJsonFile(ACTIVE, { id: "" });
+  changed();
   return { active: readJson(ACTIVE, {}).id || "" };
 }
 
@@ -287,13 +206,28 @@ function updateMeta(id, change) {
 }
 
 export function setGoEnabled(id, enabled) {
-  return updateMeta(id, () => ({ enabled: Boolean(enabled) }));
+  const row = updateMeta(id, () => ({ enabled: Boolean(enabled) }));
+  changed();
+  return row;
 }
 
 export function moveGo(id, direction) {
   const delta = direction === "up" ? -1 : 1;
   updateMeta(id, (meta) => ({ rank: (Number(meta.rank) || 100) + delta }));
+  changed();
   return { id };
+}
+
+/** Every saved key, unlocked, in rank order: what the engine's rows are built from. */
+export async function goKeysForRows() {
+  const out = [];
+  for (const meta of listMeta().sort((a, b) => (Number(a.rank) || 100) - (Number(b.rank) || 100))) {
+    try {
+      const key = await unprotectTextAsync(readFileSync(join(accountDir(ROOT, meta.id), "key.bin"), "utf8"));
+      out.push({ id: meta.id, label: meta.label, rank: Number(meta.rank) || 100, enabled: meta.enabled !== false, signedOut: meta.signedOut === true, key });
+    } catch { /* a key this machine cannot unlock is not a row */ }
+  }
+  return out;
 }
 
 export function parseGoUsage(data) {

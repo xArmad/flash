@@ -4,12 +4,12 @@
  * Two kinds share one list, one radio and one routing policy (§84):
  *   chat — the Claude website login (Cookies copy or session.bin). Used for
  *          the website backup and account identity; the API path's OAuth lives
- *          in auth.json, not in this jar.
+ *          in bridge/state/credentials.json (credentials.mjs), not in this jar.
  *   api  — an Anthropic Console API key in key.bin (Windows-protected). Sent
  *          as x-api-key to the same Messages API and billed per token. It is
  *          a saved account like any other: rank, enable, select, fail over.
  * The panel shows both; routing (off / in order / smart) walks both.
- * OpenCode Go stays a key in ~/.pi/agent/auth.json.
+ * OpenCode Go keys are their own accounts (go-accounts.mjs).
  * "Follow Desktop" is only a leftover for a machine that still has the
  * Store app signed in. Flash does not need that app open, and it does
  * not swap Desktop's files.
@@ -48,10 +48,8 @@ import {
   setGoEnabled,
   setRoutingMode,
   useGoAccount,
-  writeGoKeyFile,
 } from "./go-accounts.mjs";
 
-const GO_AUTH = process.env.FLASH_GO_AUTH || join(homedir(), ".pi", "agent", "auth.json");
 
 function readJson(path, fallback) {
   try {
@@ -306,13 +304,6 @@ export async function controlStatus({ fresh = false } = {}) {
   const pending = Promise.all([refreshClaudeSoon(), refreshGoSoon(), warmDesktop(), warmDesktopUsage()]);
   if (fresh) await Promise.all([refreshClaudeSoon(), refreshGoSoon(), warmDesktopUsage(true)]);
   else void pending;
-  let goKey = false;
-  try {
-    const auth = JSON.parse(readFileSync(GO_AUTH, "utf8"));
-    goKey = Boolean(auth?.["opencode-go"]?.key);
-  } catch {
-    goKey = false;
-  }
   const accounts = overlayClaude(listSavedAccounts());
   const go = listGoAccounts();
   // §69c 2026-11-05 — owner: *"bro the dupe blooup account is still an
@@ -416,7 +407,7 @@ export async function controlStatus({ fresh = false } = {}) {
     accounts: publicAccounts,
     anthropicLimits: topAnthropicLimits,
     go,
-    goKey: goKey || go.length > 0,
+    goKey: go.length > 0,
     routing: routingStatus(),
     login: loginStatus(),
     hot: hotProviderNow(),
@@ -1393,13 +1384,6 @@ export function forgetAccount(id) {
     clearSessionCache();
   }
   return { active: activeAccountId() };
-}
-
-export function replaceGoKey(key, authPath = GO_AUTH) {
-  const next = String(key || "").trim();
-  if (next.length < 8 || /[\r\n]/.test(next)) throw new Error("Paste the OpenCode Go key.");
-  writeGoKeyFile(authPath, next);
-  return { replaced: true };
 }
 
 async function readBody(req) {

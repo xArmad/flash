@@ -29,6 +29,10 @@
       {
         "command": "flash.update",
         "title": "Flash: Check for Updates"
+      },
+      {
+        "command": "flash.report",
+        "title": "Flash: Report a Problem"
       }
     ],
     "configuration": {

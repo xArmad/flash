@@ -1,7 +1,7 @@
 /**
  * §106 2026-11-12 — one source for the Claude Desktop OAuth handoff.
  *
- * The transport owns the OAT in ~/.pi/agent/auth.json. When it is absent or
+ * The transport owns the OAT in bridge/state/credentials.json. When it is absent or
  * expired, this module reads Claude Desktop's encrypted OAuth cache and writes
  * only `anthropic`; `opencode-go` and every other provider are preserved.
  * Expired, expiry-less, non-OAT, and refresh-less cache entries are rejected,
@@ -16,14 +16,14 @@ import { createDecipheriv } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { existsSync, readFileSync } from "node:fs";
-import { writeJsonFile } from "./atomic-json.mjs";
 import { runPowerShellAsync } from "./claude-secret.mjs";
+import { CREDENTIALS_PATH, readCredentials, writeCredentials } from "./credentials.mjs";
 
 const CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 const CACHE_NAMES = ["oauth:tokenCacheV2", "oauth:tokenCache"];
 export const OAUTH_EXPIRY_SKEW_MS = 60_000;
 
-export const AUTH_PATH = process.env.FLASH_OAUTH_AUTH || join(homedir(), ".pi", "agent", "auth.json");
+export const AUTH_PATH = CREDENTIALS_PATH;
 const LOCAL_APPDATA = process.env.LOCALAPPDATA || join(homedir(), "AppData", "Local");
 const CLAUDE_DATA = join(LOCAL_APPDATA, "Claude-Data", "claude_pzs8sxrjxfjjc");
 export const CONFIG_PATHS = process.env.FLASH_CLAUDE_CONFIG
@@ -156,7 +156,8 @@ export function importFromCacheFile({ key, configPath, authPath = AUTH_PATH, now
   }
   if (!selected) return { ok: false, reason: "no-valid-token", ...report };
 
-  const auth = JSON.parse(readFileSync(authPath, "utf8"));
+  // a missing file is an empty one (a machine that never ran Pi has none)
+  const auth = readCredentials(authPath);
   const goBefore = JSON.stringify(auth["opencode-go"] ?? null);
   auth.anthropic = {
     type: "oauth",
@@ -164,8 +165,8 @@ export function importFromCacheFile({ key, configPath, authPath = AUTH_PATH, now
     access: selected.token,
     expires: selected.expiresAt,
   };
-  writeJsonFile(authPath, auth);
-  const after = JSON.parse(readFileSync(authPath, "utf8"));
+  writeCredentials(auth, authPath);
+  const after = readCredentials(authPath);
   const goAfter = JSON.stringify(after["opencode-go"] ?? null);
   return {
     ok: true,

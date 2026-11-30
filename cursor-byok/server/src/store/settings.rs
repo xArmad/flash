@@ -39,10 +39,22 @@ pub const DEFAULT_COMMIT_PROMPT_EN_US: &str = include_str!("../../prompt/cursor/
 
 pub const PUBLIC_TAB_SERVICE_URL: &str = "https://tab.leokun.cn";
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct PortSettings {
     pub proxy_port: u16,
     pub service_port: u16,
+}
+
+/// Flash (2026-11-29): a store with no saved ports used the derived default,
+/// 0/0, so a NEW machine bound random ports: the proxy never landed on 54370,
+/// the port Cursor's settings and the Flash switch check, and the switch
+/// reported "did not become ready". The fixed ports are the default now; a
+/// busy port still falls back to a free one (bind_proxy_listener,
+/// bind_service_listener) and that choice is saved as before.
+impl Default for PortSettings {
+    fn default() -> Self {
+        Self { proxy_port: 54370, service_port: 56374 }
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]

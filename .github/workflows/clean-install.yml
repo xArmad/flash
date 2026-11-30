@@ -1,0 +1,71 @@
+# The clean-machine check (bridge/_e2e_clean_install.mjs) on a fresh Windows
+# runner: no Flash, no engine data, no Cursor settings, no accounts, no ~/.pi.
+# Runs after every release and on demand, against the PUBLIC one-liner, so it
+# tests exactly what a new user gets. A failure files an issue with the
+# doctor report, where the developing agent reads it.
+name: Clean install
+
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  clean-install:
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Make the runner look like a new laptop
+        shell: pwsh
+        run: |
+          # Cursor is not installed on runners; the installer only needs its
+          # settings folder to exist (the extension step is skipped).
+          New-Item -ItemType Directory -Force -Path "$env:APPDATA\Cursor\User" | Out-Null
+          Remove-Item -Recurse -Force "$env:USERPROFILE\.pi","$env:USERPROFILE\.cursor-byok-v3","$env:LOCALAPPDATA\Flash" -ErrorAction SilentlyContinue
+          node --version
+
+      - name: The public one-liner
+        shell: pwsh
+        env:
+          FLASH_INSTALL_SKIP_EXTENSION: "1"
+        run: |
+          irm https://github.com/${{ github.repository }}/releases/latest/download/install.ps1 | iex
+
+      - name: Check it like the owner would
+        shell: pwsh
+        run: |
+          node --no-warnings bridge/_e2e_clean_install.mjs --install-dir "$env:LOCALAPPDATA\Flash"
+          if ($LASTEXITCODE) { exit 1 }
+
+      - name: Keep the evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: clean-install
+          path: |
+            ${{ runner.temp }}/../flash-clean-install.json
+            ${{ runner.temp }}/../flash-clean-doctor.json
+            ~/AppData/Local/Flash/bridge/flash-slot.log
+            ~/AppData/Local/Flash/bridge/flash-supervisor.log
+            ~/AppData/Local/Flash/bridge/engine-stderr.log
+            ~/.cursor-byok-v3/logs/*.log
+          if-no-files-found: ignore
+
+      - name: File the failure where the agent reads it
+        if: failure()
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $res = Get-Content "$env:TEMP\flash-clean-install.json" -Raw -ErrorAction SilentlyContinue
+          $doc = Get-Content "$env:TEMP\flash-clean-doctor.json" -Raw -ErrorAction SilentlyContinue
+          $body = "Clean install failed on a fresh Windows runner: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}`n`n``````json`n$res`n```````n`n<details><summary>doctor</summary>`n`n``````json`n$doc`n```````n</details>"
+          gh issue create --repo ${{ github.repository }} --title "Clean install failed (run ${{ github.run_number }})" --body $body --label doctor

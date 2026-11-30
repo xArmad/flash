@@ -475,7 +475,7 @@ async function switchFlash(turnOn, item, refresh) {
       engineReason = startFailureReason(status, output);
       return result;
     });
-    if (code !== 0 && engineState === "error") vscode.window.showWarningMessage(`Flash is on but not running. ${engineReason} Open Flash controls to start it again.`);
+    if (code !== 0 && engineState === "error") void autoDiagnose();
     return code;
   } finally {
     paint(item);
@@ -667,6 +667,51 @@ const LAST_GOOD_CONTROL_KEY = "flash.lastGoodControl.v1";
 // narrower workbench.action.restartExtensionHost; the rest of these actions
 // are the supported diagnostics for picking the right reclaim level.
 const RECLAIM_COMMAND = "flash.reclaim";
+const REPORT_COMMAND = "flash.report";
+
+// The doctor (bridge/flash-doctor.mjs) collects every check that decides
+// whether Flash works here and, with --report, files it where the developing
+// agent reads it. Runs after a failed start (once per hour at most) and on
+// "Flash: Report a Problem". Never throws into the caller.
+let lastAutoReport = 0;
+function runDoctor({ report = false, spawnImpl = spawn, nodePath = "node" } = {}) {
+  return new Promise((resolve) => {
+    const script = path.join(bridgeDir(), "flash-doctor.mjs");
+    if (!fs.existsSync(script)) return resolve(null);
+    let out = "";
+    let child;
+    try {
+      child = spawnImpl(nodePath, ["--no-warnings", script, "--json", ...(report ? ["--report"] : [])], { windowsHide: true, stdio: ["ignore", "pipe", "ignore"] });
+    } catch { return resolve(null); }
+    const timer = setTimeout(() => { try { child.kill(); } catch { /* gone */ } resolve(null); }, 90_000);
+    child.stdout.on("data", (b) => { out += String(b); });
+    child.on("error", () => { clearTimeout(timer); resolve(null); });
+    child.on("exit", () => {
+      clearTimeout(timer);
+      const line = out.trim().split(/\r?\n/).pop() || "";
+      try { resolve(JSON.parse(line)); } catch { resolve(null); }
+    });
+  });
+}
+
+/** The first failing finding, in words the toast can show. */
+function doctorSummary(report) {
+  const failed = (report?.findings || []).filter((f) => !f.ok);
+  if (!failed.length) return "";
+  const first = failed[0];
+  return `${first.says}${first.fix ? `. ${first.fix}` : ""}${failed.length > 1 ? ` (+${failed.length - 1} more)` : ""}`;
+}
+
+async function autoDiagnose({ run = runDoctor, now = Date.now(), ui = vscode.window, openUrl = (u) => vscode.env.openExternal(vscode.Uri.parse(u)) } = {}) {
+  const report = now - lastAutoReport > 60 * 60_000;
+  if (report) lastAutoReport = now;
+  const result = await run({ report });
+  const summary = doctorSummary(result);
+  if (!summary) return result;
+  const pick = await ui.showWarningMessage(`Flash is not ready: ${summary}`, ...(result?.filed?.url ? ["Send report"] : []));
+  if (pick === "Send report" && result?.filed?.url) await openUrl(result.filed.url);
+  return result;
+}
 const UPDATE_COMMAND = "flash.update";
 const UPDATE_INTERVAL_MS = Number(process.env.FLASH_UPDATE_INTERVAL_MS) || 6 * 60 * 60_000;
 const UPDATE_FIRST_DELAY_MS = 90_000;
@@ -904,7 +949,7 @@ function activate(context) {
       if (outcome.outcome === "manual") {
         vscode.window.showWarningMessage("Flash needs manual recovery. Run flash.ps1 on from a plain PowerShell window.");
       } else if (outcome.outcome === "error") {
-        vscode.window.showWarningMessage("Flash did not become ready. Open Flash controls for the state.");
+        void autoDiagnose();
       }
       paint(item);
       return outcome.code;
@@ -1167,6 +1212,19 @@ function activate(context) {
     vscode.commands.registerCommand("flash.toggle", () => switchFlash(!isOn(), item, panel ? refresh : null)),
     vscode.commands.registerCommand(RECLAIM_COMMAND, () => reclaimCursorRam()),
     vscode.commands.registerCommand(UPDATE_COMMAND, () => updateNow({ interactive: true })),
+    vscode.commands.registerCommand(REPORT_COMMAND, async () => {
+      const result = await runDoctor({ report: true });
+      const summary = doctorSummary(result);
+      if (!result) {
+        vscode.window.showWarningMessage("Flash could not run its checks (node or bridge/flash-doctor.mjs is missing).");
+        return;
+      }
+      const pick = await vscode.window.showInformationMessage(
+        `${summary ? `Flash found: ${summary}.` : "Every Flash check passed."} Open the report to send it?`,
+        "Send report",
+      );
+      if (pick === "Send report" && result.filed?.url) await vscode.env.openExternal(vscode.Uri.parse(result.filed.url));
+    }),
     startUpdateLoop(),
   );
 }
@@ -1199,4 +1257,5 @@ module.exports = {
     startMemoryGuard,
   },
   _updateInternals: { UPDATE_COMMAND, runUpdater, updateNow, startUpdateLoop },
+  _doctorInternals: { REPORT_COMMAND, runDoctor, doctorSummary, autoDiagnose },
 };

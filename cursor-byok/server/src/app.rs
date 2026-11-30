@@ -167,7 +167,19 @@ impl App {
             // before Cursor opens. Do not go through the HTTP enable route:
             // that path used to be tied to closing Cursor.
             tracing::info!("REVERSECURSOR_FLASH=1; enabling proxy without closing Cursor");
-            self.harness.set_enabled(true).await?;
+            // A new machine has no CA yet. Only the byok window's button used
+            // to create it, and Flash never opens that window, so takeover
+            // failed with "initialize and trust the CA" and Flash reported
+            // "did not become ready" (owner's laptop, 2026-11-29). Creating it
+            // is local and idempotent; the installer trusts it per user.
+            if let Err(error) = self.harness.initialize_ca().await {
+                tracing::warn!(%error, "CA initialization failed");
+            }
+            if let Err(error) = self.harness.set_enabled(true).await {
+                // The service keeps running so the reason is readable on
+                // /harness/cursor/status instead of the process vanishing.
+                tracing::error!(%error, "Cursor takeover failed; serving without the proxy");
+            }
         }
         let registry = self.registry;
         let harness = self.harness;

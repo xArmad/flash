@@ -198,6 +198,7 @@ export function startProviderHost({
   }
 
   let supervisorWasAlive = null;
+  let lastRowSync = null;
   let stopping = false;
   let booted = false;
   function noteSupervisor(state) {
@@ -227,6 +228,7 @@ export function startProviderHost({
           transports: rows,
           supervisor,
           busy: registry.snapshot(),
+          goRows: lastRowSync,
         }));
         return;
       }
@@ -246,6 +248,34 @@ export function startProviderHost({
     booted = true;
     logLine(`provider-host on 127.0.0.1:${hostPort} revision=${revision} transport=claude-desktop:${claudePort}`);
   });
+
+  // The engine's DeepSeek rows follow the saved OpenCode keys (go-model-rows.mjs).
+  // At boot, on every key change, and once a minute: on a new machine the
+  // engine creates its store a moment after the host starts, and a key added
+  // before that must still become a row.
+  if (background) {
+    let syncing = null;
+    const syncRows = () => {
+      if (syncing) return syncing;
+      syncing = (async () => {
+        try {
+          const [{ goKeysForRows }, { syncGoRows }] = await Promise.all([import("./go-accounts.mjs"), import("./go-model-rows.mjs")]);
+          const result = await syncGoRows(await goKeysForRows(), { log: logLine });
+          lastRowSync = { at: new Date().toISOString(), ...result };
+        } catch (error) {
+          lastRowSync = { at: new Date().toISOString(), ok: false, reason: String(error?.message || error) };
+          logLine(`go rows sync failed: ${lastRowSync.reason}`);
+        } finally {
+          syncing = null;
+        }
+      })();
+      return syncing;
+    };
+    import("./go-accounts.mjs").then(({ setGoAccountsChangedHook }) => setGoAccountsChangedHook(() => { void syncRows(); })).catch(() => {});
+    void syncRows();
+    const rowTimer = setInterval(() => { void syncRows(); }, 60_000);
+    if (typeof rowTimer.unref === "function") rowTimer.unref();
+  }
 
   // 2026-11-18: the host watched nothing. The supervisor adopts a detached
   // host and respawns it when it dies, so a host whose supervisor has gone

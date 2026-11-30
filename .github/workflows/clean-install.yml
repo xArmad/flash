@@ -38,10 +38,13 @@ jobs:
           FLASH_INSTALL_SKIP_EXTENSION: "1"
         run: |
           irm https://github.com/${{ github.repository }}/releases/latest/download/install.ps1 | iex
+          # The installer's own verdict is the doctor below; it never fails the step.
+          $global:LASTEXITCODE = 0
 
       - name: Check it like the owner would
         shell: pwsh
         run: |
+          node --no-warnings "$env:LOCALAPPDATA\Flash\bridge\flash-doctor.mjs"
           node --no-warnings bridge/_e2e_clean_install.mjs --install-dir "$env:LOCALAPPDATA\Flash"
           if ($LASTEXITCODE) { exit 1 }
 

@@ -20,6 +20,8 @@
 
 **Proof.** `_proof_new_machine` 6/6; old go-accounts fails N4. `_proof_dead_pi` 3/3; old code 0/3. Offline suite green. Engine 502 passed. The doctor here: all ok, no secret, email or user name in the report. Hash rule vs the live engine rows: 4/4.
 
+**Clean machine, live.** Fresh GitHub runner, public one-liner: run 46330698902 hung on the user-store trust prompt (fixed 5e5dcd4: an elevated install trusts in the machine store, a normal one asks once with a 5 min cap). Run 46338993779 then failed only because the doctor's PowerShell lookup disagreed with the engine (fixed 8ce998b: the engine's harness status is the one source). Run 46349264433: E1-E7 7/7, every doctor check ok except the Cursor extension (a runner has no Cursor). The `doctor` label was missing, so a failing run could not file its issue; it now exists, and a labelled issue was filed and closed (#1) to prove the path. Offline suite 79/79.
+
 ## 2026-11-29 - 202: an account cools until the window that refused it resets (§179 built)
 
 **Request.** Owner: "Are you done? if not finish everything." The one open item was §179, the owner's rule from 2026-11-18: *"if you already know the limits are exhausted and you know when it'll be back, why would you keep retrying"* - for every Claude and Go account, any count.

@@ -51,8 +51,8 @@ jobs:
         with:
           name: clean-install
           path: |
-            ${{ runner.temp }}/../flash-clean-install.json
-            ${{ runner.temp }}/../flash-clean-doctor.json
+            ~/AppData/Local/Temp/flash-clean-install.json
+            ~/AppData/Local/Temp/flash-clean-doctor.json
             ~/AppData/Local/Flash/bridge/flash-slot.log
             ~/AppData/Local/Flash/bridge/flash-supervisor.log
             ~/AppData/Local/Flash/bridge/engine-stderr.log

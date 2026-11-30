@@ -116,10 +116,26 @@ function Install-Flash {
         $thumb = (New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($caCert)).Thumbprint
         $trusted = (Get-ChildItem Cert:\CurrentUser\Root | Where-Object Thumbprint -eq $thumb) -or (Get-ChildItem Cert:\LocalMachine\Root | Where-Object Thumbprint -eq $thumb)
         if (-not $trusted) {
-            Say "Trusting the engine's certificate for your user (Windows asks once; choose Yes)"
-            & certutil -user -f -addstore Root $caCert | Out-Null
-            $trusted = [bool](Get-ChildItem Cert:\CurrentUser\Root | Where-Object Thumbprint -eq $thumb)
-            if (-not $trusted) {
+            # Windows shows a confirmation for a new root in the USER store; the
+            # machine store takes it silently but needs admin. Elevated (an
+            # admin PowerShell, or CI): machine store, no prompt. Otherwise one
+            # Yes from the person installing. Never an unbounded wait (fresh-
+            # runner run 46330698902 hung on the user-store prompt).
+            $elevated = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+            if ($elevated) {
+                Say "Trusting Flash's local certificate for this machine"
+                & certutil -f -addstore Root $caCert | Out-Null
+                $trusted = [bool](Get-ChildItem Cert:\LocalMachine\Root | Where-Object Thumbprint -eq $thumb)
+            } elseif ($env:FLASH_INSTALL_UNATTENDED) {
+                Say "Unattended and not elevated: the certificate trust needs a person to choose Yes, skipped."
+            } else {
+                Say "Windows will ask whether to trust 'Cursor BYOK Local CA' (Flash's own local certificate). Choose Yes."
+                $job = Start-Job -ScriptBlock { param($c) & certutil -user -f -addstore Root $c | Out-Null } -ArgumentList $caCert
+                if (-not (Wait-Job $job -Timeout 300)) { Stop-Job $job }
+                Remove-Job $job -Force -ErrorAction SilentlyContinue
+                $trusted = [bool](Get-ChildItem Cert:\CurrentUser\Root | Where-Object Thumbprint -eq $thumb)
+            }
+            if (-not $trusted -and -not $env:FLASH_INSTALL_UNATTENDED) {
                 Say "The certificate was not trusted, so Flash cannot route Cursor yet. Run the installer again and choose Yes."
                 return $false
             }

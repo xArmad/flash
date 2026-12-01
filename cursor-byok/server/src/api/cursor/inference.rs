@@ -35,7 +35,8 @@ use crate::{
         },
     },
     model::{
-        configured_task_models, estimate_context_tokens, estimate_projected_messages_tokens,
+        configured_task_models, estimate_context_tokens, estimate_context_tokens_at,
+        estimate_projected_messages_tokens, estimate_projected_messages_tokens_at,
         ContentPart, ModelInvocation, ModelRequest, ModelSpec, ModelType, ProjectedContent,
         ProjectedMessage, PromptSpec, Role, TaskModel, ToolCallContent, ToolDefinition,
         ToolResultContent, Usage,
@@ -2379,7 +2380,17 @@ impl Session {
             .filter(|id| !id.is_empty())
             .or_else(|| request.conversation_id.clone())
             .unwrap_or_else(|| self.request_id.clone());
-        let model_request = build_model_request(
+        // The row's own model id decides the token density of the history trim:
+        // Gemini ids are measured at two chars per token (Google refused a
+        // history the four-char estimate called 883,616 tokens, 2026-11-30).
+        let row_model_id = self
+            .store
+            .model(&hash)
+            .await
+            .ok()
+            .flatten()
+            .map(|config| config.model_id);
+        let model_request = build_model_request_at(
             &request,
             &hash,
             &requested,
@@ -2387,6 +2398,7 @@ impl Session {
             run.as_ref()
                 .and_then(|run| run.subagent_type_name.as_deref())
                 .is_some_and(|name| !name.is_empty()),
+            row_model_id.as_deref(),
         )?;
         let provider_call_index = {
             let mut state = self.state.lock().await;
@@ -3263,6 +3275,22 @@ fn build_model_request(
     configured_window: Option<u64>,
     is_subagent: bool,
 ) -> Result<ModelRequest> {
+    build_model_request_at(request, hash, requested, configured_window, is_subagent, None)
+}
+
+/// The same request, with the provider's model id when it is known. Gemini ids
+/// switch the history trim to a dense token estimate: this project's chats
+/// measure about two chars per token, and a history that read 883,616 tokens at
+/// four chars was 1,049,815 real tokens, which Google refused ("input token
+/// count exceeds the maximum ... 1048576", 2026-11-30, 16 chats).
+fn build_model_request_at(
+    request: &inf::InferenceStreamRequest,
+    hash: &str,
+    requested: &Option<inf::InferenceRequestedModel>,
+    configured_window: Option<u64>,
+    is_subagent: bool,
+    provider_model_id: Option<&str>,
+) -> Result<ModelRequest> {
     let mut instructions = String::new();
     let mut history = Vec::new();
     for (index, message) in request.messages.iter().enumerate() {
@@ -3422,18 +3450,28 @@ fn build_model_request(
         instructions,
         tools,
     };
-    if let Some(trimmed) = trim_history_to_context(
+    if let Some(trimmed) = trim_history_to_context_at(
         &mut history,
         &prompt,
         configured_window,
         model.context_window_tokens,
         model.max_output_tokens,
+        if provider_model_id.is_some_and(|id| id.starts_with("gemini-")) {
+            crate::model::DENSE_CHARS_PER_TOKEN
+        } else {
+            4
+        },
     ) {
         tracing::warn!(
             messages_before = trimmed.messages_before,
             messages_after = trimmed.messages_after,
             estimated_tokens = trimmed.estimated_tokens,
             budget = trimmed.budget,
+            chars_per_token = if provider_model_id.is_some_and(|id| id.starts_with("gemini-")) {
+                crate::model::DENSE_CHARS_PER_TOKEN
+            } else {
+                4
+            },
             "Cursor RunInference history trimmed to fit the context window"
         );
     }
@@ -3564,9 +3602,24 @@ fn trim_history_to_context(
     requested_window: Option<u64>,
     output_tokens: Option<u64>,
 ) -> Option<TrimmedHistory> {
+    trim_history_to_context_at(history, prompt, configured_window, requested_window, output_tokens, 4)
+}
+
+/// The same trim, measuring text at `chars_per_token`. Gemini rows pass
+/// [`crate::model::DENSE_CHARS_PER_TOKEN`]: this project's chats measure about
+/// two chars per token, and a history that read 883,616 tokens at four chars was
+/// 1,049,815 real tokens, which Google refused (2026-11-30, 16 chats).
+fn trim_history_to_context_at(
+    history: &mut Vec<ProjectedMessage>,
+    prompt: &PromptSpec,
+    configured_window: Option<u64>,
+    requested_window: Option<u64>,
+    output_tokens: Option<u64>,
+    chars_per_token: u64,
+) -> Option<TrimmedHistory> {
     let messages_before = history.len();
     let budget = context_budget(configured_window, requested_window, output_tokens);
-    if estimate_context_tokens(prompt, history) <= budget {
+    if estimate_context_tokens_at(prompt, history, chars_per_token) <= budget {
         return None;
     }
 
@@ -3577,7 +3630,7 @@ fn trim_history_to_context(
     // the largest share of a long chat's usage). Cutting at whole chunks counted
     // from the start keeps the same first kept message for many turns, so the
     // cache is rewritten about once per chunk of new history instead.
-    if let Some(start) = stable_chunk_start(history, prompt, budget) {
+    if let Some(start) = stable_chunk_start(history, prompt, budget, chars_per_token) {
         let mut kept = history.split_off(start);
         while kept.first().is_some_and(|message| message.role == Role::Tool) {
             kept.remove(0);
@@ -3586,7 +3639,7 @@ fn trim_history_to_context(
         return Some(TrimmedHistory {
             messages_before,
             messages_after: history.len(),
-            estimated_tokens: estimate_context_tokens(prompt, history),
+            estimated_tokens: estimate_context_tokens_at(prompt, history, chars_per_token),
             budget,
         });
     }
@@ -3596,11 +3649,12 @@ fn trim_history_to_context(
     // at a user message, not merely the first message under budget: an
     // assistant-first history reads as a prefill, and a tool result cut away
     // from its call is invalid.
-    let mut kept_tokens = estimate_context_tokens(prompt, &[]);
+    let mut kept_tokens = estimate_context_tokens_at(prompt, &[], chars_per_token);
     let mut fit_start = history.len();
     let mut user_start = None;
     for index in (0..history.len()).rev() {
-        let message = estimate_projected_messages_tokens(std::slice::from_ref(&history[index]));
+        let message =
+            estimate_projected_messages_tokens_at(std::slice::from_ref(&history[index]), chars_per_token);
         if kept_tokens.saturating_add(message) > budget {
             break;
         }
@@ -3639,7 +3693,7 @@ fn trim_history_to_context(
     Some(TrimmedHistory {
         messages_before,
         messages_after: history.len(),
-        estimated_tokens: estimate_context_tokens(prompt, history),
+        estimated_tokens: estimate_context_tokens_at(prompt, history, chars_per_token),
         budget,
     })
 }
@@ -3695,17 +3749,22 @@ const TRIM_CHUNK_TENTHS: u64 = 3;
 /// Being a pure function of the message sizes, the same history always gives
 /// the same cut, and adding messages at the end leaves the cut where it was
 /// until the kept part outgrows the budget again.
-fn stable_chunk_start(history: &[ProjectedMessage], prompt: &PromptSpec, budget: u64) -> Option<usize> {
+fn stable_chunk_start(
+    history: &[ProjectedMessage],
+    prompt: &PromptSpec,
+    budget: u64,
+    chars_per_token: u64,
+) -> Option<usize> {
     let chunk = budget.saturating_mul(TRIM_CHUNK_TENTHS) / 10;
     if chunk == 0 || history.is_empty() {
         return None;
     }
-    let prompt_tokens = estimate_context_tokens(prompt, &[]);
+    let prompt_tokens = estimate_context_tokens_at(prompt, &[], chars_per_token);
     // prefix[i] = tokens of messages [0, i)
     let mut prefix = Vec::with_capacity(history.len() + 1);
     prefix.push(0u64);
     for message in history {
-        let tokens = estimate_projected_messages_tokens(std::slice::from_ref(message));
+        let tokens = estimate_projected_messages_tokens_at(std::slice::from_ref(message), chars_per_token);
         prefix.push(prefix.last().copied().unwrap_or(0).saturating_add(tokens));
     }
     let total = *prefix.last().unwrap_or(&0);
@@ -4198,6 +4257,39 @@ mod tests {
         assert!(estimate_context_tokens(&prompt, &history) <= 17_999);
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].message_id, "retry-3");
+    }
+
+    /// Measured 2026-11-30: a Gemini chat's history read 883,616 tokens at the
+    /// four-chars estimate and was 1,049,815 real tokens, so Google refused it
+    /// ("input token count exceeds the maximum number of tokens allowed
+    /// (1048576)", 16 chats). The same history must be trimmed when measured at
+    /// two chars per token, the density this project's chats measure.
+    #[test]
+    fn a_gemini_history_is_trimmed_at_two_chars_per_token() {
+        // Code-like text: 4,000 chars per message, ~2,000 tokens at two chars.
+        let message = |index: usize| ProjectedMessage {
+            message_id: format!("g{index}"),
+            role: if index % 2 == 0 { Role::User } else { Role::Assistant },
+            content: ProjectedContent::Parts(vec![ContentPart::Text {
+                text: format!("const value_{index} = compute({index});\n").repeat(118),
+            }]),
+        };
+        let prompt = PromptSpec { instructions: String::new(), tools: Vec::new() };
+        let mut dense_history: Vec<ProjectedMessage> = (0..60).map(message).collect();
+        let dense_before = estimate_context_tokens_at(&prompt, &dense_history, 2);
+        let loose_before = estimate_context_tokens_at(&prompt, &dense_history, 4);
+        assert!(loose_before <= 90_000, "fixture must fit the budget at four chars: {loose_before}");
+        assert!(dense_before > 90_000, "and not at two chars: {dense_before}");
+
+        let trimmed = trim_history_to_context_at(&mut dense_history, &prompt, Some(100_000), None, Some(1), 2)
+            .expect("a history over budget at two chars must be trimmed");
+        assert!(trimmed.estimated_tokens <= trimmed.budget);
+        assert!(dense_history.len() < 60);
+
+        // The same history measured at four chars still fits, so the four-char
+        // path leaves it alone: the density is what changes the outcome.
+        let mut loose_history: Vec<ProjectedMessage> = (0..60).map(message).collect();
+        assert!(trim_history_to_context(&mut loose_history, &prompt, Some(100_000), None, Some(1)).is_none());
     }
 
     /// Measured 2026-11-21: once a long chat was over the budget, the

@@ -7,13 +7,27 @@ const TOKENS_PER_TOOL_CALL_OVERHEAD: u64 = 6;
 const TOKENS_PER_IMAGE: u64 = 1_024;
 
 pub(crate) fn estimate_context_tokens(prompt: &PromptSpec, messages: &[ProjectedMessage]) -> u64 {
-    let instructions = estimate_text_tokens(&prompt.instructions);
+    estimate_context_tokens_at(prompt, messages, 4)
+}
+
+/// The context estimate at a chosen text density; 4 is the prose default, and
+/// Gemini rows pass [`DENSE_CHARS_PER_TOKEN`].
+pub(crate) fn estimate_context_tokens_at(
+    prompt: &PromptSpec,
+    messages: &[ProjectedMessage],
+    chars_per_token: u64,
+) -> u64 {
+    let instructions = estimate_text_tokens_at(&prompt.instructions, chars_per_token);
     let tools = prompt.tools.iter().fold(0_u64, |total, tool| {
-        total.saturating_add(estimate_json_tokens(tool))
+        total.saturating_add(
+            serde_json::to_string(tool)
+                .map(|value| estimate_text_tokens_at(&value, chars_per_token))
+                .unwrap_or_default(),
+        )
     });
     instructions
         .saturating_add(tools)
-        .saturating_add(estimate_projected_messages_tokens(messages))
+        .saturating_add(estimate_projected_messages_tokens_at(messages, chars_per_token))
 }
 
 pub(crate) fn estimate_projected_messages_tokens(messages: &[ProjectedMessage]) -> u64 {
@@ -23,8 +37,20 @@ pub(crate) fn estimate_projected_messages_tokens(messages: &[ProjectedMessage]) 
 }
 
 fn estimate_message_tokens(message: &ProjectedMessage) -> u64 {
+    estimate_message_tokens_at(message, 4)
+}
+
+fn estimate_message_tokens_at(message: &ProjectedMessage, chars_per_token: u64) -> u64 {
+    let text_tokens = |value: &str| estimate_text_tokens_at(value, chars_per_token);
+    let json_tokens = |value: &serde_json::Value| {
+        serde_json::to_string(value)
+            .map(|value| estimate_text_tokens_at(&value, chars_per_token))
+            .unwrap_or_default()
+    };
     let content = match &message.content {
-        ProjectedContent::Parts(parts) => estimate_parts_tokens(parts),
+        ProjectedContent::Parts(parts) => {
+            estimate_parts_tokens_at(parts, chars_per_token)
+        }
         ProjectedContent::Assistant {
             text,
             thinking,
@@ -34,30 +60,30 @@ fn estimate_message_tokens(message: &ProjectedMessage) -> u64 {
             let calls = calls.iter().fold(0_u64, |total, call| {
                 total
                     .saturating_add(TOKENS_PER_TOOL_CALL_OVERHEAD)
-                    .saturating_add(estimate_text_tokens(&call.call_id))
-                    .saturating_add(estimate_text_tokens(&call.name))
-                    .saturating_add(estimate_json_tokens(&call.arguments))
+                    .saturating_add(text_tokens(&call.call_id))
+                    .saturating_add(text_tokens(&call.name))
+                    .saturating_add(json_tokens(&call.arguments))
             });
-            estimate_text_tokens(text)
-                .saturating_add(estimate_text_tokens(thinking))
+            text_tokens(text)
+                .saturating_add(text_tokens(thinking))
                 .saturating_add(calls)
         }
         ProjectedContent::ToolResult(result) => {
             let content = if result.provider_parts.is_empty() {
-                estimate_text_tokens(&result.content).saturating_add(
+                text_tokens(&result.content).saturating_add(
                     result
                         .image
                         .as_ref()
                         .map(|image| {
-                            TOKENS_PER_IMAGE.saturating_add(estimate_text_tokens(&image.mime_type))
+                            TOKENS_PER_IMAGE.saturating_add(text_tokens(&image.mime_type))
                         })
                         .unwrap_or_default(),
                 )
             } else {
-                estimate_parts_tokens(&result.provider_parts)
+                estimate_parts_tokens_at(&result.provider_parts, chars_per_token)
             };
-            estimate_text_tokens(&result.call_id)
-                .saturating_add(estimate_text_tokens(&result.name))
+            text_tokens(&result.call_id)
+                .saturating_add(text_tokens(&result.name))
                 .saturating_add(content)
         }
     };
@@ -65,11 +91,15 @@ fn estimate_message_tokens(message: &ProjectedMessage) -> u64 {
 }
 
 fn estimate_parts_tokens(parts: &[ContentPart]) -> u64 {
+    estimate_parts_tokens_at(parts, 4)
+}
+
+fn estimate_parts_tokens_at(parts: &[ContentPart], chars_per_token: u64) -> u64 {
     parts.iter().fold(0_u64, |total, part| {
         let tokens = match part {
-            ContentPart::Text { text } => estimate_text_tokens(text),
+            ContentPart::Text { text } => estimate_text_tokens_at(text, chars_per_token),
             ContentPart::Image { mime_type, .. } => {
-                TOKENS_PER_IMAGE.saturating_add(estimate_text_tokens(mime_type))
+                TOKENS_PER_IMAGE.saturating_add(estimate_text_tokens_at(mime_type, chars_per_token))
             }
         };
         total.saturating_add(tokens)
@@ -83,15 +113,51 @@ fn estimate_json_tokens(value: &impl serde::Serialize) -> u64 {
 }
 
 fn estimate_text_tokens(text: &str) -> u64 {
+    estimate_text_tokens_at(text, 4)
+}
+
+/// Characters per token to assume when measuring text. Four suits English prose;
+/// this project's chats measure about two for their code-and-JSON heavy content
+/// (claude-wire promptChars / contextTokens, 2026-11-22: 2.04).
+pub(crate) const DENSE_CHARS_PER_TOKEN: u64 = 2;
+
+fn estimate_text_tokens_at(text: &str, chars_per_token: u64) -> u64 {
     let text = text.trim();
     if text.is_empty() {
         return 0;
     }
     let characters = text.chars().count() as u64;
     characters
-        .div_ceil(4)
+        .div_ceil(chars_per_token.max(1))
         .saturating_add(text.bytes().filter(|byte| *byte == b'\n').count() as u64)
         .max(1)
+}
+
+/// The context estimate the history trim uses for a Gemini row. Gemini tokens
+/// are counted at [`DENSE_CHARS_PER_TOKEN`]: a chat that measured 883,616 tokens
+/// by the 4-chars estimate was 1,049,815 real tokens and Google refused it
+/// ("input token count exceeds the maximum ... 1048576", 2026-11-30, 16 chats).
+pub(crate) fn estimate_context_tokens_for_gemini(
+    prompt: &PromptSpec,
+    messages: &[ProjectedMessage],
+) -> u64 {
+    let instructions = estimate_text_tokens_at(&prompt.instructions, DENSE_CHARS_PER_TOKEN);
+    let tools = prompt.tools.iter().fold(0_u64, |total, tool| {
+        total.saturating_add(
+            serde_json::to_string(tool)
+                .map(|value| estimate_text_tokens_at(&value, DENSE_CHARS_PER_TOKEN))
+                .unwrap_or_default(),
+        )
+    });
+    instructions
+        .saturating_add(tools)
+        .saturating_add(estimate_projected_messages_tokens_at(messages, DENSE_CHARS_PER_TOKEN))
+}
+
+pub(crate) fn estimate_projected_messages_tokens_at(messages: &[ProjectedMessage], chars_per_token: u64) -> u64 {
+    messages.iter().fold(0_u64, |total, message| {
+        total.saturating_add(estimate_message_tokens_at(message, chars_per_token))
+    })
 }
 
 pub(crate) fn parse_token_count(value: &str) -> Option<u64> {

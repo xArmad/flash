@@ -65,6 +65,27 @@ $proxyPort = if ($env:FLASH_PROXY_PORT) {
     } catch { }
     if ($live -gt 0) { $live } else { 54370 }
 }
+
+# The scheduled healer is what restores Flash after a `taskkill /F /IM node.exe`
+# or a crash with nobody watching. This script runs at logon, so it re-registers
+# the healer if someone disabled or deleted it: a recovery path the agent, a
+# person or a cleanup script removes comes back at the next logon.
+function Ensure-SelfHealTask {
+    try {
+        $task = Get-ScheduledTask -TaskName "FlashSelfHeal" -ErrorAction SilentlyContinue
+        if ($task -and $task.State -ne "Disabled") { return }
+        $healScript = Join-Path $PSScriptRoot "flash-selfheal.ps1"
+        if (-not (Test-Path -LiteralPath $healScript)) { return }
+        $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument ("-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"{0}`"" -f $healScript)
+        $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1)
+        $logon = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
+        $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 5) -Hidden
+        $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
+        Register-ScheduledTask -TaskName "FlashSelfHeal" -Action $action -Trigger @($trigger, $logon) -Settings $settings -Principal $principal -Force -Description "Restores Flash supervisor/host after any node.exe kill or crash, and points Cursor at the engine port." | Out-Null
+        Add-Content -Path (Join-Path $PSScriptRoot "flash-selfheal.log") -Value ("{0} re-registered the FlashSelfHeal task at logon" -f (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ"))
+    } catch { }
+}
+Ensure-SelfHealTask
 $servicePort = if ($env:FLASH_SERVICE_PORT) { [int]$env:FLASH_SERVICE_PORT } else { Get-ConfiguredServicePort }
 $proxyUrl = "http://127.0.0.1:$proxyPort"
 $mutexName = if ($env:FLASH_MUTEX_NAME) { $env:FLASH_MUTEX_NAME } else { "Global\ReverseCursorFlashEngine" }

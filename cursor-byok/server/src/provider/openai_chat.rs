@@ -337,14 +337,31 @@ fn openai_chat_messages(instructions: &str, messages: &[ProjectedMessage]) -> Re
                 }
             }
             ProjectedContent::ToolResult(result) => {
-                value.insert(
-                    "content".into(),
-                    if result.provider_parts.is_empty() {
-                        Value::String(result.content.clone())
-                    } else {
-                        chat_content(&Role::User, &result.provider_parts)?
-                    },
-                );
+                // A tool message's content must be a string. Measured 2026-12-03:
+                // a tool result that carried an image was sent as a content array
+                // and DeepSeek refused the whole turn ("messages.5.tool.content.str
+                // ... Input should be a valid string", 422). Images inside a tool
+                // result travel as a short marker; the text is what the model reads.
+                let content = if result.provider_parts.is_empty() {
+                    Value::String(result.content.clone())
+                } else {
+                    let mut text = result.content.clone();
+                    for part in &result.provider_parts {
+                        match part {
+                            ContentPart::Text { text: part } => {
+                                if !text.is_empty() {
+                                    text.push('\n');
+                                }
+                                text.push_str(part);
+                            }
+                            ContentPart::Image { mime_type, .. } => {
+                                text.push_str(&format!("\n[image: {mime_type}]"));
+                            }
+                        }
+                    }
+                    Value::String(text)
+                };
+                value.insert("content".into(), content);
                 value.insert("tool_call_id".into(), Value::String(result.call_id.clone()));
             }
         }
@@ -500,6 +517,54 @@ pub(crate) fn openai_usage(value: &Value) -> Usage {
 mod tests {
     use super::*;
     use crate::api::byok::shape_native_body;
+    use crate::model::{PromptSpec, ToolResultContent};
+
+    /// Measured 2026-12-03: a tool result that carried an image went out as a
+    /// content array, and DeepSeek refused the whole turn ("messages.5.tool
+    /// .content.str ... Input should be a valid string", 422). A tool message's
+    /// content must always be a string.
+    #[test]
+    fn a_tool_result_with_an_image_is_sent_as_a_string() {
+        let message = ProjectedMessage {
+            message_id: "tool-1".into(),
+            role: Role::Tool,
+            content: ProjectedContent::ToolResult(ToolResultContent {
+                call_id: "call-1".into(),
+                name: "screenshot".into(),
+                content: "took a screenshot".into(),
+                is_error: false,
+                image: None,
+                provider_parts: vec![
+                    ContentPart::Text {
+                        text: "second line".into(),
+                    },
+                    ContentPart::Image {
+                        mime_type: "image/png".into(),
+                        data: vec![1, 2, 3],
+                    },
+                ],
+            }),
+        };
+        let prompt = PromptSpec {
+            instructions: String::new(),
+            tools: Vec::new(),
+        };
+        let messages = openai_chat_messages("", &[message]).expect("messages build");
+        let tool = messages
+            .iter()
+            .find(|message| message.get("role").and_then(Value::as_str) == Some("tool"))
+            .expect("a tool message");
+        let content = tool.get("content").expect("content");
+        assert!(
+            content.is_string(),
+            "tool content must be a string, got {content}"
+        );
+        let text = content.as_str().unwrap_or_default();
+        assert!(text.contains("took a screenshot"), "{text}");
+        assert!(text.contains("second line"), "{text}");
+        assert!(text.contains("[image: image/png]"), "{text}");
+        drop(prompt);
+    }
 
     #[test]
     fn observed_tool_calls_outrank_ordinary_stop_reasons() {

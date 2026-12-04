@@ -2390,6 +2390,19 @@ impl Session {
             .ok()
             .flatten()
             .map(|config| config.model_id);
+        // Every non-Claude row (Gemini, DeepSeek, Hy4, OpenCode) is measured at
+        // two chars per token. Measured 2026-11-22 and again 2026-12-03: these
+        // chats run about 2.04 chars per token, so the four-char estimate called
+        // 516k tokens a history that was really ~1.0M, and DeepSeek refused it
+        // ("model limit 1048576 tokens, requested 1262498", 21 failing turns).
+        // Anthropic rows keep four: their API takes the prompt and the output
+        // separately, and a denser estimate there would trim ~2x more history
+        // than needed on every turn.
+        let chars_per_token = match row_model_id.as_deref() {
+            Some(id) if id.starts_with("claude-") => 4,
+            Some(_) => crate::model::DENSE_CHARS_PER_TOKEN,
+            None => 4,
+        };
         let model_request = build_model_request_at(
             &request,
             &hash,
@@ -2399,6 +2412,7 @@ impl Session {
                 .and_then(|run| run.subagent_type_name.as_deref())
                 .is_some_and(|name| !name.is_empty()),
             row_model_id.as_deref(),
+            chars_per_token,
         )?;
         let provider_call_index = {
             let mut state = self.state.lock().await;
@@ -3275,7 +3289,7 @@ fn build_model_request(
     configured_window: Option<u64>,
     is_subagent: bool,
 ) -> Result<ModelRequest> {
-    build_model_request_at(request, hash, requested, configured_window, is_subagent, None)
+    build_model_request_at(request, hash, requested, configured_window, is_subagent, None, 4)
 }
 
 /// The same request, with the provider's model id when it is known. Gemini ids
@@ -3290,6 +3304,7 @@ fn build_model_request_at(
     configured_window: Option<u64>,
     is_subagent: bool,
     provider_model_id: Option<&str>,
+    chars_per_token: u64,
 ) -> Result<ModelRequest> {
     let mut instructions = String::new();
     let mut history = Vec::new();
@@ -3456,22 +3471,14 @@ fn build_model_request_at(
         configured_window,
         model.context_window_tokens,
         model.max_output_tokens,
-        if provider_model_id.is_some_and(|id| id.starts_with("gemini-")) {
-            crate::model::DENSE_CHARS_PER_TOKEN
-        } else {
-            4
-        },
+        chars_per_token,
     ) {
         tracing::warn!(
             messages_before = trimmed.messages_before,
             messages_after = trimmed.messages_after,
             estimated_tokens = trimmed.estimated_tokens,
             budget = trimmed.budget,
-            chars_per_token = if provider_model_id.is_some_and(|id| id.starts_with("gemini-")) {
-                crate::model::DENSE_CHARS_PER_TOKEN
-            } else {
-                4
-            },
+            chars_per_token = chars_per_token,
             "Cursor RunInference history trimmed to fit the context window"
         );
     }

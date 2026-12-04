@@ -76,7 +76,15 @@ impl Store {
                 provider_type, provider_url, request_type, request_url, model_id, display_name,
                 reasoning_effort, fast, status,
                 created_at_ms, request_started_at_ms, queue_ms, message_count, tool_count, detailed
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, 0, ?, ?, ?)"#,
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, 0, ?, ?, ?)
+            ON CONFLICT(call_id) DO UPDATE SET
+                status = 'running',
+                finished_at_ms = NULL,
+                duration_ms = NULL,
+                error_kind = NULL,
+                error_message = NULL,
+                created_at_ms = excluded.created_at_ms,
+                request_started_at_ms = excluded.request_started_at_ms"#,
         )
         .bind(&call.call_id)
         .bind(&call.run_id)
@@ -514,6 +522,30 @@ mod tests {
             tool_count: 0,
             detailed: false,
         }
+    }
+
+    /// Measured 2026-12-03: 21 turns died with "UNIQUE constraint failed:
+    /// llm_calls.call_id" because a retry or a fallback hop reused an id that was
+    /// already recorded. Recording a call twice must never kill a turn.
+    #[tokio::test]
+    async fn starting_the_same_call_twice_does_not_fail() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&format!(
+            "sqlite://{}",
+            directory.path().join("test.db").display()
+        ))
+        .await
+        .unwrap();
+        store.start_llm_call(&test_call("retry-me")).await.unwrap();
+        store
+            .start_llm_call(&test_call("retry-me"))
+            .await
+            .expect("a repeated call id must be accepted, not abort the turn");
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM llm_calls WHERE call_id = 'retry-me'")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 1, "the row is reused, not duplicated");
     }
 
     /// Concurrent provider starts used to write through the pool while the

@@ -51,7 +51,20 @@ function Get-ConfiguredServicePort {
 
 $slotPort = if ($env:FLASH_SLOT_PORT) { [int]$env:FLASH_SLOT_PORT } else { 8766 }
 $workSlotPort = if ($env:FLASH_WORK_SLOT_PORT) { [int]$env:FLASH_WORK_SLOT_PORT } else { 8767 }
-$proxyPort = if ($env:FLASH_PROXY_PORT) { [int]$env:FLASH_PROXY_PORT } else { 54370 }
+$proxyPort = if ($env:FLASH_PROXY_PORT) {
+    [int]$env:FLASH_PROXY_PORT
+} else {
+    # The engine takes 54370 when it is free and a random port otherwise
+    # (measured 2026-12-04: the live engine was on 65180 while this default made
+    # `status` report proxyPort=false and `ensure` fail on a healthy system).
+    # Ask the engine which port it bound; fall back to the old default.
+    $live = 0
+    try {
+        $ports = Invoke-RestMethod -Uri "http://127.0.0.1:$(if ($env:FLASH_SERVICE_PORT) { [int]$env:FLASH_SERVICE_PORT } else { Get-ConfiguredServicePort })/__byok-api__/api/settings/ports" -TimeoutSec 3
+        if ($ports.proxy_port -gt 0) { $live = [int]$ports.proxy_port }
+    } catch { }
+    if ($live -gt 0) { $live } else { 54370 }
+}
 $servicePort = if ($env:FLASH_SERVICE_PORT) { [int]$env:FLASH_SERVICE_PORT } else { Get-ConfiguredServicePort }
 $proxyUrl = "http://127.0.0.1:$proxyPort"
 $mutexName = if ($env:FLASH_MUTEX_NAME) { $env:FLASH_MUTEX_NAME } else { "Global\ReverseCursorFlashEngine" }

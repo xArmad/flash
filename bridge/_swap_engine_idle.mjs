@@ -358,16 +358,35 @@ export function readDbRunningCalls(env = process.env) {
 }
 
 function realEnginePid() {
-  return new Promise((resolve) => {
-    const child = spawn("netstat", ["-ano"], { windowsHide: true });
-    let out = "";
-    child.stdout.on("data", (chunk) => { out += String(chunk); });
-    child.on("exit", () => {
-      const match = out.match(/127\.0\.0\.1:54370\s+.*LISTENING\s+(\d+)/);
-      resolve(match ? Number(match[1]) : 0);
+  // The proxy port Cursor uses is not fixed: the engine takes 54370 when it is
+  // free and a random port otherwise (measured 2026-12-04: 54370 was held by a
+  // leftover, the live engine listens on 65180, and this lookup refused to
+  // swap). Ask the engine itself who it is; netstat on a fixed port is the
+  // fallback only.
+  return (async () => {
+    try {
+      const response = await fetch("http://127.0.0.1:55613/__byok-api__/api/engine-state", {
+        signal: AbortSignal.timeout(2000),
+      });
+      if (response.ok) {
+        const state = await response.json();
+        const pid = Number(state?.pid);
+        if (pid > 0) return pid;
+      }
+    } catch {
+      /* fall through to the port lookup */
+    }
+    return new Promise((resolve) => {
+      const child = spawn("netstat", ["-ano"], { windowsHide: true });
+      let out = "";
+      child.stdout.on("data", (chunk) => { out += String(chunk); });
+      child.on("exit", () => {
+        const match = out.match(/127\.0\.0\.1:54370\s+.*LISTENING\s+(\d+)/);
+        resolve(match ? Number(match[1]) : 0);
+      });
+      child.on("error", () => resolve(0));
     });
-    child.on("error", () => resolve(0));
-  });
+  })();
 }
 
 async function main() {

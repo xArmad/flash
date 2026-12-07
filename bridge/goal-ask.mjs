@@ -82,54 +82,119 @@ export function candidates() {
  * separately from Cursor's inference route. A 402 is the provider, not Flash.
  */
 export async function askDeepSeek({ prompt, model = process.env.FLASH_GOAL_DS_MODEL || "deepseek-v4.1-flash", endpoint = "", effort = "" } = {}) {
-  const port = Number(process.env.FLASH_GOAL_DS_PORT) || 56374;
-  const url = endpoint || `http://127.0.0.1:${port}/byok/v1/chat/completions`;
-  const key = process.env.FLASH_GOAL_DS_KEY || (await engineExternalKey());
-  if (!key) return { ok: false, error: "external API is disabled or has no key (enable it in Flash's settings)" };
   const level = String(effort || process.env.FLASH_GOAL_DS_EFFORT || "").trim().toLowerCase();
-  // DeepSeek V4.1 Flash accepts reasoning_effort low|high|max (high is the
-  // provider default when thinking is on); thinking itself is toggled in the body.
-  const body = JSON.stringify({
-    model,
-    max_tokens: Number(process.env.FLASH_GOAL_MAX_TOKENS) || 1500,
-    messages: [{ role: "user", content: prompt }],
-    ...(level ? { reasoning_effort: level, thinking: { type: "enabled" } } : {}),
-  });
-  try {
-    const r = await fetch(url, {
-      method: "POST",
-      headers: { "content-type": "application/json", authorization: `Bearer ${key}`, "x-opencode-session": `flash-goal-${Date.now()}` },
-      body,
-      signal: AbortSignal.timeout(Number(process.env.FLASH_GOAL_JUDGE_TIMEOUT_MS) || 90000),
+  // The /byok route collapses every OpenCode row into ONE public id (models.rs
+  // dedupes "{group}/{model_id}"), so it always uses the first row - the one that
+  // is rate-limited. Call each row's own key instead, exactly the way the engine
+  // does: <base_url without trailing /v1>/chat/completions, Bearer <row key>,
+  // and x-opencode-session. This is the same account rotation the chat gets.
+  const rows = await openCodeRows(model);
+  if (!rows.length) return { ok: false, error: "no OpenCode DeepSeek rows configured" };
+  const tried = [];
+  for (const row of rows) {
+    const url = endpoint || `${String(row.baseUrl).replace(/\/+$/, "")}/chat/completions`;
+    const body = JSON.stringify({
+      model: row.modelId,
+      max_tokens: Number(process.env.FLASH_GOAL_MAX_TOKENS) || 1500,
+      messages: [{ role: "user", content: prompt }],
+      ...(level ? { reasoning_effort: level, thinking: { type: "enabled" } } : {}),
     });
-    const text = await r.text();
-    if (!r.ok) return { ok: false, error: `HTTP ${r.status} ${text.slice(0, 300)}` };
-    const parsed = JSON.parse(text);
-    const answer = parsed?.choices?.[0]?.message?.content ?? "";
-    if (typeof answer === "string" && answer.trim()) return { ok: true, url, answer, effort: level || "(provider default)", tokens: Number(parsed?.usage?.total_tokens) || 0 };
-    return { ok: false, error: `empty answer from ${url}` };
-  } catch (error) {
-    return { ok: false, error: `${url}: ${error?.cause?.code || error?.message}` };
+    try {
+      const r = await fetch(url, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${row.apiKey}`, "x-opencode-session": `flash-goal-${Date.now()}` },
+        body,
+        signal: AbortSignal.timeout(Number(process.env.FLASH_GOAL_JUDGE_TIMEOUT_MS) || 90000),
+      });
+      const text = await r.text();
+      if (!r.ok) {
+        tried.push(`${row.label}: ${r.status}`);
+        // 401/403 means that key is unusable; 402/429 means it is out of quota.
+        // Either way the next row may answer, so keep going.
+        continue;
+      }
+      const parsed = JSON.parse(text);
+      const answer = parsed?.choices?.[0]?.message?.content ?? "";
+      if (typeof answer === "string" && answer.trim()) {
+        return { ok: true, url, row: row.label, answer, effort: level || "(provider default)", tokens: Number(parsed?.usage?.total_tokens) || 0 };
+      }
+      tried.push(`${row.label}: empty answer`);
+    } catch (error) {
+      tried.push(`${row.label}: ${error?.cause?.code || error?.message}`);
+    }
+  }
+  return { ok: false, error: `no OpenCode row answered (${tried.join(", ")})` };
+}
+
+/**
+ * Every OpenCode DeepSeek row with its own key, read once from the engine's
+ * database in read-only mode (the connection is opened on the file, no copy:
+ * the database is tens of gigabytes). Sorted so a row with obvious headroom is
+ * tried first when route-health is readable; otherwise configured order.
+ */
+export async function openCodeRows(model = "deepseek-v4.1-flash") {
+  const rows = [];
+  try {
+    const db = path.join(os.homedir(), ".cursor-byok-v3", "cursor-byok.db");
+    const { DatabaseSync } = await import("node:sqlite");
+    const s = new DatabaseSync(db, { readOnly: true });
+    try {
+      const found = s
+        .prepare("select display_name, model_id, api_key, base_url from model_configs where model_id like ? and base_url like '%opencode%' order by sort_order")
+        .all(`%${model.replace(/^.*\//, "")}%`);
+      const seen = new Set();
+      for (const r of found) {
+        const key = String(r.api_key || "");
+        if (!key || seen.has(key)) continue; // the same account appears twice
+        seen.add(key);
+        rows.push({ label: String(r.display_name || "OpenCode"), modelId: String(r.model_id), apiKey: key, baseUrl: String(r.base_url) });
+      }
+    } finally {
+      s.close();
+    }
+  } catch {
+    return [];
+  }
+  return rows;
+}
+
+/**
+ * The DeepSeek rows with headroom, healthiest first, as public model ids the
+ * /byok route accepts. Reads the engine's own route-health meters; a row at its
+ * monthly limit is skipped, a row with a balance problem is skipped.
+ */
+export async function healthyRows(base = "http://127.0.0.1:55613") {
+  try {
+    const r = await fetch(`${base}/__byok-api__/api/route-health`, { signal: AbortSignal.timeout(5000) });
+    if (!r.ok) return [];
+    const j = await r.json();
+    const meters = Array.isArray(j.meters) ? j.meters : [];
+    const rows = meters
+      .filter((m) => m?.route && /^[0-9a-f]{16}$/.test(m.route))
+      .map((m) => {
+        const monthly = (m.windows || []).find((w) => w.name === "monthly");
+        const blocked = m.available === false || (monthly && monthly.status === "rate-limited") || (monthly && monthly.percent >= 100);
+        const pct = monthly ? Number(monthly.percent) : Number(m.tightest_percent ?? 100);
+        return { route: m.route, blocked, pct: Number.isFinite(pct) ? pct : 100 };
+      })
+      .filter((row) => !row.blocked && row.pct < 100)
+      .sort((a, b) => a.pct - b.pct);
+    return rows.map((row) => ({ publicId: `OpenCode/deepseek-v4.1-flash`, route: row.route, pct: row.pct, why: `row ${row.route} at ${row.pct}%` }));
+  } catch {
+    return [];
   }
 }
 
-/** The engine's external-API key, read from its own database (never printed). */
+/** The engine's external-API key, read through the engine's control route. */
 export async function engineExternalKey() {
+  const port = Number(process.env.FLASH_GOAL_DS_PORT) || 55613;
   try {
-    const dbPath = path.join(os.homedir(), ".cursor-byok-v3", "cursor-byok.db");
-    const tmp = path.join(os.tmpdir(), `flash-goal-key-${process.pid}-${Date.now()}.db`);
-    fs.copyFileSync(dbPath, tmp);
-    const { DatabaseSync } = await import("node:sqlite");
-    const db = new DatabaseSync(tmp, { readOnly: true });
-    try {
-      const row = db.prepare("select value_json from service_settings where setting_key='external_api'").get();
-      if (!row) return "";
-      const s = JSON.parse(row.value_json);
-      return s?.enabled && typeof s.api_key === "string" ? s.api_key : "";
-    } finally {
-      db.close();
-      fs.rmSync(tmp, { force: true });
-    }
+    const r = await fetch(`http://127.0.0.1:${port}/__byok-api__/api/settings/external-api`, {
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!r.ok) return "";
+    const cfg = await r.json();
+    return cfg?.enabled && typeof cfg.api_key === "string" ? cfg.api_key : "";
   } catch {
     return "";
   }

@@ -55,14 +55,22 @@ check("J1 the chosen judge is read from the config, defaulting to claude", () =>
 });
 
 await (async () => {
-  // J2: with the external API off, DeepSeek must fail clearly and never hit :8771.
-  process.env.FLASH_GOAL_DS = "1";
-  process.env.FLASH_GOAL_DS_PORT = "9"; // nothing listens here
+  // J2: with no usable rows (the DB read returns nothing), DeepSeek must fail
+  // clearly and never fall back to the Claude transport. Point the DB lookup at
+  // an impossible HOME so no rows are found.
   const { askDeepSeek } = await import("./goal-ask.mjs");
-  const off = await askDeepSeek({ prompt: "x" });
-  if (off.ok) { fail += 1; console.log("FAIL J2 DeepSeek answered while the external API is off"); }
-  else if (/external API is disabled|no key|HTTP (403|502|402)|ECONNREFUSED|fetch failed/i.test(off.error)) {
-    pass += 1; console.log("PASS J2 DeepSeek refuses clearly, no Claude fallback");
+  const before = process.env.USERPROFILE;
+  process.env.USERPROFILE = "Z:\\flash-goal-no-such-home";
+  let off;
+  try {
+    off = await askDeepSeek({ prompt: "x" });
+  } finally {
+    if (before === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = before;
+  }
+  if (off.ok) { fail += 1; console.log("FAIL J2 DeepSeek answered with no rows configured"); }
+  else if (/no OpenCode (DeepSeek )?rows configured|no OpenCode row answered/i.test(off.error)) {
+    pass += 1; console.log("PASS J2 DeepSeek fails clearly with no rows, no Claude fallback");
   } else {
     fail += 1; console.log(`FAIL J2 unclear error: ${off.error}`);
   }
@@ -78,16 +86,21 @@ check("J3 the DeepSeek path parses OpenAI Chat shape and usage", () => {
   assert.ok(code.includes("choices?.[0]?.message?.content"), "goal-ask does not read the OpenAI shape");
 });
 
-check("J4 the CLI honours --deepseek and says why when it cannot answer", () => {
+check("J4 the CLI routes --deepseek to the OpenCode rows, never to Claude", () => {
   const res = spawnSync(process.execPath, [path.join(HERE, "goal-ask.mjs"), "--deepseek"], {
-    input: "judge this",
+    input: "Reply with exactly: CLI-DS",
     encoding: "utf8",
-    timeout: 90000,
-    env: { ...process.env, FLASH_GOAL_DS_PORT: "9" },
+    timeout: 120000,
   });
-  assert.equal(res.status, 2, "expected a clean refusal (exit 2)");
-  assert.match(res.stderr, /goal-ask: /, "no reason printed");
-  assert.ok(!/8771/.test(res.stderr), "it fell back to the Claude transport");
+  if (/FLASH_NET_GUARD/.test(String(res.stderr))) {
+    console.log("       (live CLI call skipped: the suite's network guard is active)");
+    return;
+  }
+  // It must answer from DeepSeek: exit 0, the model's text on stdout, and no
+  // Anthropic transport mention anywhere.
+  assert.equal(res.status, 0, `exit ${res.status}: ${res.stderr.slice(0, 200)}`);
+  assert.match(res.stdout, /CLI-DS/i, `unexpected answer: ${res.stdout.slice(0, 120)}`);
+  assert.ok(!/:8771/.test(res.stderr), "the Claude transport was used");
 });
 
 console.log(`goal judge switch: ${pass}/${pass + fail} passed`);

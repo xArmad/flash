@@ -1,5 +1,48 @@
 # Changes
 
+## 2026-12-07 - 215: the DeepSeek judge, on Flash's own accounts
+
+**The owner was right and I was wrong.** Chat was running on OpenCode Go, so the
+provider was not out. Two mistakes of mine made it look that way:
+
+1. **`/byok` collapses the four OpenCode rows into one public id.** `models.rs`
+   builds `{group}/{model_id}` and keeps the FIRST row per id, so every call used
+   the primary key — the one at 100% of its monthly limit. Varying the model
+   string could never reach the other keys; six 402s were one key, six times.
+2. **I appended `/v1/chat/completions` to a `base_url` that already ended in
+   `/v1`**, so every direct call was a 404 and never tested a key at all.
+
+**Measured, per key, in the engine's own shape** (`<base>/chat/completions`,
+`Bearer <row key>`, `x-opencode-session`):
+
+```
+DeepSeek V4.1 Flash        -> 402   (primary, monthly 100%, resets 2026-12-22)
+DeepSeek V4.1 Flash (Go 2) -> 200
+DeepSeek V4.1 Flash (Go 3) -> 200
+DeepSeek V4.1 Flash (Go 4) -> 200
+```
+
+The eight rows share five distinct keys; the duplicates are the same account
+listed twice, so the judge dedupes by key.
+
+**The judge now rotates.** `askDeepSeek` reads the OpenCode rows read-only (no DB
+copy), tries each distinct key in the engine's exact request shape, skips a row
+that answers 401/402/429, and reports which row answered. Same accounts, same
+failover idea as the chat — the judge is inside Flash, but it uses the door that
+can rotate.
+
+**Live**: `goal-judge.mjs --probe` → `ok: true`, answered by Go 2, effort `high`.
+A real verdict run → goal `completed`, 347 tokens, 2.1 s.
+
+**Also fixed this turn**: the judge config used to copy the 93 GB engine database
+to read one setting; two failed copies left **173.5 GB** in `%TEMP%` (removed,
+58.9 → 232.4 GB free). Settings now come from the engine's control route in
+milliseconds.
+
+**Proof.** `_proof_goal_deepseek` 5/5 including the live check (answered by Go 2);
+`_proof_goal_judge_switch` 5/5 rewritten for the per-key path; hook 6/6, wiring
+7/7, reader 6/6; offline suite **90/90**; undefined names 0/35. The live checks
+report SKIP honestly when the suite's network guard is active.
 ## 2026-12-07 - 214: the transcript reader, and why the judge kept saying blind
 
 **The defect behind every "not shown" ruling.** Cursor nests a row's text in

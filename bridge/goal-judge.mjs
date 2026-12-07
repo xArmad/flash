@@ -40,25 +40,25 @@ function readJson(file, fallback = null) {
   try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return fallback; }
 }
 
+/**
+ * The engine's external-API state, read through the engine's OWN control route.
+ *
+ * This used to copy cursor-byok.db to read it, but that database is ~90 GB (plus
+ * a WAL), so a copy cost minutes and, when cleanup did not run, left 173 GB in
+ * the temp folder. The control route answers in milliseconds and can never leave
+ * a file behind.
+ */
 async function engineExternalApi() {
-  const db = path.join(os.homedir(), ".cursor-byok-v3", "cursor-byok.db");
-  const tmp = path.join(os.tmpdir(), `flash-goal-judge-${process.pid}-${Date.now()}.db`);
+  const port = Number(process.env.FLASH_GOAL_DS_PORT) || 55613;
   try {
-    fs.copyFileSync(db, tmp);
-    const { DatabaseSync } = await import("node:sqlite");
-    const s = new DatabaseSync(tmp, { readOnly: true });
-    try {
-      const row = s.prepare("select value_json from service_settings where setting_key='external_api'").get();
-      const cfg = row ? JSON.parse(row.value_json) : { enabled: false, api_key: "" };
-      return { enabled: Boolean(cfg.enabled), hasKey: Boolean(cfg.api_key) };
-    } finally {
-      s.close();
-    }
-  } catch {
-    return { enabled: false, hasKey: false };
-  } finally {
-    // Delete the copy only after every read above has finished.
-    try { fs.rmSync(tmp, { force: true }); } catch { /* gone */ }
+    const r = await fetch(`http://127.0.0.1:${port}/__byok-api__/api/settings/external-api`, {
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!r.ok) return { enabled: false, hasKey: false, why: `control route HTTP ${r.status}` };
+    const cfg = await r.json();
+    return { enabled: Boolean(cfg.enabled), hasKey: Boolean(cfg.api_key) };
+  } catch (error) {
+    return { enabled: false, hasKey: false, why: error?.cause?.code || error?.message || "engine not reachable" };
   }
 }
 

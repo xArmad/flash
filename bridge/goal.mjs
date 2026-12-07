@@ -720,6 +720,18 @@ async function main(argv) {
     const wantGlobal = verb === "set-any" || args.includes("--global") || process.env.FLASH_GOAL_GLOBAL === "1";
     const condition = args.slice(2).filter((a) => a !== "--global").join(" ").trim();
     if (!condition) { process.stdout.write("A goal needs a completion condition.\n"); process.exitCode = 64; return; }
+    // A condition that is only a command name is a second slash command typed into
+    // the goal line (e.g. "/goal /judge"). It is not a condition anyone can meet,
+    // and it would be judged forever, so refuse it and say how to ask again.
+    const command = condition.match(/^\/([A-Za-z][\w-]*)/);
+    if (command && !/\s/.test(condition.slice(command[0].length).trim())) {
+      process.stdout.write(
+        `"${condition}" is a command, not a completion condition, so no goal was started.\n` +
+          `Run /${command[1]} on its own line, then /goal with the objective to pursue.\n`,
+      );
+      process.exitCode = 64;
+      return;
+    }
     const g = startGoal(conversationId, condition, { global: wantGlobal });
     out(g, `${human(g)}\n\nWork toward it now; after this turn a judge checks it and sends you the next turn until it passes.`);
     return;

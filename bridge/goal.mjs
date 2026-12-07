@@ -184,6 +184,7 @@ export function recordVerdict(conversationId, verdict, { now = Date.now() } = {}
   }
   goal.consecutiveFailures = 0;
   writeGoal(conversationId, goal);
+  rememberCheck(conversationId, verdict, { now });
   event(goal.status === "active" ? "judged" : `finished:${goal.status}`, {
     conversationId: goal.conversationId, turns: goal.turnsEvaluated, reason: goal.lastReason,
   });
@@ -286,6 +287,45 @@ export function goalSummary(conversationId) {
   return { active: goal.status === "active", goal, says };
 }
 
+/**
+ * What the judge should read when a stop payload has no turn text: the objective
+ * plus the evidence recorded so far, including each check's reason. This keeps a
+ * follow-up turn from being judged against an empty payload, which live
+ * testing showed would re-quote an older turn.
+ */
+export function evidenceText(goal) {
+  const checks = Array.isArray(goal?.checks) ? goal.checks : [];
+  const last = checks.slice(-6).map((c, i) => `${i + 1}. ${c.met ? "MET" : "not met"} — ${c.reason || "(no reason)"}`).join("\n");
+  return [
+    "The hook has no transcript text for this turn; judge from the recorded evidence.",
+    `OBJECTIVE: ${goal?.condition || ""}`,
+    goal?.evidence ? `\nEVIDENCE RECORDED BY THE AGENT:\n${goal.evidence}` : "",
+    last ? `\nCHECK HISTORY (oldest first):\n${last}` : "",
+    "\nIf the objective's proofs are recorded above, judge met=true; otherwise say what is still missing.",
+  ].join("\n");
+}
+
+/** Record one check's verdict on the goal (kept for evidence and for status). */
+export function rememberCheck(conversationId, verdict, { now = Date.now() } = {}) {
+  const goal = readGoal(conversationId);
+  if (!goal) return null;
+  goal.checks = Array.isArray(goal.checks) ? goal.checks : [];
+  goal.checks.push({ at: new Date(now).toISOString(), met: Boolean(verdict?.met), impossible: Boolean(verdict?.impossible), reason: String(verdict?.reason ?? "").slice(0, 500) });
+  if (goal.checks.length > 50) goal.checks = goal.checks.slice(-50);
+  writeGoal(conversationId, goal);
+  return goal;
+}
+
+/** The agent's claim of done-ness, recorded through `goal.mjs evidence`. */
+export function recordEvidence(conversationId, text) {
+  const goal = readGoal(conversationId);
+  if (!goal) return null;
+  goal.evidence = String(text ?? "").slice(0, MAX_CONDITION * 2);
+  writeGoal(conversationId, goal);
+  event("evidence", { conversationId: goal.conversationId, chars: goal.evidence.length });
+  return goal;
+}
+
 // ---- CLI ---------------------------------------------------------------------
 
 async function main(argv) {
@@ -354,6 +394,13 @@ async function main(argv) {
     const s = goalSummary(conversationId);
     if (!s.goal) { out(null, "No goal set."); return; }
     out(s.goal, human(s.goal));
+    return;
+  }
+  if (verb === "evidence") {
+    const text = args.slice(2).join(" ").trim();
+    if (!text) { process.stdout.write("evidence needs the proof text (commands run and what they printed).\n"); process.exitCode = 64; return; }
+    const g = recordEvidence(conversationId, text);
+    out(g, g ? `Evidence recorded for ${conversationId}: ${text.slice(0, 160)}` : "No goal set.");
     return;
   }
   if (verb === "pause") { const g = pauseGoal(conversationId); out(g, g ? `Goal paused: ${g.condition}` : "No goal set."); return; }

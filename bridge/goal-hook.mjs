@@ -120,7 +120,12 @@ export function runOnce({ conversationId, payload, judgeCmd } = {}) {
   const current = goal.readGoal(conversationId);
   if (!current || current.status !== "active") return { followup_message: "" };
   const turn = turnTextFrom(payload);
-  const prompt = goal.evaluatorPrompt(current, turn);
+  // Cursor's stop payload carries the turn's metadata, not its prose, so a
+  // follow-up turn would otherwise be judged against an empty or stale turn
+  // (observed live 08:48: the judge quoted the previous turn). When the payload
+  // has no usable text, judge the goal's recorded state and evidence instead.
+  const evidence = String(turn || "").trim() || goal.evidenceText(current);
+  const prompt = goal.evaluatorPrompt(current, evidence);
   let verdict;
   try {
     verdict = askJudge(prompt, judgeCmd);

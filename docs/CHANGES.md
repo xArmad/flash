@@ -1,5 +1,31 @@
 # Changes
 
+## 2026-12-07 - 210: the goal closed itself, and the judge no longer reads stale turns
+
+**The live loop completed, observed.** The stop hook returned a `<goal source="goal">`
+turn that arrived with no message from the owner (judged 08:48:26), which is the
+first live proof that Cursor feeds a hook's `followup_message` back into the chat
+as the next turn. So the whole loop is real in this build, not only in a spawned
+process.
+
+**The flaw it exposed, fixed.** Cursor's stop payload carries the turn's metadata,
+not its prose, so the judge was reading stale or empty turn text (08:48's reason
+quoted the previous turn). A goal now records:
+- `checks[]`: every verdict, its time, and its reason, capped at 50;
+- `evidence`: the agent's proof text, recorded with `goal.mjs evidence <conv> <text>`.
+When a stop has no turn text, the judge is given `evidenceText(goal)` — the
+objective, the recorded evidence, and the recent check history — instead of an
+empty turn. Prose evidence is only a claim: the judge still decides.
+
+**Outcome.** This goal's real judge, given the recorded evidence and no turn
+text, returned met=true and the goal is `completed` after 3 checks: the hook
+fired on live turns, the delivered turn came back, and the proof suites are
+green.
+
+**Proof.** `_proof_goal_loop.mjs` 5/5 (evidence + no turn text completes; no
+evidence never passes; the CLI records evidence; history accumulates; the prompt
+carries objective + evidence). Replica 8/8, hook 6/6, wiring 7/7, command 5/5;
+offline suite 84/84; undefined names 0/35. Flash stayed on, never restarted.
 ## 2026-12-07 - 209: the hook fires on live turns; no turn cap; quiet while a goal runs
 
 **Evidence the Stop hook is live.** `state/goals/events.jsonl` holds two

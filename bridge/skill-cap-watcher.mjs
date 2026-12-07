@@ -47,6 +47,8 @@ import path from "node:path";
 import os from "node:os";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { recordPatch } from "./patch-state.mjs";
+import { capState } from "./skill-cap-shape.mjs";
 
 const SELF = fileURLToPath(import.meta.url);
 const SELF_DIR = path.dirname(SELF);
@@ -210,9 +212,28 @@ function runPatcher(reason) {
     error: row?.error ?? null,
     stderr: (res.stderr || "").trim().slice(0, 400) || undefined,
   });
+  // §Cursor-update: the watcher is what actually re-applies after a Cursor
+  // update, so it is also what reports the outcome to the panel and doctor.
+  // A dry-run row (no `action`) means the patcher refused (unknown/mixed);
+  // record that verdict too, so the panel can name the reason.
+  try {
+    const state = row?.stateAfter ?? row?.state ?? detectStateOfTarget();
+    if (row) recordPatch("skill-cap", { state, target: TARGET, reason: row.error || null, action: row.action || "refused", by: "watcher", trigger: reason });
+  } catch {}
   if (row?.ok === true && (row.stateAfter ?? row.state) === "patched") clearReason();
   else recordReason(row?.error ?? (res.error ? "patcher-spawn-failed" : "no-row"), reason);
   return row;
+}
+
+/** The patcher owns the detection; ask it rather than re-implementing the shape here. */
+function detectStateOfTarget() {
+  const res = spawnSync(nodeBin(), [PATCHER, "--json"], { windowsHide: true, encoding: "utf8" });
+  try {
+    const row = res.stdout ? JSON.parse(res.stdout) : null;
+    return row?.stateAfter ?? row?.state ?? "unknown";
+  } catch {
+    return "unknown";
+  }
 }
 
 // §74d: the short poll read the whole ~9.8 MB main.js every 2 s (~123 ms of
@@ -233,15 +254,12 @@ function readTargetState() {
   const stamp = targetStamp();
   if (!stamp) return "missing";
   if (stamp === stateCache.stamp) return stateCache.state;
-  let state;
+  // One source per fact: skill-cap-shape.mjs owns the detection, so this file
+  // never grows a second copy of the pattern that drifts when Cursor renames
+  // the helper. Reading ~10 MB once per file change is what the old copy did.
+  let state = "unknown";
   try {
-    const src = fs.readFileSync(TARGET, "utf8");
-    const old = src.indexOf("function Nv(e){return(0,Re.Ti)(e,1536)}") !== -1;
-    const neu = src.indexOf("function Nv(e){return(0,Re.Ti)(e,9e15)}") !== -1;
-    if (old && !neu) state = "unpatched";
-    else if (!old && neu) state = "patched";
-    else if (!old && !neu) state = "unknown";
-    else state = "mixed";
+    state = capState(fs.readFileSync(TARGET, "utf8")).state;
   } catch {
     return "missing";
   }
@@ -345,6 +363,10 @@ async function main() {
     }, DEBOUNCE_MS);
   }
 
+  // A Cursor update while it runs (press the update, it installs under a
+  // live window) briefly removes the target. `schedulePatch` above already
+  // treats that as a no-op rather than "unpatched", so patching can never
+  // race the installer; the next change event or poll re-checks.
   function pollStopfile() {
     try {
       if (fs.existsSync(STOPFILE)) {

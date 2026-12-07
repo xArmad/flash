@@ -4,7 +4,7 @@ const crypto = require("crypto");
 const fs = require("fs");
 const net = require("net");
 const path = require("path");
-const { getControl, postControl, panelHtml, applyMessage, ensureOutcome, skillCapStatus, supervisorStatus } = require("./control");
+const { getControl, postControl, panelHtml, applyMessage, ensureOutcome, skillCapStatus, supervisorStatus, cursorPatchRecord } = require("./control");
 
 // The extension folder is a junction to <install>\bridge\flash-switch, so its
 // parent is the bridge on every machine; the old fixed path stays as a fallback.
@@ -963,7 +963,7 @@ function activate(context) {
       let supervisor = null;
       try { supervisor = supervisorStatus(bridgeDir()); } catch { /* the line is left out */ }
       // §89: the engine's state and the last click's outcome are part of the page
-      target.webview.html = panelHtml({ on: isOn(), control, error, nonce, skillCap, supervisor, engine: { state: isOn() ? engineState : "off", reason: engineReason }, notice });
+      target.webview.html = panelHtml({ on: isOn(), control, error, nonce, skillCap, supervisor, engine: { state: isOn() ? engineState : "off", reason: engineReason }, notice, cursorPatches: cursorPatchRecord(bridgeDir()) });
     } catch {
       // The panel closed while the data was loading.
     }

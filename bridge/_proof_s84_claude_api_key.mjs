@@ -185,13 +185,17 @@ try {
     `moved=${toKey.moved} kind=${toKey.kind} id=${toKey.id}`);
 
   // P7/P8: the Console spend limit is a limit, with its own reset date -------
-  const spendText = "You have reached your specified API usage limits. You will regain access on 2026-12-01 at 00:00 UTC.";
+  // The date is computed from "now" so the fixture cannot rot: a hardcoded
+  // 2026-12-01 made P8 red from 2026-12-02 on, with the parser working.
+  const capDate = new Date(Date.now() + 5 * 86_400_000);
+  const ymd = capDate.toISOString().slice(0, 10);
+  const spendText = `You have reached your specified API usage limits. You will regain access on ${ymd} at 00:00 UTC.`;
   check("P7 a 400 spend limit counts as a limit; an ordinary 400 does not",
     accountsMod.limitFailure(`Claude Messages API refused (400): ${spendText}`) === true
       && accountsMod.limitFailure("Claude Messages API refused (400): invalid request") === false,
     "400 spend/400 invalid");
   const resetIso = (await import("./routing.mjs")).limitResetAt(spendText, null, "");
-  check("P8 the spend cap's date becomes the reset time", resetIso === "2026-12-01T00:00:00.000Z", resetIso || "(none)");
+  check("P8 the spend cap's date becomes the reset time", resetIso === `${ymd}T00:00:00.000Z`, `${resetIso || "(none)"} vs ${ymd}`);
 
   // P9: no secret in meta, the wire log, or a /control reply -----------------
   const files = [];

@@ -1,4 +1,4 @@
-# Flash installer. One line in PowerShell:
+﻿# Flash installer. One line in PowerShell:
 #
 #   irm https://github.com/xArmad/flash/releases/latest/download/install.ps1 | iex
 #
@@ -145,28 +145,27 @@ function Install-Flash {
     }
 
     if (-not $SkipExtension) {
-        $pkg = Get-Content -Raw -LiteralPath (Join-Path $bridge "flash-switch\package.json") | ConvertFrom-Json
-        $extDir = Join-Path $env:USERPROFILE (".cursor\extensions\" + $pkg.publisher + "." + $pkg.name + "-" + $pkg.version)
-        $source = Join-Path $bridge "flash-switch"
-        $existing = Get-Item -LiteralPath $extDir -Force -ErrorAction SilentlyContinue
-        $target = if ($existing -and $existing.LinkType) { [IO.Path]::GetFullPath((@($existing.Target) -join "")).TrimEnd("\") } else { "" }
-        if ($target -and $target -eq [IO.Path]::GetFullPath($source).TrimEnd("\")) {
+        # §Cursor-update 2026-12-06: the link and the registry row are one
+        # repair, owned by flash-extension-link.mjs, so the installer cannot
+        # drift from what the self-heal does. The first run still registers the
+        # extension through Cursor's own CLI so a fresh machine gets a valid
+        # row, then the module links the folder; later runs (and repairs after
+        # a Cursor update) take the same path.
+        $linkScript = Join-Path $bridge "flash-extension-link.mjs"
+        $probe = $null
+        if (Test-Path -LiteralPath $linkScript) {
+            $probe = & node --no-warnings $linkScript --json 2>$null | Select-Object -Last 1 | ConvertFrom-Json
+        }
+        if ($probe -and $probe.state -eq "linked") {
             Say "The Flash extension is already linked"
-        } elseif ($target -and (Test-Path -LiteralPath (Join-Path $target "..\..\.git"))) {
-            Say "The Flash extension points at a git checkout ($target); leaving it."
         } else {
             Say "Installing the Flash extension into Cursor"
-            $vsix = Join-Path $env:TEMP "flash-switch.vsix"
-            & node (Join-Path $bridge "pack-extension.mjs") $vsix | Out-Null
+            & node (Join-Path $bridge "pack-extension.mjs") ($vsix = Join-Path $env:TEMP "flash-switch.vsix") | Out-Null
             & $cursorPath --install-extension $vsix --force | Out-Null
             Remove-Item -LiteralPath $vsix -Force -ErrorAction SilentlyContinue
-            $existing = Get-Item -LiteralPath $extDir -Force -ErrorAction SilentlyContinue
-            if ($existing) {
-                if ($existing.LinkType) { cmd /c rmdir "$extDir" | Out-Null } else { Remove-Item -LiteralPath $extDir -Recurse -Force }
-            }
-            cmd /c mklink /J "$extDir" "$source" | Out-Null
-            if (-not (Test-Path -LiteralPath (Join-Path $extDir "extension.js"))) {
-                Say "Could not link the extension folder $extDir"
+            $linked = & node --no-warnings $linkScript --apply --json 2>$null | Select-Object -Last 1 | ConvertFrom-Json
+            if (-not $linked -or $linked.state -ne "linked") {
+                Say "Could not link the extension folder: $($linked.error)"
                 return $false
             }
         }

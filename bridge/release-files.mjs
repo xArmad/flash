@@ -26,6 +26,7 @@ export const RELEASE_ENTRIES = Object.freeze([
   "bridge/supervisor-code.json",
   "bridge/provider-host.mjs",
   "bridge/flash-update.mjs",
+  "bridge/flash-extension-link.mjs",
   "bridge/install.ps1",
   "bridge/pack-extension.mjs",
   "bridge/licenses/cursor-byok.txt",

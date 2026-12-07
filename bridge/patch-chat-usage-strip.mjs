@@ -103,6 +103,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
+import { recordPatch } from "./patch-state.mjs";
 import {
   cursorProcesses,
   emit,
@@ -796,6 +797,16 @@ function detectState(src) {
   return lines.length ? "patched-stale" : "unpatched";
 }
 
+// §Cursor-update 2026-12-06: one record of what this patch did to Cursor's
+// install, so the panel and doctor can say "the strip is off because the
+// composer wrapper was renamed" instead of showing nothing. The id covers the
+// IDE bundle and the agent/glass bundle (two files, one feature).
+function record(state, target, extra = {}) {
+  try {
+    recordPatch("chat-strip", { state, target, anchor: ANCHOR_CLASS, ...(process.argv.includes("--glass") ? { glass: true } : {}), ...extra });
+  } catch { /* a record never breaks a patch */ }
+}
+
 function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.help) {
@@ -845,6 +856,7 @@ function main() {
     }
     const after = detectState(readTarget(target));
     const procs = cursorProcesses();
+    record(after, target, { action: "revert" });
     emit({
       ok: after === "unpatched",
       action: "revert",
@@ -862,6 +874,7 @@ function main() {
   const src = readTarget(target);
   const state = detectState(src);
   if (state === "unknown") {
+    record(state, target, { reason: "anchor-not-found" });
     emit({
       ok: false,
       state,
@@ -889,6 +902,7 @@ function main() {
 
   // --apply path --------------------------------------------------------
   if (state === "patched") {
+    record(state, target, { action: "noop" });
     emit({
       ok: true,
       action: "noop-already-patched",
@@ -931,6 +945,7 @@ function main() {
   const afterSrc = readTarget(target);
   const afterState = detectState(afterSrc);
   const procs = cursorProcesses();
+  record(afterState, target, { action: "apply", stateBefore: state });
   emit({
     ok: afterState === "patched",
     action: "apply",

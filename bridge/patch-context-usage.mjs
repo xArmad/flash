@@ -166,6 +166,7 @@ import {
   removeIifeLines,
   writeFailure,
 } from "./cursor-patch-lib.mjs";
+import { recordPatch } from "./patch-state.mjs";
 
 const DEFAULT_TARGET = path.join(
   process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"),
@@ -786,7 +787,6 @@ function backupPath(target) { return target + ".bak-context-usage"; }
 function detectState(src) {
   if (src == null) return "missing";
   const hasAnchor = src.indexOf(ANCHOR_CLASS) !== -1 || src.indexOf("ui-context-usage-tray") !== -1;
-  if (!hasAnchor) return "unknown";
   const markers = src.match(ANY_MARKER_RE) || [];
   if (markers.length === 0) return "unpatched";
   if (markers[markers.length - 1] === LATEST_MARKER) return "patched-current";
@@ -826,6 +826,7 @@ function main() {
       }
     }
     const after = detectState(readTarget(target));
+    record(after, target, { action: "revert" });
     emit({ ok: after === "unpatched" || after === "unknown", action: "revert", state: after, target }, args.json);
     return after === "unpatched" || after === "unknown" ? 0 : 2;
   }
@@ -837,10 +838,12 @@ function main() {
     return 0;
   }
   if (state === "unknown") {
+    record(state, target, { reason: "anchor-missing" });
     emit({ ok: false, error: "anchor-missing", note: `ANCHOR_CLASS '${ANCHOR_CLASS}' not found — Cursor may have renamed the popover.`, target }, args.json);
     return 2;
   }
   if (state === "patched-current") {
+    record(state, target, { action: "noop" });
     emit({ ok: true, action: "noop", state, target }, args.json);
     return 0;
   }
@@ -862,8 +865,18 @@ function main() {
     return 1;
   }
   const after = detectState(readTarget(target));
+  record(after, target, { action: "apply" });
   emit({ ok: true, action: "apply", state: after, target, backup: bak, markerBytes: IIFE_FULL.length }, args.json);
   return 0;
+}
+
+// §Cursor-update 2026-12-06: one record of what this patch did to Cursor's
+// install, for the panel and doctor (patch-state.mjs). A state of "unknown"
+// means the popover class it attaches to was renamed by a Cursor update.
+function record(state, target, extra = {}) {
+  try {
+    recordPatch("context-usage", { state, target, anchor: ANCHOR_CLASS, ...extra });
+  } catch { /* a record never breaks a patch */ }
 }
 
 // Exports for the proof file to test parts without a full workbench bundle.

@@ -324,8 +324,7 @@ function supervisorLine(status) {
 
 function skillCapStatus(env = process.env, fsImpl = require("fs"), pathImpl = require("path")) {
   const target = pathImpl.join(env.LOCALAPPDATA || "", "Programs", "Cursor", "resources", "app", "extensions", "cursor-agent-exec", "dist", "main.js");
-  const stateDir = pathImpl.join(env.PROGRAMDATA || "C:\\ProgramData", "reversecursor");
-  // §74d: the 9.8 MB bundle is read only when its size+mtime changed since the
+  const stateDir = pathImpl.join(env.PROGRAMDATA || "C:\\ProgramData", "reversecursor");  // §74d: the 9.8 MB bundle is read only when its size+mtime changed since the
   // last paint (this ran synchronously in the extension host every 30 s).
   let patch = "missing";
   let stamp = "";
@@ -355,6 +354,19 @@ function skillCapStatus(env = process.env, fsImpl = require("fs"), pathImpl = re
   return { patch, watching, watcherPid, reason };
 }
 
+/**
+ * The record every Cursor-side patcher writes (bridge/state/cursor-patches.json),
+ * read for the panel. Missing file = nothing recorded yet, which the footer
+ * shows as nothing rather than four false alarms on a fresh install.
+ */
+function cursorPatchRecord(bridgeRoot, fsImpl = require("fs"), pathImpl = require("path")) {
+  try {
+    return JSON.parse(fsImpl.readFileSync(pathImpl.join(bridgeRoot, "state", "cursor-patches.json"), "utf8"));
+  } catch {
+    return null;
+  }
+}
+
 function skillCapLine(status) {
   if (!status) return "";
   const why = status.reason ? (SKILL_CAP_REASONS[status.reason] || status.reason) : "";
@@ -371,6 +383,29 @@ function skillCapLine(status) {
     text = why ? `${head} Reason: ${why}.` : head;
   }
   return `<p class="skillcap${warn ? " warn" : ""}">Skill patch: ${escapeHtml(text)}</p>`;
+}
+
+/**
+ * §Cursor-update 2026-12-06 — one line per Cursor-side patch (skill cap, chat
+ * strip, context usage, the extension link), read from the record each
+ * patcher writes (bridge/state/cursor-patches.json). Before this the panel
+ * showed only the skill cap, so a Cursor update that renamed the composer
+ * anchor left the strip silently absent with every line green. Only problems
+ * get a line here; when all four are healthy the footer stays quiet.
+ */
+function cursorPatchLines(record) {
+  if (!record || !record.patches) return "";
+  return Object.values(record.patches)
+    .filter((p) => p && p.ok === false)
+    .map((p) => {
+      const label = p.label || p.id;
+      const why = p.reason ? ` (${p.reason})` : "";
+      const fix = p.id === "extension"
+        ? " Flash repairs it while it is on; turn Flash off and on, or restart Cursor."
+        : " Flash re-applies it on the next apply while it is on; if this stays, Cursor changed the code it targets.";
+      return `<p class="skillcap warn">${escapeHtml(label)}: ${escapeHtml(p.says || "off")}${escapeHtml(why)}.${escapeHtml(fix)}</p>`;
+    })
+    .join("");
 }
 
 function routingTab(kind, value, locked = false) {
@@ -645,7 +680,7 @@ function statusCardHtml({ on, control, error, engine, accounts, goAccounts, acti
   </section>`;
 }
 
-function panelHtml({ on, control, error, nonce, skillCap, supervisor, engine = null, notice = null }) {
+function panelHtml({ on, control, error, nonce, skillCap, supervisor, engine = null, notice = null, cursorPatches = null }) {
   const accounts = Array.isArray(control?.accounts) ? control.accounts : [];
   const goAccounts = Array.isArray(control?.go) ? control.go : [];
   const active = control?.active || "";
@@ -1022,6 +1057,7 @@ function panelHtml({ on, control, error, nonce, skillCap, supervisor, engine = n
   <footer class="foot">
     ${on ? supervisorLine(supervisor) : ""}
     ${skillCapLine(skillCap)}
+    ${cursorPatchLines(cursorPatches)}
   </footer>
 
   <script nonce="${escapeHtml(nonce)}">
@@ -1401,4 +1437,4 @@ function ensureOutcome(code, result) {
   return "error";
 }
 
-module.exports = { getControl, postControl, panelHtml, escapeHtml, applyMessage, ensureOutcome, skillCapStatus, skillCapLine, supervisorStatus, supervisorLine };
+module.exports = { getControl, postControl, panelHtml, escapeHtml, applyMessage, ensureOutcome, skillCapStatus, skillCapLine, cursorPatchRecord, cursorPatchLines, supervisorStatus, supervisorLine };

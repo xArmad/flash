@@ -1,4 +1,4 @@
-# Self-heal for Flash: run by the Windows Task Scheduler (never a node.exe process, so
+﻿# Self-heal for Flash: run by the Windows Task Scheduler (never a node.exe process, so
 # `taskkill /F /IM node.exe` cannot kill it). Checks the three things a turn needs and
 # starts whatever is missing. Also points Cursor at the port the engine actually bound,
 # because the engine takes 54370 when it is free and another port when it is not.
@@ -65,9 +65,27 @@ try {
             ForEach-Object { Write-Line ("  ensure: {0}" -f $_) }
     }
 
+    # §Cursor-update 2026-12-06: a Cursor update wipes .cursor\extensions (the
+    # Flash folder and extensions.json), and with them the pill and controls.
+    # While Flash is on, rebuild both from this install. The node module waits
+    # for every Cursor window to exit first (a running window rewrites the old
+    # registry from memory and would undo it), up to 15 minutes. Flash off means
+    # the owner is not using it, so nothing is started.
+    if (Test-Path -LiteralPath (Join-Path $root "flash.on")) {
+        $linkScript = Join-Path $root "flash-extension-link.mjs"
+        if (Test-Path -LiteralPath $linkScript) {
+            $probe = & node --no-warnings $linkScript --json 2>$null | Select-Object -Last 1 | ConvertFrom-Json
+            if ($probe -and $probe.state -ne "linked") {
+                Write-Line ("extension link is {0}; repairing when Cursor exits" -f $probe.state)
+                $repaired = & node --no-warnings $linkScript --apply --wait-lock --json 2>$null | Select-Object -Last 1 | ConvertFrom-Json
+                if ($repaired) { Write-Line ("extension link now {0}" -f $repaired.state) }
+                $script:didWork = $true
+            }
+        }
+    }
+
     # Point Cursor at the port the engine is actually listening on. Without this, an
-    # engine that restarted on a different port leaves every chat "reconnecting".
-    $liveProxy = 0
+    # engine that restarted on a different port leaves every chat "reconnecting".    $liveProxy = 0
     if ($proxyPorts -and $proxyPorts.proxy_port -gt 0) { $liveProxy = [int]$proxyPorts.proxy_port }
     if ($liveProxy -gt 0) {
         $settingsPath = Join-Path $env:APPDATA "Cursor\User\settings.json"

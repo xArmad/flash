@@ -25,6 +25,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { summarize } from "./patch-state.mjs";
 
 const run = promisify(execFile);
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -34,6 +35,9 @@ const ENGINE_HOME = path.join(HOME, ".cursor-byok-v3");
 const ENGINE_DB = process.env.FLASH_BYOK_DB || path.join(ENGINE_HOME, "cursor-byok.db");
 const CURSOR_SETTINGS = path.join(process.env.APPDATA || path.join(HOME, "AppData", "Roaming"), "Cursor", "User", "settings.json");
 const REPO = process.env.FLASH_REPORT_REPO || "xArmad/flash";
+// The record every Cursor-side patcher writes (patch-state.mjs). Read here so
+// one report says which patch a Cursor update broke and why.
+const CURSOR_PATCHES = path.join(HERE, "state", "cursor-patches.json");
 
 const SECRET_SHAPES = [
   /sk-ant-[A-Za-z0-9_-]{8,}/g, /\bsk-[A-Za-z0-9_-]{16,}/g, /oc[-_]?sk[-_][A-Za-z0-9_-]{8,}/g,
@@ -148,6 +152,7 @@ function cursorInfo() {
     version: pkg?.version || product?.version || null,
     proxySetting: settings?.["http.proxy"] || null,
     extension: ext,
+    patches: summarize(readJson(CURSOR_PATCHES)),
   };
 }
 
@@ -185,6 +190,13 @@ export function findings(r) {
   add("host", r.host.ok, r.host.ok ? `provider host answering (rev ${r.host.revision})` : "provider host (8766) not answering", "See slot.log for why it stopped.");
   add("cursor-proxy-setting", r.cursor.proxySetting === `http://127.0.0.1:${r.ports.proxyPort}`, `Cursor http.proxy = ${r.cursor.proxySetting || "(unset)"}`, "Cursor is not routed through Flash; turn Flash off and on, then restart Cursor.");
   add("extension", Boolean(r.cursor.extension?.hasExtensionJs && r.cursor.extension?.linkedToThisInstall), r.cursor.extension ? `extension ${r.cursor.extension.folder} linked=${r.cursor.extension.linkedToThisInstall}` : "Flash extension not installed in Cursor", "Run the installer again (it re-links the extension; a Cursor update can drop it).");
+  // §Cursor-update 2026-12-06: every patch that lives in Cursor's install
+  // folder (skill cap, chat strip, context usage, the extension link) says
+  // whether it is applied. Without this a Cursor update that renames a
+  // composer anchor left the strip silently off and the doctor all green.
+  const broken = (r.cursor.patches || []).filter((p) => !p.ok);
+  const listed = (r.cursor.patches || []).map((p) => `${p.label}: ${p.says}`).join("; ");
+  add("cursor-patches", broken.length === 0, listed || "no Cursor-side patch has been checked yet", broken.length ? `Cursor changed what these patches target: ${broken.map((p) => `${p.label} - ${p.reason || p.state}`).join(", ")}. Flash re-applies them on the next apply while it is on; if this stays, the patch needs its anchor updated.` : "");
   const keys = r.flash.opencodeKeys;
   add("deepseek-rows", keys === 0 || r.engine.db.deepseekRows >= 1, `${keys} OpenCode key(s), ${r.engine.db.deepseekRows ?? 0} DeepSeek picker row(s)`, "The host writes one row per key within a minute; if this stays 0, see slot.log 'go rows'.");
   return out;

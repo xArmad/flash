@@ -75,7 +75,11 @@ check("O3 verify answers configured / ran / last runs and names the next step", 
   assert.equal(typeof out.hookConfigured, "boolean");
   assert.equal(out.hookEverRan, true, "the invocations logged above should count");
   assert.ok(Array.isArray(out.lastRuns) && out.lastRuns.length >= 1);
-  assert.match(String(out.says), /the hook has run/i);
+  // Delivery means invoked AND followed by a judgement; this fixture only logs an
+  // invocation, so "proven" is false and the sentence must say exactly that.
+  assert.equal(typeof out.deliveryProven, "boolean");
+  if (out.deliveryProven) assert.match(String(out.says), /delivery proven/i);
+  else assert.match(String(out.says), /no judgement followed|has run/i);
   // A fresh folder has never run, and the sentence says what to check.
   const empty = fs.mkdtempSync(path.join(os.tmpdir(), "goal-verify-empty-"));
   const res2 = spawnSync(process.execPath, [cli, "verify", "--json"], {

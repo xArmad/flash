@@ -462,6 +462,7 @@ export function resolveGoal(conversationId) {
   }
   const active = rows.filter((r) => r.goal.status === "active");
   return (
+    active.find((r) => r.goal.boundConversationId === String(conversationId)) ||
     active.find((r) => r.goal.boundConversationId) ||
     active.find((r) => r.goal.global) ||
     active[0] ||
@@ -488,6 +489,36 @@ export function hookDeliveries(limit = 5) {
     }
   } catch { /* no log */ }
   return out.slice(-limit);
+}
+
+/**
+ * Whether hook delivery is proven: the hook has run AND at least one of those
+ * runs was followed by a judgement. Run-alone only proves Cursor called the
+ * script; a judgement proves the script reached a goal and the judge answered.
+ */
+export function deliveryProof(limit = 200) {
+  const file = path.join(goalDir(), "events.jsonl");
+  let invoked = [];
+  let judged = [];
+  try {
+    for (const line of fs.readFileSync(file, "utf8").trim().split(/\r?\n/)) {
+      try {
+        const e = JSON.parse(line);
+        if (e.type === "hook-invoked") invoked.push(e);
+        if (e.type === "judged" || e.type === "finished:completed" || e.type === "finished:impossible") judged.push(e);
+      } catch { /* skip */ }
+    }
+  } catch { /* no log */ }
+  const firstInvocation = invoked[0]?.at || "";
+  const firstJudgementAfterFirstInvocation = judged.find((j) => j.at >= firstInvocation)?.at || "";
+  return {
+    invoked: invoked.length,
+    judged: judged.length,
+    proven: Boolean(firstInvocation && firstJudgementAfterFirstInvocation),
+    firstInvocation,
+    firstJudgementAfterFirstInvocation,
+    last: invoked.slice(-limit),
+  };
 }
 
 /** Bind a goal to the conversation that first judged it (one goal per session). */
@@ -517,11 +548,15 @@ export function linkBoundGoal(conversationId) {
   for (const file of files) {
     let g;
     try { g = JSON.parse(fs.readFileSync(path.join(goalDir(), file), "utf8")); } catch { continue; }
-    // Only the placeholder the command writes (`set-any pending`) is adopted. Any
-    // real goal with an id of its own is left exactly where it is: adoption is
-    // for the command path, never for a goal that already names its chat.
+    // A goal is adopted by the conversation that owns it. Two accepted names:
+    //   - the `pending` placeholder the command writes (`set-any pending`), and
+    //   - a goal stored under a name the real id contains, because the command
+    //     cannot know the chat's internal id and often stores a workspace label.
+    // A goal already bound to a different conversation is never stolen.
     if (g.status !== "active" || !g.global || g.boundConversationId) continue;
-    if (!String(g.conversationId).startsWith("pending")) continue;
+    const stored = String(g.conversationId || "");
+    const matches = stored.startsWith("pending") || (stored.length > 0 && String(conversationId).includes(stored));
+    if (!matches) continue;
     const from = path.join(goalDir(), file);
     const to = goalFile(conversationId);
     const moved = { ...g, conversationId: String(conversationId), boundConversationId: String(conversationId) };
@@ -615,6 +650,7 @@ async function main(argv) {
   }
   if (verb === "verify") {
     const fired = hookDeliveries(5);
+    const proof = deliveryProof();
     const configured = (() => {
       try {
         const cfg = JSON.parse(fs.readFileSync(path.join(HERE, "..", ".cursor", "hooks.json"), "utf8"));
@@ -624,12 +660,18 @@ async function main(argv) {
     const res = {
       hookConfigured: configured,
       hookEverRan: fired.length > 0,
+      deliveryProven: proof.proven,
+      invocations: proof.invoked,
+      judgements: proof.judged,
+      firstInvocation: proof.firstInvocation,
       lastRuns: fired,
       says: !configured
         ? "the stop hook is not in .cursor/hooks.json"
         : fired.length === 0
           ? "the hook is configured but has never run: Cursor is not calling it on stop (trust the workspace, reload the window, and check the payload keys after a turn)"
-          : `the hook has run ${fired.length === 1 ? "once" : `${fired.length}+ times`}; last at ${fired[fired.length - 1].at}`,
+          : proof.proven
+            ? `delivery proven: ${proof.invoked} invocation(s), ${proof.judged} judgement(s)`
+            : `the hook ran ${fired.length === 1 ? "once" : `${fired.length}+ times`} but no judgement followed: check the goal binding and the judge`,
     };
     out(res);
     if (!json) {

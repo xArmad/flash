@@ -56,6 +56,35 @@ function readStdin() {
   }
 }
 
+/**
+ * The tail of a Cursor transcript file (JSONL). Cursor's stop payload points at
+ * a directory containing <conversation>.jsonl; the newest part is the turn that
+ * just ended, which is what the judge must read.
+ */
+export function transcriptTail(file, { bytes = 400000, lines = 120 } = {}) {
+  try {
+    const st = fs.statSync(file);
+    const start = Math.max(0, st.size - bytes);
+    const buf = Buffer.alloc(st.size - start);
+    const fd = fs.openSync(file, "r");
+    try { fs.readSync(fd, buf, 0, buf.length, start); } finally { fs.closeSync(fd); }
+    const rows = buf.toString("utf8").split(/\r?\n/).filter(Boolean).slice(-lines);
+    const out = [];
+    for (const row of rows) {
+      try {
+        const o = JSON.parse(row);
+        const role = o?.role || o?.type || "?";
+        const content = o?.content ?? o?.text ?? o?.message ?? "";
+        const text = typeof content === "string" ? content : JSON.stringify(content);
+        out.push(`[${role}] ${text}`.slice(0, 4000));
+      } catch { out.push(row.slice(0, 2000)); }
+    }
+    return out.join("\n").slice(0, 200000);
+  } catch {
+    return "";
+  }
+}
+
 /** Everything the turn surfaced, from whatever the hook gave us. */
 export function turnTextFrom(payload) {
   if (typeof payload === "string") return payload.slice(0, 200000);
@@ -66,7 +95,16 @@ export function turnTextFrom(payload) {
     if (Array.isArray(v) && v.length) return JSON.stringify(v).slice(0, 200000);
   }
   if (typeof p.transcript_path === "string") {
-    try { return fs.readFileSync(p.transcript_path, "utf8").slice(0, 200000); } catch { /* fall through */ }
+    const target = p.transcript_path;
+    try {
+      const st = fs.statSync(target);
+      if (st.isFile()) return transcriptTail(target);
+      // A directory: prefer the file named after the conversation, else newest.
+      const files = fs.readdirSync(target).filter((n) => n.endsWith(".jsonl"));
+      const named = files.find((n) => p.conversation_id && n.startsWith(p.conversation_id));
+      const pick = named || files.map((n) => ({ n, m: fs.statSync(path.join(target, n)).mtimeMs })).sort((a, b) => b.m - a.m)[0]?.n;
+      if (pick) return transcriptTail(path.join(target, pick));
+    } catch { /* fall through */ }
   }
   return "";
 }

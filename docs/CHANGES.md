@@ -1,5 +1,36 @@
 # Changes
 
+## 2026-12-07 - 213: delivery proven, and the judge caught the hand-back
+
+**Delivery is proven, from the hook's own log.** At 10:11:03 Cursor invoked the
+stop hook on the real conversation (payload keys include `conversation_id`,
+`session_id`, `status`, `transcript_path`), the goal was adopted from `pending`
+to that conversation, the judge ran twice, and the turn that followed was the
+hook's own `followup_message`. `goal.mjs verify` now prints
+`delivery proven: 2 invocation(s), 8 judgement(s)` — the condition's words,
+measured live.
+
+**Two real defects this exposed, fixed.**
+- The judge was ruling on a *summary* the agent wrote, not the turn. Cursor hands
+  the hook a `transcript_path` (a directory holding `<conversation>.jsonl`), so
+  the hook now reads the turn's tail from that file. `_proof_goal_transcript`
+  4/4, including "the real payload shape yields the turn text".
+- Adoption only accepted the `pending` placeholder, so a goal stored under a
+  workspace-style name was never bound and the judge kept ruling on the wrong
+  record. Adoption now also accepts a stored name the real id contains. Same
+  proof, one-time and never stealing a bound goal.
+
+**The judge, reading the real transcript, refused the previous turn**: "the agent
+ended the turn with a list of 'what's still genuinely open' items and a hand-back
+… the goal's own rules require continuing rather than stopping." That is the trap
+the owner named, detected by the mechanism rather than by the owner.
+
+**`verify` strengthened.** It now distinguishes "ran" from "delivery proven"
+(invoked *and* followed by a judgement) and says which one is missing.
+
+**Proof.** transcript 4/4, open-items 4/4, user-hooks 5/5, adoption 5/5, gaps
+7/7, wiring 7/7, replica 8/8, hook 6/6, loop 5/5, command 5/5, concurrency 4/4;
+offline suite 88/88; undefined names 0/35. Flash stayed on.
 ## 2026-12-07 - 212: the trap, and why the hook never fired
 
 **The failure the owner caught.** A turn ended with "what's still open" and a

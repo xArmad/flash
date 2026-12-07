@@ -67,7 +67,28 @@ async function pickGoal(ids) {
 
 let out = { followup_message: "" };
 try {
-  const picked = await pickGoal(conversationIds(payload));
-  if (picked) out = runOnce({ conversationId: picked.id, payload });
+  const ids = conversationIds(payload);
+  const runStart = payload && typeof payload === "object" && typeof payload["--start"] === "string" ? payload["--start"] : "";
+  const pick = runStart || "";
+  const conversationId = ids[0] || pick || "";
+
+  // The goal command cannot know this chat's internal id. On the first stop of a
+  // bound-start goal for a real conversation, persist that id so the goal is
+  // bound to this chat.
+  if (conversationId) {
+    try {
+      const { linkBoundGoal } = await import("./goal.mjs");
+      linkBoundGoal(conversationId);
+    } catch { /* a link never breaks a stop */ }
+  }
+
+  const picked = await pickGoal(conversationId ? [conversationId] : []);
+  if (picked) out = runOnce({ conversationId: picked.id, payload: { transcript: pick } });
+  else if (runStart) {
+    // First run: the goal starts with this turn as its directive.
+    const { startBound } = await import("./goal.mjs");
+    const created = startBound(runStart, { bound: conversationId });
+    out = { followup_message: created ? "" : "" };
+  }
 } catch { out = { followup_message: "" }; }
 process.stdout.write(`${JSON.stringify(out)}\n`);

@@ -32,6 +32,7 @@ export const RELEASE_ENTRIES = Object.freeze([
   "bridge/goal-ask.mjs",
   "bridge/goal-hook-entry.mjs",
   "bridge/goal-status.mjs",
+  "bridge/goal-native.mjs",
   "bridge/install.ps1",
   "bridge/pack-extension.mjs",
   "bridge/licenses/cursor-byok.txt",

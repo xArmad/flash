@@ -53,6 +53,8 @@ function human(goalOrSummary, now = Date.now()) {
   if (!g.condition) return head;
   const lines = [head, `  running for: ${mins} min`, `  checks: ${g.turnsEvaluated ?? 0}`];
   if (Number(g.tokensSpent) > 0) lines.push(`  judge tokens: ${g.tokensSpent}`);
+  if (Number(g.noProgressCount) > 1) lines.push(`  identical checks: ${g.noProgressCount} of ${STALL_LIMIT} before a pause`);
+  if (g.boundConversationId) lines.push(`  bound to: ${g.boundConversationId}`);
   if (g.lastReason) lines.push(`  last check: ${g.lastReason}`);
   return lines.join("\n");
 }
@@ -63,9 +65,15 @@ export const STATUSES = Object.freeze(["active", "completed", "impossible", "pau
 export const CLEAR_ALIASES = Object.freeze(["clear", "stop", "off", "reset", "none", "cancel"]);
 export const MAX_CONDITION = 4000;
 export const MAX_FAILED_EVALS = 3;
+/** Consecutive identical "not met" checks that pause a goal (0 disables). */
+export const STALL_LIMIT = Number(process.env.FLASH_GOAL_STALL_LIMIT ?? 3);
 
 export function goalDir() {
   return process.env.FLASH_GOAL_DIR || path.join(HERE, "state", "goals");
+}
+
+export function checkDir() {
+  return process.env.FLASH_GOAL_CHECKS_DIR || path.join(path.dirname(goalDir()), "goal-checks");
 }
 
 /** One goal per conversation; the conversation id keys the file. */
@@ -75,12 +83,19 @@ export function goalFile(conversationId) {
   return path.join(goalDir(), `${safe}.json`);
 }
 
-function ensureDir() { fs.mkdirSync(goalDir(), { recursive: true }); }
+function ensureDir() {
+  fs.mkdirSync(goalDir(), { recursive: true });
+  fs.mkdirSync(checkDir(), { recursive: true });
+}
 
 function event(type, detail) {
   try {
     ensureDir();
-    fs.appendFileSync(path.join(goalDir(), "events.jsonl"), `${JSON.stringify({ at: new Date().toISOString(), type, ...detail })}\n`, "utf8");
+    const file = path.join(goalDir(), "events.jsonl");
+    try {
+      if (fs.statSync(file).size > 1024 * 1024) fs.renameSync(file, `${file}.1`);
+    } catch { /* no file yet */ }
+    fs.appendFileSync(file, `${JSON.stringify({ at: new Date().toISOString(), type, ...detail })}\n`, "utf8");
   } catch { /* a record never breaks the goal */ }
 }
 
@@ -88,13 +103,65 @@ export function readGoal(conversationId) {
   try { return JSON.parse(fs.readFileSync(goalFile(conversationId), "utf8")); } catch { return null; }
 }
 
+/**
+ * Serialize read-modify-write across processes. The agent's command and the
+ * hook's judge can touch the same goal at once; without this, the later writer
+ * silently drops the earlier one's fields. A lock file with `wx` is the portable
+ * primitive: it either creates (acquired) or fails (someone holds it). Stale
+ * locks (older than 5s, e.g. a crashed process) are broken.
+ */
+function withLock(file, fn) {
+  const lock = `${file}.lock`;
+  const deadline = Date.now() + 1500;
+  for (;;) {
+    try {
+      fs.writeFileSync(lock, String(process.pid), { flag: "wx" });
+      try {
+        return fn();
+      } finally {
+        try { fs.rmSync(lock, { force: true }); } catch { /* gone */ }
+      }
+    } catch (e) {
+      if (e?.code !== "EEXIST") throw e;
+      try {
+        const age = Date.now() - fs.statSync(lock).mtimeMs;
+        if (age > 5000) { fs.rmSync(lock, { force: true }); continue; }
+      } catch { /* race: lock vanished, retry */ }
+      if (Date.now() > deadline) {
+        // Never hang a hook: proceed without the lock rather than fail the stop.
+        return fn();
+      }
+      const until = Date.now() + 25;
+      while (Date.now() < until) { /* tiny spin; hooks are short-lived */ }
+    }
+  }
+}
+
 function writeGoal(conversationId, goal) {
   ensureDir();
   const target = goalFile(conversationId);
-  const tmp = `${target}.new`;
-  fs.writeFileSync(tmp, `${JSON.stringify(goal, null, 2)}\n`, "utf8");
-  fs.renameSync(tmp, target);
-  return goal;
+  return withLock(target, () => {
+    const tmp = `${target}.${process.pid}.new`;
+    fs.writeFileSync(tmp, `${JSON.stringify(goal, null, 2)}\n`, "utf8");
+    fs.renameSync(tmp, target);
+    return goal;
+  });
+}
+
+/** Read-modify-write under the same lock as writeGoal. */
+function updateGoal(conversationId, mutate) {
+  const file = goalFile(conversationId);
+  return withLock(file, () => {
+    let goal;
+    try { goal = JSON.parse(fs.readFileSync(file, "utf8")); } catch { return null; }
+    const next = mutate(goal) ?? goal;
+    try {
+      const tmp = `${file}.${process.pid}.new`;
+      fs.writeFileSync(tmp, `${JSON.stringify(next, null, 2)}\n`, "utf8");
+      fs.renameSync(tmp, file);
+    } catch { /* the caller's in-memory copy is still returned */ }
+    return next;
+  });
 }
 
 export function parseGoalText(text) {
@@ -112,20 +179,27 @@ export function parseGoalText(text) {
   return { type: "set", condition: arg.slice(0, MAX_CONDITION) };
 }
 
-export function startGoal(conversationId, condition, { now = Date.now() } = {}) {
+export function startGoal(conversationId, condition, { now = Date.now(), global = false, bound = "" } = {}) {
   const text = String(condition ?? "").trim();
   if (!text) throw new Error("a goal needs a completion condition");
   const goal = {
     version: 1,
     conversationId: String(conversationId || "default"),
+    // The first real conversation whose stop judged this goal. With one chat open
+    // that is this chat. A goal is then bound to it, so a second chat cannot be
+    // driven by the same objective (Claude Code: one goal per session).
+    boundConversationId: bound ? String(bound) : "",
     condition: text.slice(0, MAX_CONDITION),
     status: "active",
-    global: Boolean(arguments[2]?.global) || process.env.FLASH_GOAL_GLOBAL === "1",
+    global: Boolean(global) || process.env.FLASH_GOAL_GLOBAL === "1",
     createdAt: now,
     startedAt: now,
     turnsEvaluated: 0,
     tokensSpent: 0,
     consecutiveFailures: 0,
+    lastNoProgressSignature: "",
+    noProgressCount: 0,
+    lastJudgedAt: null,
     lastReason: "",
     lastEvaluatedAt: null,
     completedAt: null,
@@ -137,37 +211,52 @@ export function startGoal(conversationId, condition, { now = Date.now() } = {}) 
 }
 
 export function pauseGoal(conversationId, reason = "paused by the user", { now = Date.now() } = {}) {
-  const goal = readGoal(conversationId);
+  const resolved = resolveGoal(conversationId);
+  const goal = resolved?.goal;
   if (!goal || goal.status !== "active") return null;
   goal.status = "paused";
   goal.pausedAt = now;
   goal.lastReason = reason;
-  writeGoal(conversationId, goal);
+  writeGoal(resolved.id, goal);
   event("pause", { conversationId: goal.conversationId, reason });
   return goal;
 }
 
 export function resumeGoal(conversationId, { now = Date.now() } = {}) {
-  const goal = readGoal(conversationId);
+  const resolved = resolveGoal(conversationId);
+  const goal = resolved?.goal;
   if (!goal || goal.status !== "paused") return null;
   goal.status = "active";
   goal.pausedAt = null;
   goal.consecutiveFailures = 0;
-  writeGoal(conversationId, goal);
+  // A resume is a fresh run: do not let the stall guard re-pause on the first
+  // identical check just because the previous run ended that way.
+  goal.lastNoProgressSignature = "";
+  goal.noProgressCount = 0;
+  writeGoal(resolved.id, goal);
   event("resume", { conversationId: goal.conversationId });
   return goal;
 }
 
 export function clearGoal(conversationId) {
-  const goal = readGoal(conversationId);
-  if (!goal) return null;
-  fs.rmSync(goalFile(conversationId), { force: true });
+  const resolved = resolveGoal(conversationId);
+  if (!resolved) return null;
+  const goal = resolved.goal;
+  const file = goalFile(resolved.id);
   event("clear", { conversationId: goal.conversationId, condition: goal.condition });
+  try { fs.rmSync(file, { force: true }); } catch { /* already gone */ }
+  try {
+    fs.rmSync(path.join(checkDir(), path.basename(file).replace(/\.json$/, "")), { recursive: true, force: true });
+  } catch { /* history is optional */ }
   return goal;
 }
 
 export function recordVerdict(conversationId, verdict, { now = Date.now() } = {}) {
-  const goal = readGoal(conversationId);
+  return updateGoal(conversationId, (goal) => applyVerdict(goal, verdict, now));
+}
+
+/** The pure "apply one verdict" step, run under the goal's lock. */
+function applyVerdict(goal, verdict, now) {
   if (!goal || goal.status !== "active") return goal;
   goal.turnsEvaluated += 1;
   goal.lastEvaluatedAt = now;
@@ -183,11 +272,48 @@ export function recordVerdict(conversationId, verdict, { now = Date.now() } = {}
     goal.completedReason = goal.lastReason;
   }
   goal.consecutiveFailures = 0;
-  writeGoal(conversationId, goal);
-  rememberCheck(conversationId, verdict, { now });
+  // Stall guard: if the same evidence keeps being judged "not met", the agent is
+  // not making progress toward the condition (or the goal is simply wrong). Pause
+  // after STALL_LIMIT repeats so a long goal neither spins nor burns tokens; the
+  // owner can resume with `goal.mjs resume`.
+  if (!verdict.met && !verdict.impossible) {
+    const signature = stallSignature(goal, verdict);
+    if (signature && signature === goal.lastNoProgressSignature) {
+      goal.noProgressCount = Number(goal.noProgressCount || 0) + 1;
+      if (goal.noProgressCount >= STALL_LIMIT) {
+        goal.status = "paused";
+        goal.pausedAt = now;
+        goal.lastReason = `no progress across ${goal.noProgressCount + 1} checks: ${goal.lastReason}`;
+        event("stall", { conversationId: goal.conversationId, reason: goal.lastReason });
+      }
+    } else {
+      goal.lastNoProgressSignature = signature;
+      // The first check that establishes a signature is the first repeat when the
+      // next one matches, so the count starts at 1 and the limit counts checks.
+      goal.noProgressCount = 1;
+    }
+  } else if (verdict.met || verdict.impossible) {
+    goal.lastNoProgressSignature = "";
+    goal.noProgressCount = 0;
+  }
+  // Append the check to the same in-memory goal, then write once: the old code
+  // wrote, then re-read the on-disk goal inside rememberCheck and wrote that
+  // copy back, which erased this update (completed -> active, checks lost).
+  const record = { at: new Date(now).toISOString(), met: Boolean(verdict?.met), impossible: Boolean(verdict?.impossible), reason: String(verdict?.reason ?? "").slice(0, 500) };
+  goal.checks = Array.isArray(goal.checks) ? goal.checks : [];
+  goal.checks.push(record);
+  if (goal.checks.length > 50) goal.checks = goal.checks.slice(-50);
+  // The caller (updateGoal) persists the file under the same lock that read it.
   event(goal.status === "active" ? "judged" : `finished:${goal.status}`, {
     conversationId: goal.conversationId, turns: goal.turnsEvaluated, reason: goal.lastReason,
   });
+  try {
+    ensureDir();
+    const dir = path.join(checkDir(), path.basename(goalFile(goal.conversationId)).replace(/\.json$/, ""));
+    fs.mkdirSync(dir, { recursive: true });
+    // Name by time + count + pid so concurrent writers never collide.
+    fs.writeFileSync(path.join(dir, `${now}-${goal.checks.length}-${process.pid}.json`), `${JSON.stringify(record)}\n`, "utf8");
+  } catch { /* best-effort */ }
   return goal;
 }
 
@@ -305,23 +431,128 @@ export function evidenceText(goal) {
   ].join("\n");
 }
 
+/**
+ * One goal per session, as in Claude Code: a global goal may be judged only by
+ * the conversation it is bound to (the first one whose stop reached it). A goal
+ * with no bind yet may be claimed by whichever conversation judges it first;
+ * judge() records that binding.
+ */
+export function mayDrive(goal, conversationId) {
+  if (!goal) return false;
+  if (!goal.boundConversationId) return true;
+  return goal.boundConversationId === String(conversationId);
+}
+
+/**
+ * Find the goal a command names. Exact id first; when that file does not exist
+ * (the command wrote `pending` and the hook renamed it to the chat's real id),
+ * fall back to the one active bound/global goal. This is what keeps
+ * `evidence pending …`, `status`, `pause`, `resume` and `clear` working after
+ * adoption, without the command ever needing to know the chat id.
+ */
+export function resolveGoal(conversationId) {
+  const direct = readGoal(conversationId);
+  if (direct) return { id: conversationId, goal: direct };
+  let files = [];
+  try { files = fs.readdirSync(goalDir()).filter((n) => n.endsWith(".json")); } catch { return null; }
+  const rows = [];
+  for (const file of files) {
+    try { rows.push({ id: path.basename(file, ".json"), goal: JSON.parse(fs.readFileSync(path.join(goalDir(), file), "utf8")) }); } catch { /* skip */ }
+  }
+  const active = rows.filter((r) => r.goal.status === "active");
+  return (
+    active.find((r) => r.goal.boundConversationId) ||
+    active.find((r) => r.goal.global) ||
+    active[0] ||
+    rows[0] ||
+    null
+  );
+}
+
+/** Bind a goal to the conversation that first judged it (one goal per session). */
+export function bindGoal(conversationId) {
+  const goal = readGoal(conversationId);
+  if (!goal) return null;
+  if (!goal.boundConversationId) {
+    goal.boundConversationId = String(conversationId);
+    writeGoal(conversationId, goal);
+    event("bind", { conversationId: goal.conversationId });
+  }
+  return goal;
+}
+
+/**
+ * A goal started by the command lives under a placeholder id because the
+ * command cannot know the chat's internal id. The first stop that carries a real
+ * conversation id and no goal of its own adopts it: the record moves to that id
+ * and the goal is bound to it. This is what makes `/goal` inside Cursor behave
+ * like a session goal instead of a loose global one.
+ */
+export function linkBoundGoal(conversationId) {
+  if (!conversationId) return null;
+  if (readGoal(conversationId)) return null; // that chat already has a goal
+  let files = [];
+  try { files = fs.readdirSync(goalDir()).filter((n) => n.endsWith(".json")); } catch { return null; }
+  for (const file of files) {
+    let g;
+    try { g = JSON.parse(fs.readFileSync(path.join(goalDir(), file), "utf8")); } catch { continue; }
+    // Only the placeholder the command writes (`set-any pending`) is adopted. Any
+    // real goal with an id of its own is left exactly where it is: adoption is
+    // for the command path, never for a goal that already names its chat.
+    if (g.status !== "active" || !g.global || g.boundConversationId) continue;
+    if (!String(g.conversationId).startsWith("pending")) continue;
+    const from = path.join(goalDir(), file);
+    const to = goalFile(conversationId);
+    const moved = { ...g, conversationId: String(conversationId), boundConversationId: String(conversationId) };
+    writeGoal(conversationId, moved);
+    try { fs.rmSync(from, { force: true }); } catch { /* both may be the same path */ }
+    event("bind", { conversationId: moved.conversationId, from: g.conversationId });
+    return moved;
+  }
+  return null;
+}
+
+/** Start a goal whose owner is not yet known (the command path). */
+export function startBound(condition, { bound = "", now = Date.now() } = {}) {
+  const id = bound || `pending-${createHash("sha256").update(String(condition)).digest("hex").slice(0, 12)}`;
+  return startGoal(id, condition, { global: true, bound, now });
+}
+
+/** A compact fingerprint of the evidence a not-met verdict was judged on. */
+export function stallSignature(goal, verdict) {
+  const checks = Array.isArray(goal?.checks) ? goal.checks : [];
+  const last = checks[checks.length - 1];
+  const body = JSON.stringify({ ev: String(goal?.evidence ?? "").length, reason: String(last?.reason ?? verdict?.reason ?? ""), ev_tail: String(goal?.evidence ?? "").slice(-400) });
+  return createHash("sha256").update(body).digest("hex").slice(0, 16);
+}
+
 /** Record one check's verdict on the goal (kept for evidence and for status). */
 export function rememberCheck(conversationId, verdict, { now = Date.now() } = {}) {
   const goal = readGoal(conversationId);
   if (!goal) return null;
+  const record = { at: new Date(now).toISOString(), met: Boolean(verdict?.met), impossible: Boolean(verdict?.impossible), reason: String(verdict?.reason ?? "").slice(0, 500) };
   goal.checks = Array.isArray(goal.checks) ? goal.checks : [];
-  goal.checks.push({ at: new Date(now).toISOString(), met: Boolean(verdict?.met), impossible: Boolean(verdict?.impossible), reason: String(verdict?.reason ?? "").slice(0, 500) });
+  goal.checks.push(record);
   if (goal.checks.length > 50) goal.checks = goal.checks.slice(-50);
+  // The folder holds every check even after the goal file trims to 50, so a
+  // multi-day goal keeps its full history.
+  try {
+    ensureDir();
+    const dir = path.join(checkDir(), path.basename(goalFile(conversationId)).replace(/\.json$/, ""));
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, `${now}-${goal.checks.length}.json`), `${JSON.stringify(record)}\n`, "utf8");
+  } catch { /* history is best-effort; the goal file always has the last 50 */ }
   writeGoal(conversationId, goal);
   return goal;
 }
 
 /** The agent's claim of done-ness, recorded through `goal.mjs evidence`. */
 export function recordEvidence(conversationId, text) {
-  const goal = readGoal(conversationId);
-  if (!goal) return null;
+  const resolved = resolveGoal(conversationId);
+  if (!resolved) return null;
+  const goal = resolved.goal;
   goal.evidence = String(text ?? "").slice(0, MAX_CONDITION * 2);
-  writeGoal(conversationId, goal);
+  writeGoal(resolved.id, goal);
   event("evidence", { conversationId: goal.conversationId, chars: goal.evidence.length });
   return goal;
 }
@@ -341,6 +572,27 @@ async function main(argv) {
   if (!verb || verb === "help" || (flags("--help") && !verb)) { out({ usage: usage() }, usage()); return; }
 
   function flags(name) { return argv.includes(name); }
+
+  if (verb === "native") {
+    const { nativeGoalAvailability } = await import("./goal-native.mjs");
+    const res = await nativeGoalAvailability();
+    out(res);
+    if (!json) {
+      process.stdout.write(`${res.goal ? "yes" : "no"} — ${res.why}\n`);
+      for (const [s, v] of Object.entries(res.surfaces)) {
+        process.stdout.write(v.ok ? `  ${s}: ${v.count} command(s), goal=${v.hasGoal}\n` : `  ${s}: unreachable (${v.status || v.error})\n`);
+      }
+    }
+    return;
+  }
+  if (verb === "stall") {
+    const s = goalSummary(conversationId);
+    if (!s.goal) { out(null, "No goal set."); return; }
+    const g = s.goal;
+    out(g, `Stall: ${g.noProgressCount || 0} identical "not met" checks in a row (limit ${STALL_LIMIT}).\n${g.status === "paused" ? `Goal paused: ${g.condition}\n` : ""}${g.lastReason ? `Last check: ${g.lastReason}` : ""}`);
+    return;
+  }
+
 
   if (verb === "list") {
     const fs = await import("node:fs");
@@ -366,7 +618,10 @@ async function main(argv) {
     try { if (!process.stdin.isTTY) raw = fs.readFileSync(0, "utf8"); } catch { /* none */ }
     let payload = {};
     try { payload = raw.trim() ? JSON.parse(raw) : {}; } catch { payload = raw; }
-    out(runOnce({ conversationId, payload }), JSON.stringify(runOnce({ conversationId, payload })));
+    // One runOnce per stop: calling it twice returns too late for Cursor, and the
+    // second call sees the goal already judged.
+    const result = runOnce({ conversationId, payload });
+    out(result, result.followup_message || "");
     return;
   }
 

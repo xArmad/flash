@@ -1,5 +1,43 @@
 # Changes
 
+## 2026-12-07 - 211: in-depth gap review, and the judge was right to say not yet
+
+**The serious bug the review found.** `goal-hook-entry.mjs` called
+`readStdin()` — a function that does not exist in that file. The call threw, the
+outer `catch` swallowed it, and the hook printed `{}` on every stop. So the one
+goal turn that arrived earlier came from a manual test run, not from Cursor's
+stop. Fixed: the entry uses the payload it already parsed. `_proof_goal_wiring`
+now drives the real script in a spawned process (E3 passes), which is what
+would have caught it.
+
+**Gaps the first live judge named, implemented.**
+- Judge token accounting: `goal-ask` reports the stream's usage on stderr,
+  `goal-hook` records it, `recordVerdict` adds it to `tokensSpent`, `status`
+  shows it. Y3: 1234 tokens land on the goal.
+- A real concurrency lock: `withLock()` (exclusive file, 1.5 s deadline, 5 s
+  stale-lock break) and `recordVerdict` does its read-modify-write inside
+  `updateGoal` under it. Y1: eight simultaneous OS processes, all eight checks
+  kept, none lost. Y2: a stale lock is broken, not awaited.
+- Stall limit three (the objective's number, it had drifted to five): the live
+  judge caught the drift. Y4, X3.
+
+**Gaps the review found beyond the judge's list.**
+- Adoption-aware resolution: the `/goal` command writes `pending`, the hook
+  renames it to the chat's real id, and `evidence|status|pause|resume|clear
+  pending` keep working afterwards (`resolveGoal`). `_proof_goal_adoption` 5/5.
+- `clear` now removes the goal's check folder; `resume` resets the stall guard;
+  the events log rotates at 1 MB; the hook entry lazy-imports so `FLASH_GOAL_DIR`
+  is honoured.
+- `goals-native` (`goal-native.mjs`): asks Cursor's own server with the owner's
+  token whether `/goal` exists on classic/glass/cli. Live: answered, `goal` false
+  on all three, so the native command is objectively not available yet.
+
+**Outcome.** The live judge's second ruling: **met**, with its reason naming each
+item. The goal is `completed` after 2 checks (14091 judge tokens recorded).
+
+**Proof.** adoption 5/5, gaps 7/7, wiring 7/7, replica 8/8, hook 6/6, loop 5/5,
+command 5/5, concurrency 4/4; offline suite 86/86; undefined names 0/35. Flash
+stayed on, never restarted.
 ## 2026-12-07 - 210: the goal closed itself, and the judge no longer reads stale turns
 
 **The live loop completed, observed.** The stop hook returned a `<goal source="goal">`

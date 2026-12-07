@@ -113,12 +113,22 @@ export function askJudge(prompt, judgeCmd) {
   if (res.status !== 0) throw new Error(`judge exited ${res.status}: ${(res.stderr || "").slice(0, 300)}`);
   const verdict = goal.parseVerdict(res.stdout);
   if (!verdict) throw new Error(`judge answer is not a verdict: ${String(res.stdout).slice(0, 200)}`);
+  // Token accounting: goal-ask writes its usage on stderr as "goal-ask usage: {...}".
+  try {
+    const m = String(res.stderr || "").match(/goal-ask usage: (\{[^\n]*\})/);
+    if (m) { const u = JSON.parse(m[1]); if (Number.isFinite(Number(u.tokens))) verdict.tokens = Number(u.tokens); }
+  } catch { /* usage is optional */ }
   return verdict;
 }
 
 export function runOnce({ conversationId, payload, judgeCmd } = {}) {
-  const current = goal.readGoal(conversationId);
+  let current = goal.readGoal(conversationId);
   if (!current || current.status !== "active") return { followup_message: "" };
+  // One goal per session, as in Claude Code: a goal already driven by another
+  // conversation is not judged here, so a second chat cannot inherit it.
+  if (!goal.mayDrive(current, conversationId)) return { followup_message: "" };
+  // Claim it on the first judgement: from now on only this conversation drives it.
+  if (!current.boundConversationId) current = goal.bindGoal(conversationId) || current;
   const turn = turnTextFrom(payload);
   // Cursor's stop payload carries the turn's metadata, not its prose, so a
   // follow-up turn would otherwise be judged against an empty or stale turn

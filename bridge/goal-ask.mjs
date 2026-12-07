@@ -89,7 +89,7 @@ export async function ask({ prompt, model = DEFAULT_MODEL, url = "" } = {}) {
       const text = await r.text();
       if (!r.ok) { errors.push(`${target}: HTTP ${r.status} ${text.slice(0, 160)}`); continue; }
       const answer = answerFromResponse(text);
-      if (answer.trim()) return { ok: true, url: target, answer };
+      if (answer.trim()) return { ok: true, url: target, answer, tokens: usageFromResponse(text) };
       errors.push(`${target}: empty answer`);
     } catch (error) {
       errors.push(`${target}: ${error?.cause?.code || error?.message}`);
@@ -128,10 +128,26 @@ export function answerFromResponse(text) {
   return out;
 }
 
+/** Total tokens reported by the stream, if any (input + output + cache). */
+export function usageFromResponse(text) {
+  const raw = String(text ?? "");
+  let total = 0;
+  for (const line of raw.split(/\r?\n/)) {
+    if (!line.startsWith("data:")) continue;
+    try {
+      const ev = JSON.parse(line.slice(5).trim());
+      const u = ev?.usage || ev?.message?.usage;
+      if (u) total = Math.max(total, Number(u.input_tokens || 0) + Number(u.output_tokens || 0) + Number(u.cache_creation_input_tokens || 0) + Number(u.cache_read_input_tokens || 0));
+    } catch { /* not JSON */ }
+  }
+  return total;
+}
+
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))) {
   const prompt = readStdin();
   if (!prompt.trim()) { process.stderr.write("goal-ask: empty prompt\n"); process.exit(2); }
   const result = await ask({ prompt, model: arg("--model", DEFAULT_MODEL), url: arg("--url", "") });
   if (!result.ok) { process.stderr.write(`goal-ask: ${result.error}\n`); process.exit(2); }
+  try { process.stderr.write(`goal-ask usage: ${JSON.stringify({ tokens: result.tokens || 0 })}\n`); } catch { /* optional */ }
   process.stdout.write(`${result.answer}\n`);
 }

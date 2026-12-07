@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "hooks": {
+    "stop": [
+      {
+        "type": "command",
+        "command": "node \"C:\\Users\\armad\\Documents\\reversecursor\\bridge\\goal-hook-entry.mjs\"",
+        "timeout": 180,
+        "loop_limit": 25
+      }
+    ]
+  }
+}

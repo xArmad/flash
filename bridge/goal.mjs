@@ -120,6 +120,7 @@ export function startGoal(conversationId, condition, { now = Date.now() } = {}) 
     conversationId: String(conversationId || "default"),
     condition: text.slice(0, MAX_CONDITION),
     status: "active",
+    global: Boolean(arguments[2]?.global) || process.env.FLASH_GOAL_GLOBAL === "1",
     createdAt: now,
     startedAt: now,
     turnsEvaluated: 0,
@@ -309,11 +310,22 @@ async function main(argv) {
 
   const conversationId = args[1] || process.env.FLASH_GOAL_CONVERSATION || "default";
 
-  if (verb === "set") {
-    const condition = args.slice(2).join(" ").trim();
+  if (verb === "set" || verb === "set-any") {
+    const wantGlobal = verb === "set-any" || args.includes("--global") || process.env.FLASH_GOAL_GLOBAL === "1";
+    const condition = args.slice(2).filter((a) => a !== "--global").join(" ").trim();
     if (!condition) { process.stdout.write("A goal needs a completion condition.\n"); process.exitCode = 64; return; }
-    const g = startGoal(conversationId, condition);
+    const g = startGoal(conversationId, condition, { global: wantGlobal });
     out(g, `${human(g)}\n\nWork toward it now; after this turn a judge checks it and sends you the next turn until it passes.`);
+    return;
+  }
+  if (verb === "followup") {
+    const fs = await import("node:fs");
+    const dir = goalDir();
+    let files = [];
+    try { files = fs.readdirSync(dir).filter((n) => n.endsWith(".json")); } catch { /* none */ }
+    const goals = files.map((n) => JSON.parse(fs.readFileSync(path.join(dir, n), "utf8")));
+    const g = goals.find((x) => x.conversationId === conversationId) || goals.find((x) => x.global && x.status === "active");
+    out(g ? followupFor(g) : "", g ? followupFor(g) : "No goal set.");
     return;
   }
   if (verb === "status") {

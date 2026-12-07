@@ -92,8 +92,21 @@ export function askJudge(prompt, judgeCmd) {
     res = spawnSync(cmd[0], cmd.slice(1), opts);
   } else if (cmd === "node") {
     res = spawnSync(process.execPath, [path.join(HERE, "goal-ask.mjs")], opts);
+  } else if (!/\s/.test(cmd.trim())) {
+    res = spawnSync(cmd, opts);
   } else {
-    res = spawnSync(cmd, { ...opts, shell: true });
+    // "exe arg arg", where exe may contain spaces. Find the longest prefix that
+    // is an existing file (so "C:\Program Files\nodejs\node.exe ..." splits at
+    // the real executable), then split the rest on whitespace.
+    const parts = cmd.trim().match(/"[^"]*"|\S+/g) || [];
+    let exe = "";
+    let rest = [];
+    for (let take = parts.length; take >= 1; take -= 1) {
+      const candidate = parts.slice(0, take).join(" ").replace(/^"|"$/g, "");
+      if (fs.existsSync(candidate)) { exe = candidate; rest = parts.slice(take).map((a) => a.replace(/^"|"$/g, "")); break; }
+    }
+    if (!exe) { exe = parts[0]?.replace(/^"|"$/g, "") || cmd; rest = parts.slice(1).map((a) => a.replace(/^"|"$/g, "")); }
+    res = spawnSync(exe, rest, opts);
   }
   if (res.error) throw new Error(`judge failed to start: ${res.error.message}`);
   if (res.status !== 0) throw new Error(`judge exited ${res.status}: ${(res.stderr || "").slice(0, 300)}`);

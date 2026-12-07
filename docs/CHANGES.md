@@ -1,5 +1,49 @@
 # Changes
 
+## 2026-12-07 - 208: the goal's Stop hook is wired, and a global goal judges this chat
+
+**What changed since 207.** Cursor runs command hooks from `.cursor/hooks.json`
+(read out of 3.33.23: `~/.cursor/hooks.json`, `<workspace>/.cursor/hooks.json`,
+and Claude's `settings.json`; steps include `stop`, each script `{type:"command",
+command, timeout, loop_limit}`). A stop hook may return `followup_message`,
+which becomes the next turn. So the last mile is wired:
+
+- `.cursor/hooks.json`: one `stop` hook -> `node bridge/goal-hook-entry.mjs`,
+  timeout 180 s, loop_limit 25 (a goal cannot spin forever).
+- `bridge/goal-hook-entry.mjs`: the tiny wrapper Cursor runs. It reads the
+  hook payload, finds the conversation's goal or an **active global** goal
+  (a finished or paused global goal never speaks into another chat), delegates
+  to `goal-hook.mjs` (judge -> record -> follow-up), and always prints one JSON
+  object. Exit code is always 0: a goal never breaks a chat.
+- `goal.mjs`: `set-any` and `--global` mark a goal the hook judges in any
+  conversation (for a chat whose id the command cannot know), and `followup`
+  prints the next turn without calling the judge.
+- `bridge/goal-status.mjs`: one line for the panel and the doctor
+  (`goal active for N min, K check(s) — <last reason>`).
+- Doctor: `goal-engine` reports whether the Stop hook is present.
+- The live goal on this machine is global and active, so this chat is judged on
+  every stop even from a different conversation id.
+
+**Two real bugs the proofs caught (both fixed).** A judge command string was run
+through a shell, so `C:\Program Files\nodejs\node.exe` split on the space; it
+now finds the longest existing-file prefix and spawns exe + args without a
+shell. And a *finished* global goal was still chosen for other chats because
+only its status was checked at read time; the entry now requires
+`status === "active"`.
+
+**Proof.** `_proof_goal_wiring.mjs` 6/6: the hooks file follows Cursor's rules,
+the configured script exists and parses, a realistic payload (conversation id +
+transcript) drives `{"followup_message": ...}` in a spawned process, no goal
+prints `{}`, a global goal is found from any id, and a finished goal prints
+nothing. Replica 8/8, hook 6/6, command 5/5; offline suite 83/83; undefined
+names 0/35; doctor: goal-command ok, goal-engine ok.
+
+**Known limit, stated.** Whether Cursor's local chat carries a `followup_message`
+back into the same conversation is the one thing Cursor controls. If it does, the
+next turn is automatic, like Claude Code. If it does not, `goal.mjs followup`
+prints the exact turn and the always-on rules keep the work going; the judge,
+the state, and the control verbs are unaffected either way. This is verified in
+Cursor on the first live stop after a window reload (the hook file is read then).
 ## 2026-12-07 - 207: /goal works, as an exact replica of Claude Code's
 
 **Request.** Owner: "/goal don't stop until I get either the real native cursor /goal or an exact replica of it's functionality and benefits. I can compromise if you get the same functionality as the native claude code /goal."

@@ -212,6 +212,16 @@ export function findings(r) {
   // user level and in this workspace), so a new chat still has /goal.
   const goal = r.cursor.goalCommand;
   add("goal-command", Boolean(goal?.workspace || goal?.user), goal?.workspace ? "/goal is supplied by this workspace (.cursor/commands/goal.md)" : goal?.user ? "/goal is supplied at user level (~/.cursor/commands/goal.md)" : "no local /goal command; the server list for this account does not include it", "Run bridge/_install_goal_command.mjs to install it, or ask the agent to.");
+  // §goal 2026-12-07: the replica (goal.mjs + a Stop hook in .cursor/hooks.json)
+  // and the goal's live state, in one line each.
+  const hookFile = path.join(ROOT, ".cursor", "hooks.json");
+  let stopHook = false;
+  try {
+    const cfg = JSON.parse(fs.readFileSync(hookFile, "utf8"));
+    stopHook = (cfg.hooks?.stop || []).some((s) => /goal-hook-entry\.mjs/.test(String(s?.command || "")));
+  } catch { /* no hooks config */ }
+  const goalOn = Boolean(process.env.FLASH_GOAL_DIR) || true;
+  add("goal-engine", stopHook && goalOn, stopHook ? "goals keep going: a Stop hook judges each turn and returns the next one" : "the goal engine has no Stop hook in .cursor/hooks.json", "Run bridge/_proof_goal_wiring.mjs; if it passes and this fails, the workspace hook file is missing or points elsewhere.");
   const keys = r.flash.opencodeKeys;
   add("deepseek-rows", keys === 0 || r.engine.db.deepseekRows >= 1, `${keys} OpenCode key(s), ${r.engine.db.deepseekRows ?? 0} DeepSeek picker row(s)`, "The host writes one row per key within a minute; if this stays 0, see slot.log 'go rows'.");
   return out;

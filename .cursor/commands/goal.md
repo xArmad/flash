@@ -31,9 +31,12 @@ sentence that Flash is not installed and change nothing.
    genuinely impossible, say why and run
    `node "<flash>/bridge/goal.mjs" clear pending`.
 5. The user may say `/goal status`, `/goal pause`, `/goal resume`,
-   `/goal clear`: run
-   `node "<flash>/bridge/goal.mjs" <status|pause|resume|clear> pending` and
-   report the sentence. If a control verb answers `No goal set` while more than
+   `/goal clear`, `/goal revert`: run
+   `node "<flash>/bridge/goal.mjs" <status|pause|resume|clear|revert> pending` and
+   report the sentence. `revert` brings back the goal this chat replaced last,
+   with its recorded evidence, so "use the older goal directions" can be honoured
+   without inventing a new condition; repeat it to walk further back. If a control
+   verb answers `No goal set` while more than
    one goal is live on the machine and no chat id is exported, it refused to guess
    rather than touch another chat's goal: run `/goal status` to read this chat's
    id, then repeat the verb with that id.

@@ -10,6 +10,7 @@
  *
  *   node bridge/goal.mjs set <conversation> <condition...>   start (replaces an old goal)
  *   node bridge/goal.mjs status <conversation>               the condition, elapsed, checks, last reason
+ *   node bridge/goal.mjs revert <conversation>               restore this chat's previous goal
  *   node bridge/goal.mjs pause  <conversation>
  *   node bridge/goal.mjs resume <conversation>
  *   node bridge/goal.mjs clear  <conversation>
@@ -32,6 +33,7 @@ function usage() {
     "goal.mjs — a completion condition the agent keeps working toward\n" +
     "  set <conversation> <condition...>   start or replace the goal\n" +
     "  status <conversation>               where it stands\n" +
+    "  revert <conversation>               restore this chat's previous goal (with its evidence)\n" +
     "  pause|resume|clear <conversation>   control it\n" +
     "  list                                every goal on this machine\n" +
     "  hook --conversation <id>            the Stop-hook half (Cursor calls it)\n" +
@@ -109,11 +111,30 @@ export function checkDir() {
   return process.env.FLASH_GOAL_CHECKS_DIR || path.join(path.dirname(goalDir()), "goal-checks");
 }
 
+/**
+ * Where a chat's replaced goals are kept. A second `/goal` in the same chat
+ * overwrites the live record; the one it overwrote is archived here first, newest
+ * last, so the owner can say "use the older goal directions" and get the old
+ * objective *and* its recorded proof back (`goal.mjs revert`). It is per chat, so
+ * a revert can never reach a different chat's history.
+ */
+export function archiveDir() {
+  return path.join(goalDir(), "archive");
+}
+
+/** How many replaced goals per chat stay recoverable (oldest pruned first). */
+export const ARCHIVE_LIMIT = Number(process.env.FLASH_GOAL_ARCHIVE_LIMIT ?? 5);
+
 /** One goal per conversation; the conversation id keys the file. */
 export function goalFile(conversationId) {
   const id = String(conversationId || "default");
   const safe = /^[A-Za-z0-9._-]{1,80}$/.test(id) ? id : createHash("sha256").update(id).digest("hex").slice(0, 32);
   return path.join(goalDir(), `${safe}.json`);
+}
+
+/** The archive folder for one chat (no chat id is ever read from another). */
+function archiveChatDir(conversationId) {
+  return path.join(archiveDir(), path.basename(goalFile(conversationId), ".json"));
 }
 
 function ensureDir() {
@@ -134,6 +155,84 @@ function event(type, detail) {
 
 export function readGoal(conversationId) {
   try { return JSON.parse(fs.readFileSync(goalFile(conversationId), "utf8")); } catch { return null; }
+}
+
+/** The goal that /goal would replace right now: exactly this chat's live record. */
+function liveGoalForSet(target) {
+  const direct = readGoal(target);
+  return direct ? { id: target, goal: direct } : null;
+}
+
+/**
+ * Keep one replaced goal for a chat. The whole record is stored (condition,
+ * evidence, checks, lastReason), not just its name: a restore that brought back
+ * the objective but not the evidence would have the judge weighing the new
+ * direction's proof against the old condition, which is exactly what the owner
+ * asked to avoid.
+ */
+function archiveGoal(conversationId, goal) {
+  try {
+    const dir = archiveChatDir(conversationId);
+    fs.mkdirSync(dir, { recursive: true });
+    const at = Date.now();
+    // Time first so the list sorts oldest -> newest; pid + random keeps two
+    // processes from colliding on the same millisecond.
+    const name = `${String(at).padStart(15, "0")}-${process.pid}-${Math.random().toString(36).slice(2, 8)}.json`;
+    fs.writeFileSync(path.join(dir, name), `${JSON.stringify({ archivedAt: at, goal }, null, 2)}\n`, "utf8");
+    pruneArchive(conversationId);
+    return true;
+  } catch {
+    // A failed archive must never block the new goal (the event log still names
+    // the replaced condition); it only costs the revert.
+    return false;
+  }
+}
+
+/** Keep the newest ARCHIVE_LIMIT replaced goals for a chat. */
+function pruneArchive(conversationId) {
+  if (!(ARCHIVE_LIMIT > 0)) return;
+  const dir = archiveChatDir(conversationId);
+  let names = [];
+  try { names = fs.readdirSync(dir).filter((n) => n.endsWith(".json")).sort(); } catch { return; }
+  for (const name of names.slice(0, Math.max(0, names.length - ARCHIVE_LIMIT))) {
+    try { fs.rmSync(path.join(dir, name), { force: true }); } catch { /* already gone */ }
+  }
+}
+
+/** Delete one archived entry by its file name, so a revert consumes it. */
+function dropArchived(conversationId, name) {
+  try { fs.rmSync(path.join(archiveChatDir(conversationId), name), { force: true }); } catch { /* already gone */ }
+}
+
+/** This chat's replaced goals, oldest first: [{ at, goal, name }]. Never another chat's. */
+export function archivedGoals(conversationId) {
+  const dir = archiveChatDir(conversationId);
+  let names = [];
+  try { names = fs.readdirSync(dir).filter((n) => n.endsWith(".json")).sort(); } catch { return []; }
+  const rows = [];
+  for (const name of names) {
+    try {
+      const row = JSON.parse(fs.readFileSync(path.join(dir, name), "utf8"));
+      if (row?.goal) rows.push({ at: Number(row.archivedAt || 0), goal: row.goal, name });
+    } catch { /* skip a half-written entry */ }
+  }
+  return rows;
+}
+
+/** Move a chat's archive aside when the chat's goal is replaced (it follows the goal). */
+function moveArchive(fromId, toId) {
+  const from = archiveChatDir(fromId);
+  const to = archiveChatDir(toId);
+  if (path.resolve(from) === path.resolve(to)) return;
+  try {
+    if (!fs.existsSync(from)) return;
+    fs.mkdirSync(to, { recursive: true });
+    for (const name of fs.readdirSync(from)) {
+      try { fs.renameSync(path.join(from, name), path.join(to, name)); } catch { /* leave what cannot move */ }
+    }
+    try { fs.rmSync(from, { recursive: true, force: true }); } catch { /* empty dir is harmless */ }
+    pruneArchive(toId);
+  } catch { /* a move never breaks the goal */ }
 }
 
 /**
@@ -208,6 +307,10 @@ export function parseGoalText(text) {
   if (words.length === 1 && word === "status") return { type: "status" };
   if (words.length === 1 && word === "pause") return { type: "pause" };
   if (words.length === 1 && word === "resume") return { type: "resume" };
+  // `revert` on its own restores this chat's previous goal. A sentence that only
+  // starts with the word ("revert the migration") is still a condition, exactly
+  // like "clear the build cache" is for `clear`.
+  if (words.length === 1 && word === "revert") return { type: "revert" };
   if (words.length === 1 && (word === "clear" || CLEAR_ALIASES.includes(word))) return { type: "clear" };
   return { type: "set", condition: arg.slice(0, MAX_CONDITION) };
 }
@@ -332,7 +435,79 @@ export function clearGoal(conversationId) {
   try {
     fs.rmSync(path.join(checkDir(), path.basename(file).replace(/\.json$/, "")), { recursive: true, force: true });
   } catch { /* history is optional */ }
+  // Clear is for good: drop the replaced goals too, so `revert` cannot bring one
+  // back after the owner has said clear.
+  try { fs.rmSync(archiveChatDir(resolved.id), { recursive: true, force: true }); } catch { /* nothing archived */ }
   return goal;
+}
+
+/**
+ * Restore the goal this chat replaced last, with its recorded evidence and
+ * checks, so the judge weighs the restored objective against its own proof.
+ *
+ * Each revert CONSUMES the archived entry, so the owner can type it again to walk
+ * further back through the chat's earlier directions ("use the older goal
+ * directions" a second time means the one before that, not a toggle forward). The
+ * direction being replaced is named in the revert event and the output, so it stays
+ * in the audit trail without being pushed back onto the stack it was popped from.
+ *
+ * It is strict about whose history it touches: only the chat named (an explicit
+ * id, or Cursor's exported one) is ever read. No chat, or nothing archived, is a
+ * no-op that says so - never a guess at another chat's goal.
+ */
+export function revertGoal(conversationId) {
+  const wanted = String(conversationId ?? "").trim();
+  const chat = String(process.env.CURSOR_CONVERSATION_ID || "").trim();
+  // A placeholder or a typed label cannot be trusted to find a history: Cursor's
+  // id must name it, or the caller must have passed the real chat id.
+  const target = isPlaceholderId(wanted) || !wanted ? (isChatId(chat) ? chat : "") : wanted;
+  if (!target) {
+    return { restored: null, superseded: null, says: "Nothing to revert: there is no previous goal for this chat." };
+  }
+  const archive = archivedGoals(target);
+  if (!archive.length) {
+    return { restored: null, superseded: null, says: "Nothing to revert: this chat has no previous goal." };
+  }
+  const last = archive[archive.length - 1];
+  const previous = last.goal;
+  const live = readGoal(target);
+
+  const restored = {
+    ...previous,
+    conversationId: target,
+    boundConversationId: target || previous.boundConversationId || "",
+    status: "active",
+    // A restore is a fresh run of the old objective: do not carry the abandoned
+    // direction's counters or verdict into it.
+    lastReason: "",
+    lastTurnKey: "",
+    skipReason: "",
+    lastNoProgressSignature: "",
+    noProgressCount: 0,
+    consecutiveFailures: 0,
+    pausedAt: null,
+    completedAt: null,
+    completedReason: "",
+    stoppedByUserAt: null,
+    stoppedReason: "",
+    revertedAt: Date.now(),
+    revertedFrom: live?.condition || "",
+  };
+  writeGoal(target, restored);
+  dropArchived(target, last.name);
+  event("revert", {
+    conversationId: target,
+    restored: restored.condition,
+    superseded: live?.condition || "",
+    from: live?.conversationId || "",
+  });
+  return {
+    restored,
+    superseded: live,
+    remaining: archive.length - 1,
+    says: `Restored this chat's previous goal: ${restored.condition}${live ? ` (replacing: ${live.condition})` : ""}`
+      + `${archive.length - 1 ? ` - ${archive.length - 1} more earlier goal(s); /goal revert again for the one before` : ""}`,
+  };
 }
 
 export function recordVerdict(conversationId, verdict, { now = Date.now(), turnKey = "" } = {}) {
@@ -705,6 +880,9 @@ export function linkBoundGoal(conversationId, workspace = "") {
     };
     writeGoal(conversationId, moved);
     try { fs.rmSync(from, { force: true }); } catch { /* both may be the same path */ }
+    // Any history the goal replaced before it was adopted belongs to this chat
+    // now, so `revert` still finds it after the adoption renames the record.
+    moveArchive(String(g.conversationId || ""), String(conversationId));
     event("bind", { conversationId: moved.conversationId, from: g.conversationId });
     return moved;
   }
@@ -864,6 +1042,14 @@ async function main(argv) {
     const wantGlobal = verb === "set-any" || args.includes("--global") || process.env.FLASH_GOAL_GLOBAL === "1";
     const condition = args.slice(2).filter((a) => a !== "--global").join(" ").trim();
     if (!condition) { process.stdout.write("A goal needs a completion condition.\n"); process.exitCode = 64; return; }
+    // A bare control word is the verb, not an objective. The command text above is
+    // free-form, so an agent following it for "/goal revert" would otherwise run
+    // `set-any pending revert` and start a goal literally called "revert" instead
+    // of restoring the previous one. Route it to the real verb and its one answer.
+    const bare = condition.toLowerCase();
+    if (!/\s/.test(condition) && (["status", "pause", "resume", "clear", "revert"].includes(bare) || CLEAR_ALIASES.includes(bare))) {
+      return main([bare, conversationId, ...(json ? ["--json"] : [])]);
+    }
     // A condition that is only a command name is a second slash command typed into
     // the goal line (e.g. "/goal /judge"). It is not a condition anyone can meet,
     // and it would be judged forever, so refuse it and say how to ask again.
@@ -886,21 +1072,35 @@ async function main(argv) {
       const taken = activeGoals().some((g) => isPlaceholderId(g.conversationId) && !g.boundConversationId);
       if (taken) target = `pending-${createHash("sha256").update(String(condition)).digest("hex").slice(0, 12)}`;
     }
+    // The command is run from a chat, and Cursor exports that chat's id to its
+    // shell. Before any adoption the goal is still a placeholder, so without this
+    // a second `/goal` in an already-adopted chat landed in a fresh `pending` slot
+    // and the OLD objective kept driving the chat - observed in the audit for this
+    // task. Prefer the exported chat so a re-aim actually replaces, and archives,
+    // this chat's goal.
+    if (isPlaceholderId(target) && !isChatId(target)) {
+      const here = String(process.env.CURSOR_CONVERSATION_ID || "").trim();
+      if (isChatId(here)) target = here;
+    }
     // One goal per chat, and only per chat. This guard used to refuse whenever ANY
     // goal was active anywhere on the machine, so a live goal in another chat (or
     // an orphaned `pending`) blocked a perfectly good new goal here - observed
     // live when three goals were running. A second `/goal` in the SAME chat
     // replaces that chat's goal, as `set` has always documented; the old record's
-    // condition and last check go to the event log first, so the history survives.
-    const existing = readGoal(target);
-    if (existing?.status === "active") {
+    // condition and last check go to the event log first, and the whole record is
+    // archived so `revert` can bring the old objective AND its proof back.
+    const existing = liveGoalForSet(target);
+    if (existing?.goal?.status === "active") {
       event("replace", {
-        conversationId: target,
-        condition: existing.condition,
-        turns: existing.turnsEvaluated,
-        lastReason: existing.lastReason,
+        conversationId: existing.id,
+        condition: existing.goal.condition,
+        turns: existing.goal.turnsEvaluated,
+        lastReason: existing.goal.lastReason,
       });
-      process.stdout.write(`Replacing this chat's goal: ${existing.condition}\n`);
+      const kept = archiveGoal(existing.id, existing.goal);
+      process.stdout.write(`Replacing this chat's goal: ${existing.goal.condition}${kept ? " (kept for /goal revert)" : ""}\n`);
+      // The record may sit under a placeholder while the chat is elsewhere.
+      target = existing.id;
     }
     const g = startGoal(target, condition, {
       global: wantGlobal,
@@ -941,6 +1141,13 @@ async function main(argv) {
   // when the caller typed `pending` (the hook renamed the record to the real id).
   if (verb === "pause") { const r = resolveGoal(conversationId); const g = r && pauseGoal(r.id); out(g, g ? `Goal paused: ${g.condition}` : "No goal set."); return; }
   if (verb === "resume") { const r = resolveGoal(conversationId); const g = r && resumeGoal(r.id); out(g, g ? `Goal resumed: ${g.condition}` : "Nothing to resume."); return; }
+  if (verb === "revert") {
+    // Acts on the chat a bare `pending`/`default` means (Cursor's exported id),
+    // or on an explicit chat id - never another chat's goal.
+    const res = revertGoal(conversationId);
+    out(res.restored ? { restored: res.restored, superseded: res.superseded || null, says: res.says } : null, res.says);
+    return;
+  }
   if (verb === "clear") { const r = resolveGoal(conversationId); const g = r && clearGoal(r.id); out(g, g ? `Goal cleared: ${g.condition}` : "No goal set."); return; }
 
   process.stdout.write(`unknown command: ${verb}\n\n${usage()}`);

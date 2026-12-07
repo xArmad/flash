@@ -51,12 +51,15 @@ chats never compete for one objective.
 
 ### What about an old goal's record — deleted or kept?
 
-- Replacing a goal in the same chat: the live record is overwritten, **but** the old
-  condition and last check are kept in the event log first (test **L2**).
+- Replacing a goal in the same chat: the live record is overwritten, **but** the whole
+  replaced record (condition, evidence, checks, last check) is archived first under
+  `bridge/state/goals/archive/<chat>/`, and its condition is also written to the event
+  log as a `replace` line. `goal.mjs revert` brings the archived goal back (section 5);
+  the archive keeps the last 5 (oldest pruned) — tests **L2**, **R1**, **R2**.
 - Two chats that both typed `/goal` before any turn ended: each gets its own slot;
   neither overwrites the other (test **L1b**).
-- Nothing is ever deleted except by `/goal clear`, which removes that one chat's
-  goal and its check history.
+- `/goal clear` is the one thing that deletes: it removes that chat's goal, its check
+  history **and** its archive, so a revert cannot resurrect a cleared goal (test **R7**).
 
 ### The bug we also fixed underneath this
 
@@ -167,11 +170,81 @@ each turn it is handed the tail of it.
 
 ---
 
+## 5. "I re-aimed the goal, then changed my mind — use the older goal directions"
+
+Two questions, and they have different answers. This is the section that keeps them
+apart, because conflating them is what made the answer confusing before.
+
+**1. Does the CHAT still have the old goal's context?** Yes. The chat's context is
+Cursor's own transcript for that conversation — every message, every tool call, the
+whole back-and-forth of both the old goal and the new one. The agent working in that
+chat can still read all of it, and the judge reads the newest finished turns from the
+same transcript (`transcript_path` → `turnTextFrom` → `transcriptTail`). So "the older
+goal directions" are *readable* in the chat: an agent can see what they were and act
+on them.
+
+**2. Does the GOAL have the old goal's context?** Not by itself — and this was the
+real gap. The goal is a small JSON record (`bridge/state/goals/<chat>.json`): one
+condition, one evidence blob, a list of checks. A second `/goal` in the same chat
+**replaces** that record. Before this change the replaced record was only *named* in
+`events.jsonl` (a `replace` line with the old condition and last check) — the old
+condition, the evidence the agent had recorded and the full check history were gone
+from anything the judge reads. So a restored goal could have had the old objective
+but the new direction's evidence, and the judge would weigh one direction's proof
+against the other direction's condition. That is the trap.
+
+**What happens if you literally type** `/goal use the older goal directions in the
+same chat`? It is **not** a control verb: `parseGoalText` sees an ordinary condition,
+so it becomes a *new* goal whose completion condition is that sentence — and it
+*replaces* the current one. The previous direction is now archived (below), so no
+harm is done, but the sentence itself is not "the old goal".
+
+**The fix — an explicit restore, not a guess.** Each replaced goal is kept whole, per
+chat, under `bridge/state/goals/archive/<chat>/` (the last 5 by default; the oldest
+are pruned). The whole record is kept — condition, `evidence`, `checks[]`,
+`lastReason` — not just the name, so a restore brings back the objective **and** its
+recorded proof. Then:
+
+```
+node bridge/goal.mjs revert pending          # this chat's previous goal, evidence and all
+node bridge/goal.mjs revert <chat-id>        # or an explicit chat id
+```
+
+A `revert` restores the objective and its recorded evidence/checks, makes it
+`active`, clears the abandoned direction's counters and last verdict, and writes a
+`revert` event naming what it **restored** and what it **superseded**. Each revert
+*consumes* one archived entry, so typing it again walks further back through that
+chat's earlier directions (it does not toggle forward). A revert only ever reads the
+chat it was given (an explicit id, or `CURSOR_CONVERSATION_ID`); with no chat, or
+nothing archived, it is a **no-op that says so** — it never guesses at another chat's
+goal. `/goal clear` drops the archive too, so a cleared goal cannot be resurrected.
+
+So the honest answer to the owner: **the chat kept the context; the goal system now
+keeps it too, and gives it back with `revert`**. Without typing `revert`, an ordinary
+sentence is just a new goal; the agent can still read the old directions from the
+transcript, but the judge would be scoring the new record. Proven by
+`bridge/_proof_goal_revert.mjs` (9/9): recovery after a replace, restore brings back
+condition *and* evidence, restore never crosses chats, no-previous is a clear no-op,
+the judge prompt after a restore carries the restored objective and evidence, the
+`revert` event names both goals, `clear` drops the archive, history follows a goal
+through adoption, and each revert walks back one goal.
+
+> A related bug this uncovered: through the real command path (`/goal …` →
+> `set-any pending`) a second `/goal` in an **already-adopted** chat did *not*
+> replace the goal. The command writes to `pending`, but the live goal lives under
+> the chat's real id, so the new goal became an orphan `pending` record and the OLD
+> objective kept driving the chat. `set` now prefers Cursor's exported
+> `CURSOR_CONVERSATION_ID` for a placeholder target, so a re-aim actually replaces
+> (and archives) this chat's goal.
+
+---
+
 ## Cheat sheet — what to do if…
 
 | You see | What it means | Do this |
 |---|---|---|
-| You typed `/goal …` and it says `Replacing this chat's goal: …` | You re-aimed the goal in the same chat; the old one was logged first. | Nothing. Carry on with the new objective. |
+| You typed `/goal …` and it says `Replacing this chat's goal: …` | You re-aimed the goal in the same chat; the old one was archived first. | Nothing, or `/goal revert` to bring the old one back. |
+| You changed your mind after re-aiming — "use the older goal directions" | The chat's transcript still has the old directions; the goal record now can too. | `/goal revert` restores this chat's previous objective **and** its recorded proof. Repeat to walk further back. |
 | You started a goal in another chat and it worked alongside the first | Correct — one goal per chat. | Nothing. |
 | A control verb says `No goal set` while several goals are live | It refused to guess which chat you meant rather than touch another chat's goal. | Run `/goal status` to see this chat's id, then repeat with that id, e.g. `goal.mjs resume <id>`. |
 | The goal went quiet after you reloaded **mid-turn** | The interrupted turn looked like a stop. | `node bridge/goal.mjs resume <your chat id>` (or `/goal resume`). It will tell you why it stopped. |
@@ -189,6 +262,20 @@ each turn it is handed the tail of it.
   - The "one goal at a time" guard in `set`/`set-any` is replaced by **one goal per
     chat**: a second `/goal` in the same chat replaces it (with a `replace` event
     logged first); another chat's goal never blocks a new one.
+  - **Section 5 (2026-12-07):** a replaced goal is archived whole (condition,
+    `evidence`, `checks[]`, `lastReason`) under `goalDir()/archive/<chat>/`, the last
+    `ARCHIVE_LIMIT` (5) per chat. New `revertGoal(conversationId)` + `goal.mjs revert`
+    restores the newest archived goal with its evidence/checks, consumes that archive
+    entry (repeat to walk further back), writes a `revert` event naming the restored
+    and superseded conditions, and is a no-op naming why when there is no previous
+    goal or no chat id. `clearGoal` drops the archive too; `linkBoundGoal` moves a
+    goal's archive with it when a placeholder is adopted. `set` now prefers Cursor's
+    exported `CURSOR_CONVERSATION_ID` for a placeholder target, so a second `/goal`
+    in an already-adopted chat actually replaces (and archives) its goal instead of
+    leaving an orphan `pending` record. `set`/`set-any` also dispatch a bare control
+    word (`revert`, `clear`, `pause`, …) to that verb, so the free-form command text
+    cannot turn `/goal revert` into a goal named "revert". `parseGoalText` adds
+    `revert`.
   - `resolveGoal` no longer falls through to "the first active goal". A placeholder
     (`pending`, `pending-<hash>`, `default`) means this chat's goal (via
     `CURSOR_CONVERSATION_ID`), else an unclaimed placeholder, else the machine's only
@@ -203,8 +290,11 @@ each turn it is handed the tail of it.
 - `bridge/_proof_goal_lifecycle.mjs` — new proof, 9/9, pinning all of the above.
 - `bridge/_proof_goal_interrupt.mjs` — the P7 assertion now pins the **replacement**
   behaviour (it used to pin the refusal that was the bug).
+- `bridge/_proof_goal_revert.mjs` — new proof, 9/9, pinning section 5 (section 5 has
+  the list). Red before green shown against `git show HEAD:bridge/goal.mjs` (1/9).
 - `.cursor/commands/goal.md` + `bridge/_install_goal_command.mjs` — the command text
-  explains that a bare `pending` acts on this chat's goal via the exported id.
+  explains that a bare `pending` acts on this chat's goal via the exported id, and
+  documents `/goal revert`.
 
 Proof of the fixes (red before green): the probes are in the audit transcript; the
 green results are the new proof **9/9**, the offline suite **97/97**, and the

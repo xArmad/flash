@@ -1,5 +1,40 @@
 # Changes
 
+## 2026-12-07 - 218: `/goal` — an older direction can be restored, evidence and all
+
+The owner re-aimed a goal in the same chat, changed their mind, and asked "use the
+older goal directions". Two questions: does the **chat** still know the old goal
+(yes — Cursor's transcript, unchanged), and does the **goal** (no — the replaced
+record was only named in `events.jsonl`; its evidence and checks were lost to the
+judge). The literal sentence is not a control verb: it becomes a new condition and
+replaces the current goal.
+
+**Fix (small, explicit).** A replaced goal is now archived **whole** (condition,
+`evidence`, `checks[]`, `lastReason`) per chat under `goalDir()/archive/<chat>/`, the
+last 5 kept. New `revertGoal` + `node bridge/goal.mjs revert [chat]` restores the
+newest archived goal with its recorded proof, consumes that entry (a second revert
+walks further back, never forward), and writes a `revert` event naming the restored
+and superseded conditions. It only ever reads the chat it is given (explicit id or
+`CURSOR_CONVERSATION_ID`); with no previous goal it is a no-op that says so.
+`clear` drops the archive so a cleared goal cannot come back; `linkBoundGoal` moves
+the archive with an adopted goal; `parseGoalText` adds `revert` (a sentence like
+"revert the migration" is still a condition).
+
+**Bug found underneath.** Through the real command path a second `/goal` in an
+already-adopted chat did **not** replace the goal: the command wrote `pending` while
+the live goal sat under the chat's real id, so the new goal became an orphan and the
+OLD objective kept driving the chat (reproduced in the audit). `set` now prefers
+Cursor's exported `CURSOR_CONVERSATION_ID` for a placeholder target, so a re-aim
+replaces and archives the chat's goal.
+
+**Proof.** `_proof_goal_revert.mjs` 9/9 (new): recoverable after replace; restore
+brings back condition AND evidence; never crosses chats; no-previous is a clear
+no-op; the judge prompt after restore carries the restored objective and evidence and
+not the abandoned direction; the `revert` event names both; `clear` drops the archive;
+history follows adoption; each revert walks back one goal. Red before green against
+`git show HEAD:bridge/goal.mjs` (1/9). Offline suite green; undefined names 0.
+`docs/GOAL-LIFECYCLE.md` section 5 answers both questions in plain language.
+
 ## 2026-12-07 - 217: `/goal` lifecycle - one goal per chat, safe reloads and restarts
 
 The owner asked four lifecycle questions (new goal while one runs, window reload,

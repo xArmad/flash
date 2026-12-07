@@ -107,12 +107,14 @@ check("E4 no goal at all prints nothing", () => {
   assert.equal(out.followup_message, "");
 });
 
-check("E5 a global goal is found from any conversation", () => {
-  goal.startGoal("conv-elsewhere", "a global condition", { global: true });
+check("E5 a goal in another chat is never injected into this one", () => {
+  // This used to assert the opposite - that a "global" goal is found from any
+  // conversation. That behaviour was the bug the owner hit: a goal in chat A
+  // pushed its continue-prompt into chat B. The boundary is now the contract.
+  goal.startGoal("conv-elsewhere", "a condition in another chat", { global: true });
+  goal.bindGoal("conv-elsewhere");
   const out = runHook({ conversation_id: "conv-unknown", transcript: "some turn" }, fakeJudge('{"met": false, "reason": "not yet"}'));
-  assert.match(out.followup_message, /a global condition/);
-  // A global goal is deliberately judged in any chat while it is active, so
-  // remove it here or it (correctly) answers the next check's other chat.
+  assert.equal(out.followup_message, "", `it leaked into the wrong chat: ${out.followup_message.slice(0, 120)}`);
   goal.clearGoal("conv-elsewhere");
 });
 

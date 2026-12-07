@@ -42,25 +42,22 @@ function conversationIds(p) {
   return ids;
 }
 
-/** The goal to judge: the conversation's own, else the global fallback. */
+/**
+ * The goal this conversation may judge.
+ *
+ * It is ONLY a goal stored under this conversation's own id, and it must be
+ * bound to this conversation (or still unbound, which `runOnce` claims). There is
+ * deliberately no "any other global goal" fallback: that fallback is what let a
+ * goal in one chat inject its continue-prompt into a different chat.
+ */
 async function pickGoal(ids) {
   const { readGoal } = await import("./goal.mjs");
-  const { goalDir } = await import("./goal.mjs");
   for (const id of ids) {
     const g = readGoal(id);
-    if (g && g.status === "active") return { id, goal: g };
-  }
-  const fs = await import("node:fs");
-  const path = await import("node:path");
-  let files = [];
-  try { files = fs.readdirSync(goalDir()).filter((n) => n.endsWith(".json")); } catch { return null; }
-  for (const file of files) {
-    try {
-      const g = JSON.parse(fs.readFileSync(path.join(goalDir(), file), "utf8"));
-      // Only an ACTIVE global goal may stand in for another conversation; a
-      // finished or paused one must never speak into a later chat.
-      if (g.status === "active" && g.global) return { id: g.conversationId, goal: g };
-    } catch { /* next */ }
+    if (!g || g.status !== "active") continue;
+    // A goal bound to a different conversation never speaks into this one.
+    if (g.boundConversationId && String(g.boundConversationId) !== String(id)) continue;
+    return { id, goal: g };
   }
   return null;
 }

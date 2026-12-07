@@ -546,20 +546,25 @@ export function linkBoundGoal(conversationId) {
   if (readGoal(conversationId)) return null; // that chat already has a goal
   let files = [];
   try { files = fs.readdirSync(goalDir()).filter((n) => n.endsWith(".json")); } catch { return null; }
+  // Two passes, because a mis-addressed `pending` goal must never steal a chat
+  // that has one of its OWN unclaimed goals waiting:
+  //   1. a goal whose stored name the real id actually contains;
+  //   2. the `pending` placeholder - the one goal of it, oldest first, so a second
+  //      `/goal` cannot land in this chat just because the first is unbound.
+  const unclaimed = [];
   for (const file of files) {
     let g;
     try { g = JSON.parse(fs.readFileSync(path.join(goalDir(), file), "utf8")); } catch { continue; }
-    // A goal is adopted by the conversation that owns it. Two accepted names:
-    //   - the `pending` placeholder the command writes (`set-any pending`), and
-    //   - a goal stored under a name the real id contains, because the command
-    //     cannot know the chat's internal id and often stores a workspace label.
-    // A goal already bound to a different conversation is never stolen.
     if (g.status !== "active" || !g.global || g.boundConversationId) continue;
-    const stored = String(g.conversationId || "");
-    const matches = stored.startsWith("pending") || (stored.length > 0 && String(conversationId).includes(stored));
-    if (!matches) continue;
+    unclaimed.push({ file, goal: g });
+  }
+  const stored = (g) => String(g.conversationId || "");
+  const candidates = [
+    ...unclaimed.filter((r) => stored(r.goal).length > 0 && String(conversationId).includes(stored(r.goal))),
+    ...unclaimed.filter((r) => stored(r.goal).startsWith("pending")).sort((a, b) => Number(a.goal.createdAt || 0) - Number(b.goal.createdAt || 0)),
+  ];
+  for (const { file, goal: g } of candidates) {
     const from = path.join(goalDir(), file);
-    const to = goalFile(conversationId);
     const moved = { ...g, conversationId: String(conversationId), boundConversationId: String(conversationId) };
     writeGoal(conversationId, moved);
     try { fs.rmSync(from, { force: true }); } catch { /* both may be the same path */ }

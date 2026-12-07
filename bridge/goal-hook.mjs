@@ -57,32 +57,78 @@ function readStdin() {
 }
 
 /**
- * The tail of a Cursor transcript file (JSONL). Cursor's stop payload points at
- * a directory containing <conversation>.jsonl; the newest part is the turn that
- * just ended, which is what the judge must read.
+ * The readable text of one transcript record. Cursor's rows are
+ * `{role, message: {content: [{type:"text", text} | {type:"tool_use",…} |
+ * {type:"tool_result",…}]}}`; older rows put `content` at the top level. Read
+ * both, keep tool calls and their results short but present, and drop noise.
  */
-export function transcriptTail(file, { bytes = 400000, lines = 120 } = {}) {
+export function recordText(o) {
+  if (!o || typeof o !== "object") return "";
+  if (o.type === "turn_ended") return "";
+  const role = o.role || o.type || "?";
+  const blocks = o?.message?.content ?? o?.content ?? o?.text ?? "";
+  const parts = [];
+  if (typeof blocks === "string") parts.push(blocks);
+  else if (Array.isArray(blocks)) {
+    for (const b of blocks) {
+      if (!b || typeof b !== "object") { if (typeof b === "string") parts.push(b); continue; }
+      if (b.type === "text" && b.text) parts.push(String(b.text));
+      else if (b.type === "tool_use") parts.push(`[tool ${b.name || "?"} ${JSON.stringify(b.input ?? {}).slice(0, 400)}]`);
+      else if (b.type === "tool_result") {
+        const r = b.content ?? b.result ?? "";
+        parts.push(`[tool result ${String(typeof r === "string" ? r : JSON.stringify(r)).slice(0, 600)}]`);
+      } else if (b.type === "thinking" && b.thinking) parts.push(String(b.thinking).slice(0, 800));
+    }
+  }
+  return parts.join("\n").trim();
+}
+
+/** The last N turns, oldest first, as readable text (the judge's input). */
+export function turnsFromTranscript(file, { bytes = 400000, turns = 2 } = {}) {
   try {
     const st = fs.statSync(file);
     const start = Math.max(0, st.size - bytes);
     const buf = Buffer.alloc(st.size - start);
     const fd = fs.openSync(file, "r");
     try { fs.readSync(fd, buf, 0, buf.length, start); } finally { fs.closeSync(fd); }
-    const rows = buf.toString("utf8").split(/\r?\n/).filter(Boolean).slice(-lines);
-    const out = [];
+    const rows = buf.toString("utf8").split(/\r?\n/).filter(Boolean);
+    // Split into turns at turn_ended markers; keep the newest `turns` complete
+    // turns. A turn is "complete" once its turn_ended row is present.
+    const groups = [];
+    let current = [];
     for (const row of rows) {
-      try {
-        const o = JSON.parse(row);
-        const role = o?.role || o?.type || "?";
-        const content = o?.content ?? o?.text ?? o?.message ?? "";
-        const text = typeof content === "string" ? content : JSON.stringify(content);
-        out.push(`[${role}] ${text}`.slice(0, 4000));
-      } catch { out.push(row.slice(0, 2000)); }
+      let o;
+      try { o = JSON.parse(row); } catch { current.push({ role: "raw", text: row.slice(0, 1500) }); continue; }
+      if (o.type === "turn_ended") {
+        groups.push({ rows: current, status: o.status || "" });
+        current = [];
+      } else {
+        current.push(o);
+      }
     }
-    return out.join("\n").slice(0, 200000);
+    if (current.length) groups.push({ rows: current, status: "open" });
+    // A turn that has not ended yet (the user's new prompt, or the turn this very
+    // hook is judging) carries no finished assistant work. Judging it is what made
+    // the judge say "no evidence" while the previous turn had just finished. Keep
+    // complete turns first; append an open turn only when nothing else exists.
+    const complete = groups.filter((g) => g.status !== "open");
+    const picked = complete.length ? complete.slice(-Math.max(1, turns)) : groups.slice(-1);
+    return picked.map((g) => {
+      const body = g.rows.map(recordText).filter(Boolean).join("\n");
+      return `=== turn (${g.status}) ===\n${body}`;
+    }).join("\n\n").slice(0, 200000);
   } catch {
     return "";
   }
+}
+
+/**
+ * The tail of a Cursor transcript file (JSONL). Cursor's stop payload points at
+ * a directory containing <conversation>.jsonl; the newest part is the turn that
+ * just ended, which is what the judge must read.
+ */
+export function transcriptTail(file, options = {}) {
+  return turnsFromTranscript(file, options);
 }
 
 /** Everything the turn surfaced, from whatever the hook gave us. */

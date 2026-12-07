@@ -49,7 +49,9 @@ check("T1 the real payload shape yields the turn text", () => {
   const text = h.turnTextFrom({ conversation_id: conv, transcript_path: dir });
   assert.match(text, /87\/87 passed/, `got: ${text.slice(0, 200)}`);
   assert.match(text, /What's still open: the reload/, "the tail was not read");
-  assert.match(text, /\[assistant\]/, "roles are not preserved");
+  // The reader groups rows into turns; assistant text is present, labelled by the
+  // turn header. A fixture with no turn_ended row is a single (open) turn.
+  assert.match(text, /=== turn \((success|open)\) ===/, "the turn boundary is missing");
 });
 
 check("T2 a goal whose stored name the real id contains is adopted", () => {

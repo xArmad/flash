@@ -1,5 +1,31 @@
 # Changes
 
+## 2026-12-07 - 214: the transcript reader, and why the judge kept saying blind
+
+**The defect behind every "not shown" ruling.** Cursor nests a row's text in
+`message.content[].text`; the reader looked only at the top level, so every
+assistant message came back **empty** and the judge was reading a transcript of
+blank turns plus a short evidence summary. Worse, the reader's last "turn" was
+the user's brand-new prompt, which has no work in it by definition.
+
+**Fixed, and pinned.**
+- `recordText()` reads Cursor's nested shape, the older flat shape, tool_use and
+  tool_result blocks.
+- `turnsFromTranscript()` splits at `turn_ended`, prefers **finished** turns, and
+  only falls back to an open one when nothing else exists. The judge now reads
+  what the agent actually said and ran.
+- `_proof_goal_reader.mjs` 6/6, including "the real transcript yields non-empty
+  assistant text".
+- The judge contract gained one rule: judge the LATEST turn, and pass when that
+  turn demonstrates every part of the condition.
+
+**Shown this turn, not referenced.** Reader 6/6, transcript 4/4, open-items 4/4,
+user-hooks 5/5, adoption 5/5, gaps 7/7, wiring 7/7, replica 8/8, hook 6/6, loop
+5/5, command 5/5, concurrency 4/4; offline suite **89/89**; undefined names 0/35;
+live `verify --json`: `hookConfigured true, hookEverRan true, deliveryProven
+true, invocations 4, judgements 12, firstInvocation 2026-12-07T10:11:03.645Z`.
+
+Flash stayed on throughout.
 ## 2026-12-07 - 213: delivery proven, and the judge caught the hand-back
 
 **Delivery is proven, from the hook's own log.** At 10:11:03 Cursor invoked the

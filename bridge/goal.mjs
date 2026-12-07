@@ -360,6 +360,7 @@ export function evaluatorPrompt(goal, turnText) {
     '- met=true only when the evidence shows the condition holds now.',
     '- impossible=true only when the evidence shows the condition cannot be met (a hard blocker), not merely "not yet".',
     '- If the evidence shows the agent stopped while work it itself lists as unfinished remains (words like "still open", "remaining", "not done yet", "what is left", "tell me to continue", "let me know"), met=false unless the condition is visibly satisfied.',
+    "- Judge the LATEST turn in what you are shown. If it demonstrates that every part of the condition now holds (commands and their output, log lines, file names), met=true; do not withhold a pass because earlier turns in the transcript were still in progress.",
     "",
     `CONDITION:\n${goal.condition}`,
     "",

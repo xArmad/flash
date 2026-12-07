@@ -39,11 +39,13 @@ check("S1 .cursor/commands/goal.md is a command Cursor loads and takes arguments
   if (!/^---[\s\S]*?name:\s*goal/m.test(text)) throw new Error("frontmatter has no name: goal");
 });
 
-check("S2 the command expands to a /goal <objective> message", () => {
+check("S2 the command carries the condition, stores it, and does not rely on the server's goal", () => {
   const text = fs.readFileSync(CMD, "utf8");
   const body = text.replace(/^---[\s\S]*?---\s*/, "");
-  const expanded = body.replace("$ARGUMENTS", "every test in tests/ passes 3 runs in a row").trim();
-  if (expanded !== "/goal every test in tests/ passes 3 runs in a row") throw new Error(`expanded to ${JSON.stringify(expanded)}`);
+  const expanded = body.replaceAll("$ARGUMENTS", "every test in tests/ passes 3 runs in a row");
+  if (!expanded.includes("every test in tests/ passes 3 runs in a row")) throw new Error("the condition does not reach the message");
+  if (!/goal\.mjs set/.test(expanded)) throw new Error("the command does not store the goal (goal.mjs set)");
+  if (/^\/goal \$ARGUMENTS$/m.test(body.trim())) throw new Error("a bare /goal passthrough would be refused by the server");
 });
 
 check("S3 the local agent recognises /goal and its control words", () => {

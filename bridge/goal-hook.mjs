@@ -1,0 +1,135 @@
+#!/usr/bin/env node
+/**
+ * The goal's judge — the Stop-hook half of the `/goal` replica.
+ *
+ * Claude Code's `/goal` is, in its own words, "a Stop hook plus a separate
+ * evaluator": after each turn a model judges the condition, and if it is not
+ * met the session starts another turn instead of returning control. Cursor has
+ * the same two halves: a `stop` hook runs with the conversation and the turn's
+ * status, and its answer carries `followup_message`, which starts the next turn
+ * (read out of cursor-agent-exec 3.33.23: `case"stop" … followupMessage`).
+ *
+ * This script is the hook. Cursor invokes it (directly or through the local
+ * goal command); it:
+ *   1. reads the active goal for the conversation and exits quietly when none
+ *      is active or when it is paused,
+ *   2. collects what the turn surfaced (hook payload first, the CLI's own
+ *      transcript when one is read),
+ *   3. asks the judge model for a strict JSON verdict (goal.mjs evaluator
+ *      contract; the judge never calls tools),
+ *   4. records the verdict, then prints either nothing (goal finished) or the
+ *      follow-up turn so Cursor keeps going.
+ *
+ * Judge: FLASH_GOAL_JUDGE is a command that receives the prompt on stdin and
+ * prints the answer on stdout. Default: `node bridge/goal-ask.mjs --model
+ * claude-haiku-5-5`, which goes through the same Flash endpoints a chat uses,
+ * so the judge is a different, cheap model from the one doing the work — exactly
+ * Claude Code's "fresh model decides", not the worker grading itself.
+ *
+ * Input (stdin): the hook payload Cursor passes, or any JSON/plain text. Common
+ * keys understood: conversation_id, conversationId, status, and the transcript
+ * in `transcript`, `transcript_path`, `messages` or `text`.
+ *   node bridge/goal-hook.mjs --conversation <id> --text "..."     (manual/test)
+ *
+ * Output: `{"followup_message":"..."}` on stdout when a turn should follow,
+ * `{}` otherwise (also on every error, so a goal never breaks a chat).
+ */
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import * as goal from "./goal.mjs";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+
+function arg(name, fallback = "") {
+  const i = process.argv.indexOf(name);
+  return i >= 0 && process.argv[i + 1] ? process.argv[i + 1] : fallback;
+}
+
+function readStdin() {
+  try {
+    if (process.stdin.isTTY) return "";
+    return fs.readFileSync(0, "utf8");
+  } catch {
+    return "";
+  }
+}
+
+/** Everything the turn surfaced, from whatever the hook gave us. */
+export function turnTextFrom(payload) {
+  if (typeof payload === "string") return payload.slice(0, 200000);
+  const p = payload || {};
+  for (const key of ["transcript", "messages", "text", "response", "final_message"]) {
+    const v = p[key];
+    if (typeof v === "string" && v.trim()) return v.slice(0, 200000);
+    if (Array.isArray(v) && v.length) return JSON.stringify(v).slice(0, 200000);
+  }
+  if (typeof p.transcript_path === "string") {
+    try { return fs.readFileSync(p.transcript_path, "utf8").slice(0, 200000); } catch { /* fall through */ }
+  }
+  return "";
+}
+
+function parsePayload(raw) {
+  const text = String(raw || "").trim();
+  if (!text) return {};
+  try { return JSON.parse(text); } catch { return text; }
+}
+
+/**
+ * Ask the judge. `judgeCmd` may be an argv array ([exe, ...args]), the word
+ * "node" (our goal-ask through Flash), or a custom command string (our own
+ * config, so a shell is acceptable there — never user text). Returns
+ * {met, impossible, reason} or throws.
+ */
+export function askJudge(prompt, judgeCmd) {
+  const cmd = judgeCmd ?? process.env.FLASH_GOAL_JUDGE ?? "";
+  if (!cmd) throw new Error("no judge configured (FLASH_GOAL_JUDGE)");
+  const opts = { input: prompt, encoding: "utf8", timeout: Number(process.env.FLASH_GOAL_JUDGE_TIMEOUT_MS) || 120000, windowsHide: true };
+  let res;
+  if (Array.isArray(cmd)) {
+    res = spawnSync(cmd[0], cmd.slice(1), opts);
+  } else if (cmd === "node") {
+    res = spawnSync(process.execPath, [path.join(HERE, "goal-ask.mjs")], opts);
+  } else {
+    res = spawnSync(cmd, { ...opts, shell: true });
+  }
+  if (res.error) throw new Error(`judge failed to start: ${res.error.message}`);
+  if (res.status !== 0) throw new Error(`judge exited ${res.status}: ${(res.stderr || "").slice(0, 300)}`);
+  const verdict = goal.parseVerdict(res.stdout);
+  if (!verdict) throw new Error(`judge answer is not a verdict: ${String(res.stdout).slice(0, 200)}`);
+  return verdict;
+}
+
+export function runOnce({ conversationId, payload, judgeCmd } = {}) {
+  const current = goal.readGoal(conversationId);
+  if (!current || current.status !== "active") return { followup_message: "" };
+  const turn = turnTextFrom(payload);
+  const prompt = goal.evaluatorPrompt(current, turn);
+  let verdict;
+  try {
+    verdict = askJudge(prompt, judgeCmd);
+  } catch (error) {
+    const after = goal.recordFailure(conversationId, error instanceof Error ? error.message : String(error));
+    return { followup_message: after?.status === "paused" ? goal.followupFor(after) : "" };
+  }
+  const after = goal.recordVerdict(conversationId, verdict);
+  // Finished goals report once; active goals get the next turn.
+  return { followup_message: goal.followupFor(after) };
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))) {
+  let out = { followup_message: "" };
+  try {
+    const raw = readStdin();
+    const payload = parsePayload(raw);
+    const conversationId =
+      arg("--conversation") ||
+      (typeof payload === "object" ? payload.conversation_id || payload.conversationId || "" : "") ||
+      payload?.conversation?.id ||
+      "default";
+    out = runOnce({ conversationId, payload });
+  } catch { /* a goal never breaks a chat */ }
+  process.stdout.write(`${JSON.stringify(out)}\n`);
+}

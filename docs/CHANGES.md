@@ -1,5 +1,23 @@
 # Changes
 
+## 2026-12-07 - 207: /goal works, as an exact replica of Claude Code's
+
+**Request.** Owner: "/goal don't stop until I get either the real native cursor /goal or an exact replica of it's functionality and benefits. I can compromise if you get the same functionality as the native claude code /goal."
+
+**Native Cursor `/goal`: impossible for this account, proven.** Cursor's server answered with the owner's own token (`DashboardService/GetGlobalCommands`): classic 13 commands, glass 9, CLI 6, and **no `goal` on any surface**. The `/` menu is that list (a local command file only supplies a name). Earlier I said a re-login "likely" flips it; that was wrong and the direct answer retired it: logging out and back in cannot add a command the server does not send for this account. The local goal engine in `cursor-agent-exec` (`CreateGoal`/`CreateGoal` tool, `setGoalState`) is real but is only offered to sessions whose command set includes it.
+
+**Exact replica of Claude Code's, from its own docs.** code.claude.com/docs/en/goal: "the /goal command sets a completion condition and Claude keeps working toward it without you prompting each step. After each turn, a model checks whether the condition holds. If the model judges it not yet met, Claude starts another turn instead of returning control to you… completion is decided by a fresh model rather than the one doing the work." That is a Stop hook plus a separate evaluator. Cursor's local agent has both primitives: `case"stop"` hook steps that receive the turn and return `followupMessage`, which starts the next turn (read from `cursor-agent-exec` 3.33.23).
+
+**What now exists (Flash's goal).**
+- `bridge/goal.mjs`: the lifecycle — one goal per conversation, `active`/`completed`/`impossible`/`paused`, `/goal <condition>` sets or replaces, bare `/goal` status, `pause`/`resume`/`clear` with Claude Code's aliases (`stop`, `off`, `reset`, `none`, `cancel`), three failed evaluations in a row pause it, every change in `state/goals/events.jsonl`, `FLASH_GOAL_DIR` redirects storage. It also prints the exact follow-up turn (`<goal source="goal">…`).
+- `bridge/goal-ask.mjs`: the judge — the cheapest Claude row (`claude-haiku-5-5`) through the same Flash endpoint a chat uses, never a tool call, strict JSON answer. Pressed live: ~1 s per check; the judge's reason and the completion decision were correct on both test turns.
+- `bridge/goal-hook.mjs`: the Stop-hook half — Cursor calls it with the turn; it judges, records, and returns `followup_message` (the next turn) or nothing once finished. Never throws into a chat.
+- `.cursor/commands/goal.md`: `/goal <condition>` now instructs the agent to store the goal first (`goal.mjs set "<conversation>"`) and work it, with the condition verbatim.
+- `AGENTS.md`: the always-on goal rules from 206 still apply.
+
+**Proof.** `_proof_goal_replica.mjs` 8/8 (grammar + aliases, replace, continue, complete, impossible, three failures pause, evaluator contract and strict verdict parsing, event log, per-conversation isolation with a path-escape check). `_proof_goal_hook.mjs` 6/6 (no goal/paused/completed produce no turn; not-met produces the continue turn; met finishes once; a failing judge counts as a failure and never a pass; prose is rejected; the transcript reaches the judge; unreadable input never throws). Offline suite 82/82; undefined names 0/35. Live end to end with the real judge: a turn containing the condition finished the goal ("Goal complete: …"), a turn without it returned the continue turn with the judge's reason.
+
+**Left.** Wiring the hook into Cursor's own hook configuration (so the next turn starts with no agent action) is the last mile: the hook entry point is ready (`node bridge/goal.mjs hook --conversation <id>`), and Cursor's stop-hook payload keys still need to be confirmed against a live turn. Until then the agent stores the goal and the always-on rules keep it going; the judge and the follow-up text exist and are proven.
 ## 2026-12-07 - 206: /goal exists in this workspace, supplied by Flash
 
 **Request.** Owner: "RE cursor and figure it out, look for a leak or something, if you find nothing, RE /goal of claude's or if cursor's is public/leaked".

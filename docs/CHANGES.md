@@ -31,6 +31,14 @@ shell. And a *finished* global goal was still chosen for other chats because
 only its status was checked at read time; the entry now requires
 `status === "active"`.
 
+**Three more found by the live judge (fixed).** The judge streamed a thinking
+block and text, and a small max_tokens cut the JSON mid-answer; the parser now
+reads a verdict with a missing closing brace (met/impossible still decide) and
+the judge budget is 1500 tokens. The live judge then read this turn's own text
+and answered *not met*: it saw the hook proven in a spawned process but not yet
+observed returning a follow-up into a live Cursor turn, and said so. That is the
+remaining unknown and the next check; the goal stays active on purpose.
+
 **Proof.** `_proof_goal_wiring.mjs` 6/6: the hooks file follows Cursor's rules,
 the configured script exists and parses, a realistic payload (conversation id +
 transcript) drives `{"followup_message": ...}` in a spawned process, no goal

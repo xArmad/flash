@@ -75,7 +75,7 @@ export async function ask({ prompt, model = DEFAULT_MODEL, url = "" } = {}) {
   if (token) headers.authorization = `Bearer ${token}`;
   const body = JSON.stringify({
     model,
-    max_tokens: Number(process.env.FLASH_GOAL_MAX_TOKENS) || 400,
+    max_tokens: Number(process.env.FLASH_GOAL_MAX_TOKENS) || 1500,
     // No sampling parameters: `temperature` is refused for current Claude
     // models ("`temperature` is deprecated for this model"), and a judge wants
     // the model's default anyway.

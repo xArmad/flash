@@ -242,14 +242,36 @@ export function evaluatorPrompt(goal, turnText) {
 export function parseVerdict(text) {
   const raw = String(text ?? "");
   const i = raw.indexOf("{");
-  const j = raw.lastIndexOf("}");
-  if (i < 0 || j <= i) return null;
+  if (i < 0) return null;
+  // Walk to the matching brace, so a truncated answer (a stream cut mid-JSON)
+  // can still be read when met/impossible/reason are present.
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  let end = -1;
+  for (let at = i; at < raw.length; at += 1) {
+    const ch = raw[at];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') { inString = true; continue; }
+    if (ch === "{") depth += 1;
+    else if (ch === "}") { depth -= 1; if (depth === 0) { end = at; break; } }
+  }
+  const candidate = end > i ? raw.slice(i, end + 1) : `${raw.slice(i)}"}`;
   try {
-    const o = JSON.parse(raw.slice(i, j + 1));
+    const o = JSON.parse(candidate);
     if (typeof o.met !== "boolean") return null;
     return { met: o.met, impossible: o.impossible === true, reason: String(o.reason ?? "").slice(0, 1000) };
   } catch {
-    return null;
+    // Last resort for a cut reason: met + impossible are the decision.
+    const met = /"met"\s*:\s*(true|false)/.exec(raw);
+    const impossible = /"impossible"\s*:\s*(true|false)/.exec(raw);
+    if (!met) return null;
+    return { met: met[1] === "true", impossible: impossible ? impossible[1] === "true" : false, reason: "" };
   }
 }
 

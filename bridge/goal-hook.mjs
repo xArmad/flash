@@ -42,6 +42,11 @@ import * as goal from "./goal.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
+/** Small file reader for the judge config (missing or broken = null). */
+function readJson(file) {
+  try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return null; }
+}
+
 function arg(name, fallback = "") {
   const i = process.argv.indexOf(name);
   return i >= 0 && process.argv[i + 1] ? process.argv[i + 1] : fallback;
@@ -169,9 +174,39 @@ function parsePayload(raw) {
  * working default. Returns {met, impossible, reason} or throws.
  */
 export function askJudge(prompt, judgeCmd) {
+  const opts = { input: prompt, encoding: "utf8", timeout: Number(process.env.FLASH_GOAL_JUDGE_TIMEOUT_MS) || 120000, windowsHide: true };
+  // No explicit command: honour the persisted choice (provider, model, effort)
+  // so a judge picked with goal-judge.mjs is the one that actually answers.
+  if (judgeCmd === undefined && !process.env.FLASH_GOAL_JUDGE) {
+    try {
+      const cfg = readJson(path.join(HERE, "state", "goal-judge.json"));
+      if (cfg?.judge === "deepseek") {
+        const args = [path.join(HERE, "goal-ask.mjs"), "--deepseek"];
+        if (cfg.model) args.push("--model", String(cfg.model));
+        if (cfg.effort) args.push("--effort", String(cfg.effort));
+        const res = spawnSync(process.execPath, args, opts);
+        if (res.error) throw new Error(`judge failed to start: ${res.error.message}`);
+        if (res.status !== 0) throw new Error(`judge exited ${res.status}: ${(res.stderr || "").slice(0, 300)}`);
+        const verdict = goal.parseVerdict(res.stdout);
+        if (!verdict) throw new Error(`judge answer is not a verdict: ${String(res.stdout).slice(0, 200)}`);
+        const m = String(res.stderr || "").match(/goal-ask usage: (\{[^\n]*\})/);
+        if (m) { const u = JSON.parse(m[1]); if (Number.isFinite(Number(u.tokens))) verdict.tokens = Number(u.tokens); }
+        return verdict;
+      }
+      if (cfg?.model && cfg.judge === "claude") {
+        const res = spawnSync(process.execPath, [path.join(HERE, "goal-ask.mjs"), "--model", String(cfg.model)], opts);
+        if (res.error) throw new Error(`judge failed to start: ${res.error.message}`);
+        if (res.status !== 0) throw new Error(`judge exited ${res.status}: ${(res.stderr || "").slice(0, 300)}`);
+        const verdict = goal.parseVerdict(res.stdout);
+        if (!verdict) throw new Error(`judge answer is not a verdict: ${String(res.stdout).slice(0, 200)}`);
+        return verdict;
+      }
+    } catch (error) {
+      throw error instanceof Error ? error : new Error(String(error));
+    }
+  }
   const cmd = judgeCmd ?? process.env.FLASH_GOAL_JUDGE ?? "node";
   if (!cmd) throw new Error("no judge configured (FLASH_GOAL_JUDGE)");
-  const opts = { input: prompt, encoding: "utf8", timeout: Number(process.env.FLASH_GOAL_JUDGE_TIMEOUT_MS) || 120000, windowsHide: true };
   let res;
   if (Array.isArray(cmd)) {
     res = spawnSync(cmd[0], cmd.slice(1), opts);

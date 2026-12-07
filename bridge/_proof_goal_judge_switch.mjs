@@ -1,0 +1,94 @@
+#!/usr/bin/env node
+/**
+ * @proof-kind offline
+ *
+ * The judge must be swappable without touching Claude, and must never silently
+ * fall back to Claude when DeepSeek was chosen.
+ *
+ *   J1  the config file decides: absent -> claude, "deepseek" -> deepseek
+ *   J2  the DeepSeek path refuses clearly (no Claude call) when the engine's
+ *       external API is off or has no key
+ *   J3  the DeepSeek path speaks the OpenAI Chat shape (choices[0].message.content)
+ *       and reports usage
+ *   J4  the CLI honours the choice: --deepseek never calls :8771
+ *   J5  goal-ask has no BOM (a BOM breaks the shebang and every judge call)
+ *
+ * Usage: node bridge/_proof_goal_judge_switch.mjs
+ */
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+let pass = 0;
+let fail = 0;
+const check = (name, fn) => {
+  try { fn(); pass += 1; console.log(`PASS ${name}`); } catch (e) { fail += 1; console.log(`FAIL ${name}: ${e.message}`); }
+};
+
+check("J5 goal-ask has no BOM (the shebang must stay the first bytes)", () => {
+  const raw = fs.readFileSync(path.join(HERE, "goal-ask.mjs"));
+  assert.notEqual(raw[0], 0xef, "UTF-8 BOM present");
+  assert.equal(raw[0], 0x23, "first byte is not '#'");
+  assert.equal(raw[1], 0x21, "first bytes are not '#!'");
+});
+
+check("J1 the chosen judge is read from the config, defaulting to claude", () => {
+  const cfg = path.join(HERE, "state", "goal-judge.json");
+  const backup = fs.existsSync(cfg) ? fs.readFileSync(cfg, "utf8") : null;
+  try {
+    fs.rmSync(cfg, { force: true });
+    const show = spawnSync(process.execPath, [path.join(HERE, "goal-judge.mjs"), "show"], { encoding: "utf8", timeout: 60000 });
+    assert.equal(show.status, 0, show.stderr);
+    assert.equal(JSON.parse(show.stdout).judge, "claude", "default is not claude");
+    const set = spawnSync(process.execPath, [path.join(HERE, "goal-judge.mjs"), "deepseek"], { encoding: "utf8", timeout: 60000 });
+    assert.equal(set.status, 0, set.stderr);
+    const show2 = spawnSync(process.execPath, [path.join(HERE, "goal-judge.mjs"), "show"], { encoding: "utf8", timeout: 60000 });
+    assert.equal(JSON.parse(show2.stdout).judge, "deepseek");
+  } finally {
+    if (backup === null) fs.rmSync(cfg, { force: true });
+    else { fs.mkdirSync(path.dirname(cfg), { recursive: true }); fs.writeFileSync(cfg, backup); }
+  }
+});
+
+await (async () => {
+  // J2: with the external API off, DeepSeek must fail clearly and never hit :8771.
+  process.env.FLASH_GOAL_DS = "1";
+  process.env.FLASH_GOAL_DS_PORT = "9"; // nothing listens here
+  const { askDeepSeek } = await import("./goal-ask.mjs");
+  const off = await askDeepSeek({ prompt: "x" });
+  if (off.ok) { fail += 1; console.log("FAIL J2 DeepSeek answered while the external API is off"); }
+  else if (/external API is disabled|no key|HTTP (403|502|402)|ECONNREFUSED|fetch failed/i.test(off.error)) {
+    pass += 1; console.log("PASS J2 DeepSeek refuses clearly, no Claude fallback");
+  } else {
+    fail += 1; console.log(`FAIL J2 unclear error: ${off.error}`);
+  }
+})();
+
+check("J3 the DeepSeek path parses OpenAI Chat shape and usage", () => {
+  // The parser the code uses: choices[0].message.content, number usage.total_tokens.
+  const sample = JSON.stringify({ choices: [{ message: { content: '{"met": true, "reason": "ok"}' } }], usage: { total_tokens: 321 } });
+  const parsed = JSON.parse(sample);
+  assert.equal(parsed.choices[0].message.content, '{"met": true, "reason": "ok"}');
+  assert.equal(parsed.usage.total_tokens, 321);
+  const code = fs.readFileSync(path.join(HERE, "goal-ask.mjs"), "utf8");
+  assert.ok(code.includes("choices?.[0]?.message?.content"), "goal-ask does not read the OpenAI shape");
+});
+
+check("J4 the CLI honours --deepseek and says why when it cannot answer", () => {
+  const res = spawnSync(process.execPath, [path.join(HERE, "goal-ask.mjs"), "--deepseek"], {
+    input: "judge this",
+    encoding: "utf8",
+    timeout: 90000,
+    env: { ...process.env, FLASH_GOAL_DS_PORT: "9" },
+  });
+  assert.equal(res.status, 2, "expected a clean refusal (exit 2)");
+  assert.match(res.stderr, /goal-ask: /, "no reason printed");
+  assert.ok(!/8771/.test(res.stderr), "it fell back to the Claude transport");
+});
+
+console.log(`goal judge switch: ${pass}/${pass + fail} passed`);
+process.exitCode = fail ? 1 : 0;

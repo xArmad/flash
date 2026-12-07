@@ -69,6 +69,72 @@ export function candidates() {
   return list;
 }
 
+/**
+ * Call the DeepSeek row through the engine's external API (/byok/v1/chat/completions).
+ * The switch lives in Flash's engine settings (`external_api: {enabled, api_key}`),
+ * read by the engine itself; this never touches any other setting.
+ *
+ *   FLASH_GOAL_DS=1  turns the judge to DeepSeek
+ *   FLASH_GOAL_DS_KEY (optional) uses a specific engine API key
+ *
+ * Why it may answer 402 while the interactive chat works: the DeepSeek row's
+ * upstream (opencode.ai) enforces its own Go limit and balance per account,
+ * separately from Cursor's inference route. A 402 is the provider, not Flash.
+ */
+export async function askDeepSeek({ prompt, model = process.env.FLASH_GOAL_DS_MODEL || "deepseek-v4.1-flash", endpoint = "", effort = "" } = {}) {
+  const port = Number(process.env.FLASH_GOAL_DS_PORT) || 56374;
+  const url = endpoint || `http://127.0.0.1:${port}/byok/v1/chat/completions`;
+  const key = process.env.FLASH_GOAL_DS_KEY || (await engineExternalKey());
+  if (!key) return { ok: false, error: "external API is disabled or has no key (enable it in Flash's settings)" };
+  const level = String(effort || process.env.FLASH_GOAL_DS_EFFORT || "").trim().toLowerCase();
+  // DeepSeek V4.1 Flash accepts reasoning_effort low|high|max (high is the
+  // provider default when thinking is on); thinking itself is toggled in the body.
+  const body = JSON.stringify({
+    model,
+    max_tokens: Number(process.env.FLASH_GOAL_MAX_TOKENS) || 1500,
+    messages: [{ role: "user", content: prompt }],
+    ...(level ? { reasoning_effort: level, thinking: { type: "enabled" } } : {}),
+  });
+  try {
+    const r = await fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${key}`, "x-opencode-session": `flash-goal-${Date.now()}` },
+      body,
+      signal: AbortSignal.timeout(Number(process.env.FLASH_GOAL_JUDGE_TIMEOUT_MS) || 90000),
+    });
+    const text = await r.text();
+    if (!r.ok) return { ok: false, error: `HTTP ${r.status} ${text.slice(0, 300)}` };
+    const parsed = JSON.parse(text);
+    const answer = parsed?.choices?.[0]?.message?.content ?? "";
+    if (typeof answer === "string" && answer.trim()) return { ok: true, url, answer, effort: level || "(provider default)", tokens: Number(parsed?.usage?.total_tokens) || 0 };
+    return { ok: false, error: `empty answer from ${url}` };
+  } catch (error) {
+    return { ok: false, error: `${url}: ${error?.cause?.code || error?.message}` };
+  }
+}
+
+/** The engine's external-API key, read from its own database (never printed). */
+export async function engineExternalKey() {
+  try {
+    const dbPath = path.join(os.homedir(), ".cursor-byok-v3", "cursor-byok.db");
+    const tmp = path.join(os.tmpdir(), `flash-goal-key-${process.pid}-${Date.now()}.db`);
+    fs.copyFileSync(dbPath, tmp);
+    const { DatabaseSync } = await import("node:sqlite");
+    const db = new DatabaseSync(tmp, { readOnly: true });
+    try {
+      const row = db.prepare("select value_json from service_settings where setting_key='external_api'").get();
+      if (!row) return "";
+      const s = JSON.parse(row.value_json);
+      return s?.enabled && typeof s.api_key === "string" ? s.api_key : "";
+    } finally {
+      db.close();
+      fs.rmSync(tmp, { force: true });
+    }
+  } catch {
+    return "";
+  }
+}
+
 export async function ask({ prompt, model = DEFAULT_MODEL, url = "" } = {}) {
   const token = claudeOAuthToken();
   const headers = { "content-type": "application/json", "anthropic-version": "2023-06-01" };
@@ -146,8 +212,13 @@ export function usageFromResponse(text) {
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))) {
   const prompt = readStdin();
   if (!prompt.trim()) { process.stderr.write("goal-ask: empty prompt\n"); process.exit(2); }
-  const result = await ask({ prompt, model: arg("--model", DEFAULT_MODEL), url: arg("--url", "") });
+  const useDeepSeek = process.env.FLASH_GOAL_DS === "1" || process.argv.includes("--deepseek");
+  const result = useDeepSeek
+    ? await askDeepSeek({ prompt, model: arg("--model", process.env.FLASH_GOAL_DS_MODEL || "deepseek-v4.1-flash"), endpoint: arg("--url", "") })
+    : await ask({ prompt, model: arg("--model", DEFAULT_MODEL), url: arg("--url", "") });
   if (!result.ok) { process.stderr.write(`goal-ask: ${result.error}\n`); process.exit(2); }
   try { process.stderr.write(`goal-ask usage: ${JSON.stringify({ tokens: result.tokens || 0 })}\n`); } catch { /* optional */ }
   process.stdout.write(`${result.answer}\n`);
 }
+
+

@@ -129,6 +129,16 @@ async function caTrust() {
   }
 }
 
+function goalCommand() {
+  const has = (file) => {
+    try { return /^---[\s\S]*?name:\s*goal\b/m.test(fs.readFileSync(file, "utf8")); } catch { return false; }
+  };
+  return {
+    workspace: has(path.join(ROOT, ".cursor", "commands", "goal.md")),
+    user: has(path.join(HOME, ".cursor", "commands", "goal.md")),
+  };
+}
+
 function cursorInfo() {
   const exe = path.join(process.env.LOCALAPPDATA || "", "Programs", "cursor", "Cursor.exe");
   const pkg = readJson(path.join(process.env.LOCALAPPDATA || "", "Programs", "cursor", "resources", "app", "package.json"));
@@ -153,6 +163,7 @@ function cursorInfo() {
     proxySetting: settings?.["http.proxy"] || null,
     extension: ext,
     patches: summarize(readJson(CURSOR_PATCHES)),
+    goalCommand: goalCommand(),
   };
 }
 
@@ -194,9 +205,13 @@ export function findings(r) {
   // folder (skill cap, chat strip, context usage, the extension link) says
   // whether it is applied. Without this a Cursor update that renames a
   // composer anchor left the strip silently off and the doctor all green.
-  const broken = (r.cursor.patches || []).filter((p) => !p.ok);
-  const listed = (r.cursor.patches || []).map((p) => `${p.label}: ${p.says}`).join("; ");
+  const broken = (r.cursor.patches || []).filter((p) => !p.ok);  const listed = (r.cursor.patches || []).map((p) => `${p.label}: ${p.says}`).join("; ");
   add("cursor-patches", broken.length === 0, listed || "no Cursor-side patch has been checked yet", broken.length ? `Cursor changed what these patches target: ${broken.map((p) => `${p.label} - ${p.reason || p.state}`).join(", ")}. Flash re-applies them on the next apply while it is on; if this stays, the patch needs its anchor updated.` : "");
+  // §goal 2026-12-07: /goal is a server-rolled-out command; this account's list
+  // does not include it. Flash supplies it locally (`.cursor/commands/goal.md`,
+  // user level and in this workspace), so a new chat still has /goal.
+  const goal = r.cursor.goalCommand;
+  add("goal-command", Boolean(goal?.workspace || goal?.user), goal?.workspace ? "/goal is supplied by this workspace (.cursor/commands/goal.md)" : goal?.user ? "/goal is supplied at user level (~/.cursor/commands/goal.md)" : "no local /goal command; the server list for this account does not include it", "Run bridge/_install_goal_command.mjs to install it, or ask the agent to.");
   const keys = r.flash.opencodeKeys;
   add("deepseek-rows", keys === 0 || r.engine.db.deepseekRows >= 1, `${keys} OpenCode key(s), ${r.engine.db.deepseekRows ?? 0} DeepSeek picker row(s)`, "The host writes one row per key within a minute; if this stays 0, see slot.log 'go rows'.");
   return out;

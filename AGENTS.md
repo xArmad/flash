@@ -4,6 +4,24 @@ Read this before changing anything. No human writes code here; the next agent
 inherits whatever you leave. Every rule below exists because breaking it
 already caused a real incident (see `git log` and `docs/CHANGES.md`).
 
+## Goals (`/goal`)
+
+The owner's one standing objective is a *goal*: a task that outlives a turn.
+`/goal <objective>` reaches the model as ordinary text, so these rules are how
+the model honours it.
+
+- When a message starts with `/goal ` (or a custom command expands to it), keep
+  the objective intact across turns. Do not shrink it to what fits this turn.
+- Before starting, restate the objective and name the check that proves it is
+  done (a command, a test, a measurement). If the check is not yet known, find
+  it from the code first.
+- Ending a turn does not end the goal. Make concrete progress, say what is
+  left, and continue on the next turn without being re-asked.
+- Mark the goal complete only when the check passes, never because work is
+  stopping. If the user says `pause`, stop and wait; `resume` continues.
+- `/goal status` reports the objective, what is done, what is left, and the
+  check's latest result. `/goal clear` drops it.
+
 ## What runs
 
 ```

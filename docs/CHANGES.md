@@ -1,5 +1,22 @@
 # Changes
 
+## 2026-12-07 - 206: /goal exists in this workspace, supplied by Flash
+
+**Request.** Owner: "RE cursor and figure it out, look for a leak or something, if you find nothing, RE /goal of claude's or if cursor's is public/leaked".
+
+**What the RE showed.**
+- `/goal` is implemented in the local agent: `cursor-agent-exec` carries the whole goal runtime (`goalState`, `setGoalState`, `<goal source="goal">` continuation prompt, `update-goal` tool, the grammar `/^\/goal(?:\s+(?:resume|pause|status|clear))?$/`), and the workbench carries `goalState`/`setGoalState` as well.
+- The entry point is a graded server call: the `/` menu is `GetGlobalCommands` on `api2.cursor.sh` (aiserver.v1, Connect), one `GlobalCommand` per entry with `availability` (ALL_AGENTS / CLOUD_ONLY / LOCAL_ONLY) and `disabled_surfaces` (CLASSIC / GLASS / CLI).
+- This account's cached list (`cursor.commands.globalCommands.classic` in `state.vscdb`) holds 42 commands and none contains "goal"; Cursor's own docs (updated 2026-11-23) say `/goal` "is rolling out". So there is no client-side filter to patch: the server never sent it.
+- No public or leaked goal implementation is needed; the shipped one is already there.
+
+**The path that does not wait for the rollout.** Cursor merges commands it finds in files (`**/.cursor/commands/*.md|txt`, and `/.claude/commands/`) into the same `/` menu. So Flash supplies one: `.cursor/commands/goal.md`, three frontmatter fields and a body of `/goal $ARGUMENTS`. The root `.cursor` wins over a nested one (`lastIndexOf`), and a local command wins over a server one with the same name (`_rebuildMergedSlashMenu` adds local items first, then skips a global whose normalized name is present), so when this account gets the rollout the local copy still serves the menu.
+
+**Always-on goal rules** are now in `AGENTS.md`: restate the objective and name the completion check before starting, keep the objective intact across turns, mark it complete only when the check passes, and `pause` / `resume` / `status` / `clear` behave as `/goal`'s own grammar does.
+
+**Left deliberately.** In a workspace that has its *own* `.cursor/commands/` folder, a root-level `goal.md` re-enables Cursor's native goal menu entry, and the native command answers "no active goal" to an objective (it only starts one after the server has shown the command). This workspace has one, so the user-level copy (`~/.cursor/commands/goal.md`) was removed to keep a single, known copy. If the user wants `/goal` in a second workspace, that workspace needs its own `.cursor/commands/goal.md` and, ideally, no native goal entry.
+
+**Proof.** `_proof_goal_command.mjs` 5/5: the command file is in a folder Cursor scans and takes `$ARGUMENTS`; the expansion is exactly `/goal <objective>`; the agent bundle recognises `/goal` pause/status/clear and has `setGoalState`; `AGENTS.md` carries the rules; and the merge rule that keeps the local copy authoritative was read out of the running 3.33.23 workbench. Offline suite 80/80; undefined names 0/35. Doctor: `goal-command: /goal is supplied by this workspace`. Flash was on and was not restarted or toggled during this work.
 ## 2026-12-07 - 205: Flash is update-proof across Cursor 3.30.8 -> 3.33.23, and the update is done
 
 **Request.** Owner: "update cursor but I want to make sure that the flash extension is update-proof, after you make sure it is, go ahead and update cursor to the latest".

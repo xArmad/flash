@@ -94,13 +94,16 @@ const patcher = (extra = []) => {
 };
 const readRow = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
 
-// U0 — the code this change replaced. git HEAD's patcher requires the exact
+// U0 — the code this change replaced. The old patcher requires the exact
 // 3.30.8 spelling; the renamed fixture below is what the next Cursor minifier
-// pass produces. Red on HEAD is what makes U1's green mean something.
-await run("U0 the patcher at git HEAD cannot patch a renamed helper (red before green)", async () => {
+// pass produces. Red on the old code is what makes U1's green mean something.
+// Pinned to the commit before the shape rewrite (HEAD moves past it once this
+// is committed, which would otherwise make this check compare new to new).
+const PRE_SHAPE_REF = process.env.FLASH_PRE_SHAPE_REF || "d4f24bd~1";
+await run("U0 the patcher before the shape rewrite cannot patch a renamed helper (red before green)", async () => {
   const tree = cursorTree({ agent: "var x=1;function Qz(t){return(0,Ab.Cd)(t,1536)}var y=2;" });
   const wt = path.join(box, "head-worktree");
-  execFileSync("git", ["worktree", "add", "--detach", wt, "HEAD"], { cwd: REPO, encoding: "utf8", stdio: "pipe" });
+  execFileSync("git", ["worktree", "add", "--detach", wt, PRE_SHAPE_REF], { cwd: REPO, encoding: "utf8", stdio: "pipe" });
   try {
     const oldPatcher = path.join(wt, "bridge", "patch-skill-desc-cap.mjs");
     const r = spawnSync(process.execPath, [oldPatcher, "--apply", "--json"], { env: sandboxEnv(), encoding: "utf8", timeout: 120_000 });

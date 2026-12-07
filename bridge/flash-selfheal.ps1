@@ -77,7 +77,7 @@ try {
             $probe = & node --no-warnings $linkScript --json 2>$null | Select-Object -Last 1 | ConvertFrom-Json
             if ($probe -and $probe.state -ne "linked") {
                 Write-Line ("extension link is {0}; repairing when Cursor exits" -f $probe.state)
-                $repaired = & node --no-warnings $linkScript --apply --wait-lock --json 2>$null | Select-Object -Last 1 | ConvertFrom-Json
+                $repaired = & node --no-warnings $linkScript --apply --wait-lock --wait-ms 240000 --json 2>$null | Select-Object -Last 1 | ConvertFrom-Json
                 if ($repaired) { Write-Line ("extension link now {0}" -f $repaired.state) }
                 $script:didWork = $true
             }

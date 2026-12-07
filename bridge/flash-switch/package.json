@@ -33,6 +33,11 @@
       {
         "command": "flash.report",
         "title": "Flash: Report a Problem"
+      },
+      {
+        "command": "flash.judge",
+        "title": "Flash: Choose Goal Judge",
+        "category": "Flash"
       }
     ],
     "configuration": {

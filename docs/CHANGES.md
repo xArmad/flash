@@ -1,5 +1,40 @@
 # Changes
 
+## 2026-12-07 - 216: `/judge` and a real palette command
+
+The owner asked for the judge to be reachable like a native feature, not a script
+they would have to remember, and from any workspace. Two doors now exist.
+
+**`/judge` — from any project.** Installed at user level
+(`~/.cursor/commands/judge.md`) exactly the way `/goal` is, plus a copy in this
+workspace. Cursor merges `**/.cursor/commands/*.md` into its `/` menu, so the
+command travels with the account, not the repo. It understands
+`deepseek | claude | effort low|high|max | model <id> | status | test`, names the
+settings file, and says effort is DeepSeek-only. `_install_judge_command.mjs`
+writes it idempotently and `--remove` takes the user copy out.
+
+**"Flash: Choose Goal Judge" — the palette.** A Quick Pick with both providers,
+the three effort levels with one-line explanations, "Change model id…", "Test the
+judge", and "Show current judge". Persisted through the same
+`bridge/state/goal-judge.json` the hook reads, so a choice lands on the next
+judged turn with no restart.
+
+**Structure.** The logic lives in `bridge/flash-switch/judge.js` with every side
+effect injected, matching how `control.js` is testable. `extension.js` loads it
+defensively (a broken module reports itself instead of taking the extension
+down), and `package.json` contributes `flash.judge`.
+
+**Proof.**
+- `_proof_judge_command` 9/9: the picker rows, nothing written on dismiss,
+  DeepSeek defaults, effort keeping provider and model, model input written
+  verbatim, show/probe not writing, a failing probe never reported as success,
+  and the command never throwing at the owner.
+- `_proof_judge_command_install` 7/7: user-level path, idempotence, `--remove`
+  scope, front matter, verbs, effort wording, workspace copy.
+- **The real extension activated in a vscode shim registers `flash.judge`** —
+  `flash.controls, flash.judge, flash.toggle, flash.reclaim, flash.update,
+  flash.report`.
+- Offline suite **92/92**; undefined names 0/35.
 ## 2026-12-07 - 215: the DeepSeek judge, on Flash's own accounts
 
 **The owner was right and I was wrong.** Chat was running on OpenCode Go, so the

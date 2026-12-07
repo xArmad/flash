@@ -1,0 +1,214 @@
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const { spawn } = require("child_process");
+
+/**
+ * Judge controls for the Flash extension.
+ *
+ * Everything here is plain Node with injected side effects, so the host proof
+ * can drive it without Cursor: the Quick Pick, the file writes, and the child
+ * process are all replaceable.
+ *
+ * The state lives in the same file the goal hook reads
+ * (`<flash>/bridge/state/goal-judge.json`), so a change here takes effect on the
+ * very next judged turn. The file is resolved at call time from FLASH_ROOT so a
+ * moved install keeps working.
+ */
+
+const JUDGES = {
+  deepseek: { label: "DeepSeek V4.1 Flash", model: "deepseek-v4.1-flash", effort: "high" },
+  claude: { label: "Claude Haiku 5.5", model: "claude-haiku-5-5", effort: "" },
+};
+const EFFORTS = {
+  low: "Fastest and cheapest; fine for clear-cut conditions.",
+  high: "Provider default. Best balance for judging; recommended.",
+  max: "Deepest reasoning; can spend the whole budget and return empty text.",
+};
+const EFFORT_ORDER = ["low", "high", "max"];
+
+function flashRoot() {
+  return process.env.FLASH_ROOT || path.resolve(__dirname, "..", "..");
+}
+
+function configFile() {
+  return path.join(flashRoot(), "bridge", "state", "goal-judge.json");
+}
+
+function readConfig({ readFile = (p) => fs.readFileSync(p, "utf8") } = {}) {
+  try {
+    const cfg = JSON.parse(readFile(configFile()));
+    const judge = cfg.judge === "deepseek" ? "deepseek" : "claude";
+    const defaults = JUDGES[judge];
+    return {
+      judge,
+      model: String(cfg.model || defaults.model),
+      effort: cfg.effort === undefined ? defaults.effort : String(cfg.effort || ""),
+    };
+  } catch {
+    return { judge: "claude", model: JUDGES.claude.model, effort: "" };
+  }
+}
+
+function writeConfig(next, { mkdir = fs.mkdirSync, writeFile = fs.writeFileSync } = {}) {
+  const file = configFile();
+  mkdir(path.dirname(file), { recursive: true });
+  const value = { judge: next.judge, model: next.model, effort: next.effort, at: new Date().toISOString() };
+  writeFile(file, `${JSON.stringify(value, null, 2)}\n`, "utf8");
+  return value;
+}
+
+/** One line describing the judge, for a Quick Pick row or a toast. */
+function summarize(cfg) {
+  const j = JUDGES[cfg.judge] || JUDGES.claude;
+  return `${j.label} · ${cfg.model}${cfg.effort ? ` · ${cfg.effort}` : ""}`;
+}
+
+/** Run the judge's own probe so the choice is proven, not assumed. */
+function probe({ flashRoot: root = flashRoot(), exec = spawn } = {}) {
+  return new Promise((resolve) => {
+    const script = path.join(root, "bridge", "goal-ask.mjs");
+    if (!fs.existsSync(script)) return resolve({ ok: false, why: `goal-ask.mjs not found at ${script}` });
+    let out = "";
+    let err = "";
+    const child = exec(process.execPath, [script, "--probe"], { windowsHide: true });
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch { /* already gone */ }
+      resolve({ ok: false, why: "the probe timed out" });
+    }, 120000);
+    child.stdout.on("data", (d) => { out += d; });
+    child.stderr.on("data", (d) => { err += d; });
+    child.on("error", (e) => { clearTimeout(timer); resolve({ ok: false, why: e.message }); });
+    child.on("close", () => {
+      clearTimeout(timer);
+      const answer = out.trim();
+      const guard = /FLASH_NET_GUARD/.test(err);
+      resolve({ ok: Boolean(answer) && !guard, answer: answer.slice(0, 120), why: guard ? "blocked by the network guard" : err.slice(0, 200) });
+    });
+  });
+}
+
+/**
+ * The Quick Pick. Returns {action, config} so the caller can report exactly
+ * what happened; nothing is written unless the owner picks a value.
+ */
+async function pickJudge(values = {}, options = {}) {
+  const showQuickPick = options.showQuickPick;
+  if (typeof showQuickPick !== "function") throw new Error("showQuickPick is required");
+  const read = values.readConfig || readConfig;
+  const cfg = read();
+
+  const items = [
+    {
+      action: "judge",
+      value: "deepseek",
+      label: "$(zap) DeepSeek V4.1 Flash",
+      description: cfg.judge === "deepseek" ? "active" : "OpenCode accounts, rotates on its own",
+      detail: "Uses Flash's four OpenCode keys; no Claude usage. Recommended.",
+    },
+    {
+      action: "judge",
+      value: "claude",
+      label: "$(sparkle) Claude Haiku 5.5",
+      description: cfg.judge === "claude" ? "active" : "counts against your Claude usage",
+      detail: "Through Flash's transport. Fine when OpenCode rows are all busy.",
+    },
+    { action: "separator", label: "$(symbol-color) Reasoning effort", kind: -1 },
+    ...EFFORT_ORDER.map((level) => ({
+      action: "effort",
+      value: level,
+      label: `${cfg.effort === level ? "$(check)" : "$(circle-outline)"} effort ${level}`,
+      description: cfg.judge === "deepseek" && cfg.effort === level ? "active" : "",
+      detail: EFFORTS[level],
+    })),
+    { action: "separator", label: "$(symbol-color) More", kind: -1 },
+    {
+      action: "model",
+      label: "$(symbol-method) Change model id…",
+      description: cfg.model,
+      detail: "For a model the two above do not cover.",
+    },
+    { action: "probe", label: "$(beaker) Test the judge", detail: "Make one real call and report which row answered." },
+    { action: "show", label: "$(info) Show current judge", description: summarize(cfg) },
+  ];
+
+  const picked = await showQuickPick(items, {
+    title: "Flash: Goal judge",
+    placeHolder: `Current: ${summarize(cfg)}`,
+  });
+  if (!picked || picked.action === "separator") return { action: null, config: cfg };
+
+  if (picked.action === "show") return { action: "show", config: cfg, says: summarize(cfg) };
+  if (picked.action === "probe") return { action: "probe", config: cfg };
+  if (picked.action === "model") return { action: "model", config: cfg };
+
+  const write = values.writeConfig || writeConfig;
+  if (picked.action === "judge") {
+    const defaults = JUDGES[picked.value];
+    const next = write({ judge: picked.value, model: defaults.model, effort: defaults.effort });
+    return { action: "judge", config: next, says: summarize(next) };
+  }
+  if (picked.action === "effort") {
+    const next = write({ ...cfg, effort: picked.value });
+    return { action: "effort", config: next, says: summarize(next) };
+  }
+  return { action: null, config: cfg };
+}
+
+/** Ask once for a free-form model id (used by "Change model id…"). */
+async function askModel(current, { showInputBox } = {}) {
+  if (typeof showInputBox !== "function") throw new Error("showInputBox is required");
+  const value = await showInputBox({
+    title: "Flash: Goal judge model",
+    prompt: "Model id for the selected provider",
+    value: current,
+    placeHolder: "deepseek-v4.1-flash  ·  claude-haiku-5-5",
+  });
+  return typeof value === "string" && value.trim() ? value.trim() : "";
+}
+
+/** The command body: pick, act, report. Never throws at the owner. */
+async function judgeCommand(ui = {}, options = {}) {
+  const showInformationMessage = ui.showInformationMessage || (() => Promise.resolve());
+  const showWarningMessage = ui.showWarningMessage || (() => Promise.resolve());
+  let choice;
+  try {
+    choice = await pickJudge({ readConfig: ui.readConfig, writeConfig: ui.writeConfig }, { showQuickPick: ui.showQuickPick });
+  } catch (error) {
+    await showWarningMessage(`Flash could not open the judge picker: ${(error && error.message) || error}`);
+    return { ok: false };
+  }
+  if (!choice || !choice.action) return { ok: true, changed: false };
+
+  if (choice.action === "show") { await showInformationMessage(`Goal judge: ${choice.says}`); return { ok: true, changed: false }; }
+  if (choice.action === "model") {
+    const id = await askModel(choice.config.model, { showInputBox: ui.showInputBox });
+    if (!id) return { ok: true, changed: false };
+    const write = ui.writeConfig || writeConfig;
+    const next = write({ ...choice.config, model: id });
+    await showInformationMessage(`Goal judge model: ${next.model}`);
+    return { ok: true, changed: true, config: next };
+  }
+  if (choice.action === "probe") {
+    const result = await probe(options);
+    if (result.ok) await showInformationMessage(`Judge answered: ${result.answer}`);
+    else await showWarningMessage(`Judge did not answer: ${result.why}`);
+    return { ok: result.ok, probe: result };
+  }
+  await showInformationMessage(`Goal judge: ${choice.says}. Takes effect on the next turn.`);
+  return { ok: true, changed: true, config: choice.config };
+}
+
+module.exports = {
+  JUDGES,
+  EFFORTS,
+  flashRoot,
+  configFile,
+  readConfig,
+  writeConfig,
+  summarize,
+  probe,
+  pickJudge,
+  askModel,
+  judgeCommand,
+};

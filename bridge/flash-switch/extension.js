@@ -36,6 +36,15 @@ const { getControl, postControl, panelHtml, applyMessage, ensureOutcome, skillCa
   }
 })();
 
+// Judge controls (the "Flash: Choose Goal Judge" command). Loaded the same way,
+// so a broken optional module reports itself instead of taking the extension down.
+let judge = null;
+try {
+  judge = require("./judge");
+} catch (err) {
+  flashLoadError(err);
+}
+
 // The extension folder is a junction to <install>\bridge\flash-switch, so its
 // parent is the bridge on every machine; the old fixed path stays as a fallback.
 const OWN_BRIDGE = (() => { try { return path.resolve(fs.realpathSync(__dirname), ".."); } catch { return ""; } })();
@@ -1220,6 +1229,18 @@ function activate(context) {
     vscode.commands.registerCommand("flash.controls", () => {
       refreshing = openPanel();
       return refreshing;
+    }),
+    vscode.commands.registerCommand("flash.judge", () => {
+      if (!judge) {
+        vscode.window.showWarningMessage("Flash could not load the judge controls; see the Flash output channel.");
+        return { ok: false };
+      }
+      return judge.judgeCommand({
+        showQuickPick: (items, opts) => vscode.window.showQuickPick(items, opts),
+        showInputBox: (opts) => vscode.window.showInputBox(opts),
+        showInformationMessage: (text) => vscode.window.showInformationMessage(text),
+        showWarningMessage: (text) => vscode.window.showWarningMessage(text),
+      });
     }),
     vscode.commands.registerCommand("flash.toggle", () => switchFlash(!isOn(), item, panel ? refresh : null)),
     vscode.commands.registerCommand(RECLAIM_COMMAND, () => reclaimCursorRam()),

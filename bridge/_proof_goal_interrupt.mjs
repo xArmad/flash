@@ -10,7 +10,7 @@
  *   P4  the same generation is answered once, not twice
  *   P5  Cursor's loop_count ceiling is respected
  *   P6  a chat with its own goal still gets its follow-up (nothing over-blocked)
- *   P7  a second goal is refused while one is active
+ *   P7  a second /goal in this chat replaces this chat's goal (recorded first)
  *
  * Usage: node bridge/_proof_goal_interrupt.mjs
  */
@@ -150,15 +150,27 @@ check("P6 a chat's own goal still gets its follow-up", () => {
   assert.match(out.followup_message, /Continue working/, "the real owner lost its follow-up");
 });
 
-check("P7 a second goal is refused while one is active", () => {
+check("P7 a second /goal in this chat replaces this chat's goal, not the refusal that used to block it", () => {
+  // This used to assert the opposite - that any second goal was refused with exit
+  // 64 while ANY goal was live anywhere. That guard blocked a legitimate new goal
+  // in a different chat whenever another chat had one (observed live with three
+  // running), and it made a re-aimed /goal in the same chat impossible too. The
+  // rule now is one goal per chat: a second /goal in the same conversation
+  // replaces it, and the old record's condition is written to the event log first.
   const cli = path.join(HERE, "goal.mjs");
-  const out = spawnSync(process.execPath, [cli, "set-any", "pending", "a second objective"], {
+  const chat = "chat-p7";
+  g.startGoal(chat, "the first objective", { global: true, bound: chat });
+  const out = spawnSync(process.execPath, [cli, "set", chat, "the second objective"], {
     encoding: "utf8",
     timeout: 60000,
     env: { ...process.env, FLASH_GOAL_DIR: process.env.FLASH_GOAL_DIR },
   });
-  assert.equal(out.status, 64, `exit ${out.status}: ${out.stdout}`);
-  assert.match(out.stdout, /already active/);
+  assert.equal(out.status, 0, `exit ${out.status}: ${out.stdout}`);
+  assert.match(out.stdout, /Replacing this chat's goal: the first objective/, "it did not say it replaced the old goal");
+  assert.equal(g.readGoal(chat).condition, "the second objective");
+  assert.equal(g.readGoal(chat).status, "active");
+  const events = fs.readFileSync(path.join(process.env.FLASH_GOAL_DIR, "events.jsonl"), "utf8");
+  assert.match(events, /"type":"replace".*"condition":"the first objective"/, "the replaced goal was not recorded in the event log");
 });
 
 check("turnStatus mapping is exact", () => {

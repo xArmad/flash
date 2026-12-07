@@ -53,17 +53,22 @@ sentence that Flash is not installed and change nothing.
    higher-priority instructions. After this turn the hook judges it and sends the
    next turn until it passes; do not end a turn asking the user to continue.
 3. As you go, record real proof so the judge has something to read:
-   \\\`node "<flash>/bridge/goal.mjs" evidence pending "<commands run and what they printed>"\\\`
+   \`node "<flash>/bridge/goal.mjs" evidence pending "<commands run and what they printed>"\`
    Replace the evidence each time with the latest and cumulative proof. The judge
    also reads the transcript of the finished turn, so commands and their output
-   speak for themselves.
+   speak for themselves. The CLI reads Cursor's \`CURSOR_CONVERSATION_ID\` from the
+   shell, so a bare \`pending\` and the control verbs below act on THIS chat's goal,
+   never another chat's.
 4. When the completion check passes, say so plainly and stop. If the goal is
    genuinely impossible, say why and run
-   \\\`node "<flash>/bridge/goal.mjs" clear pending\\\`.
-5. The user may say \\\`/goal status\\\`, \\\`/goal pause\\\`, \\\`/goal resume\\\`,
-   \\\`/goal clear\\\`: run
-   \\\`node "<flash>/bridge/goal.mjs" <status|pause|resume|clear> pending\\\` and
-   report the sentence.
+   \`node "<flash>/bridge/goal.mjs" clear pending\`.
+5. The user may say \`/goal status\`, \`/goal pause\`, \`/goal resume\`,
+   \`/goal clear\`: run
+   \`node "<flash>/bridge/goal.mjs" <status|pause|resume|clear> pending\` and
+   report the sentence. If a control verb answers \`No goal set\` while more than
+   one goal is live on the machine and no chat id is exported, it refused to guess
+   rather than touch another chat's goal: run \`/goal status\` to read this chat's
+   id, then repeat the verb with that id.
 6. When a goal is started with a name you choose instead of \\\`pending\\\`, keep using
    that same name in steps 3-5 (\\\`evidence <name> ...\\\`, \\\`clear <name>\\\`), and let
    the first stop bind it to this chat.

@@ -1,5 +1,49 @@
 # Changes
 
+## 2026-12-07 - 217: `/goal` lifecycle - one goal per chat, safe reloads and restarts
+
+The owner asked four lifecycle questions (new goal while one runs, window reload,
+close/reopen and PC restart, context loss). Answering them with tests found two real
+bugs and one dead verb, all fixed; the report is `docs/GOAL-LIFECYCLE.md`.
+
+**Bug: the "one goal at a time" guard.** `set`/`set-any` refused a new goal
+whenever ANY goal was active anywhere on the machine. A live goal in one chat (or an
+orphaned `pending` from an earlier experiment) blocked a legitimate goal in a
+different chat - seen live with three goals running. The guard is gone; the rule is
+now **one goal per chat**: a second `/goal` in the same chat replaces it (the old
+condition, check count and last note are written to `events.jsonl` as a `replace`
+entry first); another chat's goal never blocks a new one. Two chats that both use the
+shared `pending` slot get a slot each instead of one overwriting the other.
+
+**Bug: a placeholder could reach another chat's goal.** `resolveGoal` fell through to
+"the first active goal", so `evidence pending` in one chat wrote its proof into
+another chat's live goal, and `clear pending` deleted it - reproduced against a real
+goal in the audit. Now a bare `pending`/`default` means only this chat's goal (via
+`CURSOR_CONVERSATION_ID`, which the main chat's shell exports - observed in a
+transcript), else an unclaimed placeholder, else the machine's only goal; never a
+foreign chat's goal. `status`/`pause`/`resume`/`clear`/`evidence` resolve first and
+act on the resolved record.
+
+**Dead verb.** `goal.mjs stall` threw `ReferenceError: conversationId before
+initialization` because it read the binding above its `const`. Moved the declaration
+to the top of `main`.
+
+**Reload / restart / context.** No code change needed for the goal state itself: the
+condition, evidence, check history and binding are on disk and read fresh each turn,
+so a reloaded or restarted chat keeps driving the goal; a stale `*.lock` is broken;
+`loop_count` back at 0 cannot cap it; a paused/stopped goal stays paused. Documented,
+and pinned by the new proof. Caveat (Cursor's, not the goal's): the Stop hook only
+runs at the end of a turn, so reopening a window does not itself start a turn; the
+goal resumes on the first turn in that chat.
+
+**Proof.** `_proof_goal_lifecycle.mjs` 9/9 (new): foreign-chat goal accepted,
+same-chat replacement logged, placeholder isolation, env-var chat resolution, reload
+one-answer-per-generation with state off disk, restart (stale lock + loop_count 0 +
+paused stays paused), judge sees objective + newest turn or objective + evidence, and
+`stall` answers. `_proof_goal_interrupt` P7 now pins the replacement (it used to pin
+the refusal that was the bug). Red before green shown on `git show HEAD:bridge/goal.mjs`
+(refuses with exit 64; `clear pending` deletes the owner's goal). Offline suite
+**97/97**; undefined names 0/35.
 ## 2026-12-07 - 216: `/judge` and a real palette command
 
 The owner asked for the judge to be reachable like a native feature, not a script

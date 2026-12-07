@@ -68,7 +68,7 @@ export const MAX_FAILED_EVALS = 3;
 /** Consecutive identical "not met" checks that pause a goal (0 disables). */
 export const STALL_LIMIT = Number(process.env.FLASH_GOAL_STALL_LIMIT ?? 3);
 
-/** Every goal currently active, oldest first. Used to keep one at a time. */
+/** Every goal currently active, oldest first (for `list`, `status`, and warnings). */
 export function activeGoals() {
   let files = [];
   try { files = fs.readdirSync(goalDir()).filter((n) => n.endsWith(".json")); } catch { return []; }
@@ -215,13 +215,18 @@ export function parseGoalText(text) {
 export function startGoal(conversationId, condition, { now = Date.now(), global = false, bound = "", workspace = "" } = {}) {
   const text = String(condition ?? "").trim();
   if (!text) throw new Error("a goal needs a completion condition");
+  // The chat this goal is for: an explicit binding, else the id itself when it is
+  // a real chat. A placeholder (`pending`) is left unbound for the first stop to
+  // claim. Binding at start means the hook judges this chat and no other from the
+  // first stop after a reload or restart, with no adoption step to lose.
+  const owner = bound ? String(bound) : isChatId(conversationId) ? String(conversationId) : "";
   const goal = {
     version: 1,
     conversationId: String(conversationId || "default"),
     // The first real conversation whose stop judged this goal. With one chat open
     // that is this chat. A goal is then bound to it, so a second chat cannot be
     // driven by the same objective (Claude Code: one goal per session).
-    boundConversationId: bound ? String(bound) : "",
+    boundConversationId: owner,
     // Set when the owner stops the goal by hand. A manually stopped goal does not
     // resume itself, however many turns end afterwards.
     stoppedByUserAt: null,
@@ -540,11 +545,23 @@ export function mayDrive(goal, conversationId) {
 /**
  * Find the goal a command names. Exact id first; when that file does not exist
  * (the command wrote `pending` and the hook renamed it to the chat's real id),
- * fall back to the one active bound/global goal. This is what keeps
- * `evidence pending …`, `status`, `pause`, `resume` and `clear` working after
- * adoption, without the command ever needing to know the chat id.
+ * Cursor's own CURSOR_CONVERSATION_ID names the chat the command is running in,
+ * so the adopted record is still reachable exactly.
+ *
+ * A placeholder (`pending`, `pending-…`, `default`) is a slot, not a chat. It may
+ * only ever mean this chat's goal (via the exported id), an unclaimed placeholder,
+ * or the machine's only goal. It used to fall through to "the first active goal",
+ * which meant `evidence pending` in one chat wrote its proof into another chat's
+ * live goal and `clear pending` deleted it - observed on this machine. A real
+ * conversation id likewise only ever means that chat's own goal.
  */
 export function resolveGoal(conversationId) {
+  const wanted = String(conversationId);
+  const chat = String(process.env.CURSOR_CONVERSATION_ID || "").trim();
+  if (isPlaceholderId(wanted) && chat) {
+    const mine = readGoal(chat);
+    if (mine) return { id: chat, goal: mine };
+  }
   const direct = readGoal(conversationId);
   if (direct) return { id: conversationId, goal: direct };
   let files = [];
@@ -553,15 +570,35 @@ export function resolveGoal(conversationId) {
   for (const file of files) {
     try { rows.push({ id: path.basename(file, ".json"), goal: JSON.parse(fs.readFileSync(path.join(goalDir(), file), "utf8")) }); } catch { /* skip */ }
   }
-  const active = rows.filter((r) => r.goal.status === "active");
-  return (
-    active.find((r) => r.goal.boundConversationId === String(conversationId)) ||
-    active.find((r) => r.goal.boundConversationId) ||
-    active.find((r) => r.goal.global) ||
-    active[0] ||
-    rows[0] ||
-    null
-  );
+  if (isPlaceholderId(wanted)) {
+    // Unclaimed placeholder records, oldest first: the normal `/goal` path before
+    // the first stop adopts one.
+    const unclaimed = rows
+      .filter((r) => r.goal.status === "active" && !r.goal.boundConversationId && isPlaceholderId(r.id))
+      .sort((a, b) => Number(a.goal.createdAt || 0) - Number(b.goal.createdAt || 0));
+    if (unclaimed.length) return unclaimed[0];
+    // No ambiguity when the machine has exactly one goal (paused or completed
+    // included, so `/goal resume` and `/goal clear` reach it).
+    if (rows.length === 1) return rows[0];
+    return null;
+  }
+  return rows.find((r) => String(r.goal.boundConversationId || "") === wanted) || null;
+}
+
+/** An id that is a slot waiting for a chat, not a chat. */
+function isPlaceholderId(value) {
+  const v = String(value ?? "");
+  return v === "" || v === "default" || v === "pending" || v.startsWith("pending-");
+}
+
+/**
+ * A real Cursor conversation id is a UUID. A hand-typed label ("chat-a",
+ * "reversecursor-current", a truncated id a command chose) is not, so it must
+ * stay unbound until a stop carrying the real id adopts it - binding a label
+ * would make that goal undrivable (its own id never stops again).
+ */
+export function isChatId(value) {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(value ?? ""));
 }
 
 /** Record that the stop hook itself ran (delivery proof), before any judgement. */
@@ -725,6 +762,10 @@ async function main(argv) {
   const json = argv.includes("--json");
   const args = argv.filter((a) => a !== "--json");
   const verb = String(args[0] || "").toLowerCase();
+  // Declared before any verb reads it: `stall` used to reference this binding
+  // above its `const`, so the whole verb died with a ReferenceError instead of
+  // reporting the stall.
+  const conversationId = args[1] || process.env.FLASH_GOAL_CONVERSATION || "default";
   const out = (value, humanText = "") => {
     if (json) process.stdout.write(`${JSON.stringify(value ?? null)}\n`);
     else process.stdout.write(`${humanText || ""}\n`);
@@ -819,8 +860,6 @@ async function main(argv) {
     return;
   }
 
-  const conversationId = args[1] || process.env.FLASH_GOAL_CONVERSATION || "default";
-
   if (verb === "set" || verb === "set-any") {
     const wantGlobal = verb === "set-any" || args.includes("--global") || process.env.FLASH_GOAL_GLOBAL === "1";
     const condition = args.slice(2).filter((a) => a !== "--global").join(" ").trim();
@@ -837,18 +876,38 @@ async function main(argv) {
       process.exitCode = 64;
       return;
     }
-    // One goal at a time. More than one active goal is what let goals from
-    // different projects compete for the same chats. Pause or clear the live one.
-    const live = activeGoals();
-    if (live.length && !live.some((g) => g.conversationId === conversationId)) {
-      process.stdout.write(
-        `A goal is already active (${live.map((g) => g.conversationId).join(", ")}).\n` +
-          `Run \`node bridge/goal.mjs pause <id>\` or \`clear <id>\` before starting another.\n`,
-      );
-      process.exitCode = 64;
-      return;
+    // A goal belongs to a chat. A command cannot know its chat's internal id, so
+    // `pending` is the slot the first stop adopts. Two chats typing /goal at once
+    // must not overwrite one slot, so an already-unclaimed placeholder pushes the
+    // new goal to its own `pending-<hash>` slot (linkBoundGoal adopts any of them,
+    // oldest first).
+    let target = conversationId;
+    if (isPlaceholderId(conversationId)) {
+      const taken = activeGoals().some((g) => isPlaceholderId(g.conversationId) && !g.boundConversationId);
+      if (taken) target = `pending-${createHash("sha256").update(String(condition)).digest("hex").slice(0, 12)}`;
     }
-    const g = startGoal(conversationId, condition, { global: wantGlobal });
+    // One goal per chat, and only per chat. This guard used to refuse whenever ANY
+    // goal was active anywhere on the machine, so a live goal in another chat (or
+    // an orphaned `pending`) blocked a perfectly good new goal here - observed
+    // live when three goals were running. A second `/goal` in the SAME chat
+    // replaces that chat's goal, as `set` has always documented; the old record's
+    // condition and last check go to the event log first, so the history survives.
+    const existing = readGoal(target);
+    if (existing?.status === "active") {
+      event("replace", {
+        conversationId: target,
+        condition: existing.condition,
+        turns: existing.turnsEvaluated,
+        lastReason: existing.lastReason,
+      });
+      process.stdout.write(`Replacing this chat's goal: ${existing.condition}\n`);
+    }
+    const g = startGoal(target, condition, {
+      global: wantGlobal,
+      // A real id is this chat, so claim it now; a placeholder or a typed label is
+      // claimed by the first stop (linkBoundGoal).
+      bound: isChatId(target) ? target : "",
+    });
     out(g, `${human(g)}\n\nWork toward it now; after this turn a judge checks it and sends you the next turn until it passes.`);
     return;
   }
@@ -863,21 +922,26 @@ async function main(argv) {
     return;
   }
   if (verb === "status") {
-    const s = goalSummary(conversationId);
-    if (!s.goal) { out(null, "No goal set."); return; }
-    out(s.goal, human(s.goal));
+    // Resolve first: `pending`/`default` name a slot, so the record the sentence
+    // describes must be the chat's own goal, not the literal placeholder file.
+    const resolved = resolveGoal(conversationId);
+    if (!resolved) { out(null, "No goal set."); return; }
+    out(resolved.goal, human(resolved.goal));
     return;
   }
   if (verb === "evidence") {
     const text = args.slice(2).join(" ").trim();
     if (!text) { process.stdout.write("evidence needs the proof text (commands run and what they printed).\n"); process.exitCode = 64; return; }
-    const g = recordEvidence(conversationId, text);
-    out(g, g ? `Evidence recorded for ${conversationId}: ${text.slice(0, 160)}` : "No goal set.");
+    const resolved = resolveGoal(conversationId);
+    const g = resolved && recordEvidence(resolved.id, text);
+    out(g, g ? `Evidence recorded for ${resolved.id}: ${text.slice(0, 160)}` : "No goal set.");
     return;
   }
-  if (verb === "pause") { const g = pauseGoal(conversationId); out(g, g ? `Goal paused: ${g.condition}` : "No goal set."); return; }
-  if (verb === "resume") { const g = resumeGoal(conversationId); out(g, g ? `Goal resumed: ${g.condition}` : "Nothing to resume."); return; }
-  if (verb === "clear") { const g = clearGoal(conversationId); out(g, g ? `Goal cleared: ${g.condition}` : "No goal set."); return; }
+  // The control verbs also resolve first, so they act on the chat's own goal even
+  // when the caller typed `pending` (the hook renamed the record to the real id).
+  if (verb === "pause") { const r = resolveGoal(conversationId); const g = r && pauseGoal(r.id); out(g, g ? `Goal paused: ${g.condition}` : "No goal set."); return; }
+  if (verb === "resume") { const r = resolveGoal(conversationId); const g = r && resumeGoal(r.id); out(g, g ? `Goal resumed: ${g.condition}` : "Nothing to resume."); return; }
+  if (verb === "clear") { const r = resolveGoal(conversationId); const g = r && clearGoal(r.id); out(g, g ? `Goal cleared: ${g.condition}` : "No goal set."); return; }
 
   process.stdout.write(`unknown command: ${verb}\n\n${usage()}`);
   process.exitCode = 64;

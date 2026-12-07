@@ -290,9 +290,15 @@ export function pauseGoal(conversationId, reason = "paused by the user", { now =
 export function resumeGoal(conversationId, { now = Date.now() } = {}) {
   const resolved = resolveGoal(conversationId);
   const goal = resolved?.goal;
-  if (!goal || goal.status !== "paused") return null;
+  // `impossible` is resumable too. The judge calls a goal impossible when it sees
+  // a hard blocker, and "blocked until the user says continue" is the common case;
+  // if that were terminal, a manual stop would have permanently killed the goal
+  // (it did, once). Resume is the owner's override.
+  if (!goal || (goal.status !== "paused" && goal.status !== "impossible")) return null;
   goal.status = "active";
   goal.pausedAt = null;
+  goal.completedAt = null;
+  goal.completedReason = "";
   goal.consecutiveFailures = 0;
   // A resume is a fresh run: do not let the stall guard re-pause on the first
   // identical check just because the previous run ended that way.
@@ -301,6 +307,11 @@ export function resumeGoal(conversationId, { now = Date.now() } = {}) {
   // An explicit resume clears a manual stop; that is the only way it clears.
   goal.stoppedByUserAt = null;
   goal.stoppedReason = "";
+  // And it clears the verdict that ended the previous run, so the revived goal is
+  // not judged against a stale "blocked until the user says continue" reason.
+  goal.lastReason = "";
+  goal.skipReason = "";
+  goal.lastTurnKey = "";
   writeGoal(resolved.id, goal);
   event("resume", { conversationId: goal.conversationId });
   return goal;
@@ -439,6 +450,7 @@ export function evaluatorPrompt(goal, turnText) {
     'Answer with one JSON object and nothing else: {"met": true|false, "impossible": true|false, "reason": "one short sentence"}',
     '- met=true only when the evidence shows the condition holds now.',
     '- impossible=true only when the evidence shows the condition cannot be met (a hard blocker), not merely "not yet".',
+    '- A manual stop by the owner is NOT a hard blocker and NOT evidence about the condition: never answer impossible because the run was stopped, interrupted or cancelled. Judge only whether the work shown meets the condition.',
     '- If the evidence shows the agent stopped while work it itself lists as unfinished remains (words like "still open", "remaining", "not done yet", "what is left", "tell me to continue", "let me know"), met=false unless the condition is visibly satisfied.',
     "- Judge the LATEST turn in what you are shown. If it demonstrates that every part of the condition now holds (commands and their output, log lines, file names), met=true; do not withhold a pass because earlier turns in the transcript were still in progress.",
     "",

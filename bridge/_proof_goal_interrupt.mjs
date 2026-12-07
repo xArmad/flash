@@ -77,6 +77,24 @@ check("P0b a stopped goal goes quiet AND stays quiet on later clean turns", () =
   assert.equal(g.readGoal("chat-stop").stoppedByUserAt, null, "resume did not clear the stop");
 });
 
+check("P0c impossible is resumable, and a stop is never judged impossible", () => {
+  // The live failure: a manual STOP was judged impossible, and impossible used to
+  // be terminal, so the goal could never come back.
+  const fresh = fs.mkdtempSync(path.join(box, "imp-"));
+  process.env.FLASH_GOAL_DIR = path.join(fresh, "goals");
+  g.startGoal("chat-imp", "an objective", { global: true });
+  g.bindGoal("chat-imp");
+  g.recordVerdict("chat-imp", { met: false, impossible: true, reason: "blocked until the user says continue" });
+  assert.equal(g.readGoal("chat-imp").status, "impossible");
+  const back = g.resumeGoal("chat-imp");
+  assert.equal(back?.status, "active", "impossible could not be resumed");
+  assert.equal(g.readGoal("chat-imp").status, "active");
+  assert.equal(g.readGoal("chat-imp").completedReason, "", "the old impossible reason survived");
+  // And the judge's contract must forbid the mistake that caused it.
+  const prompt = g.evaluatorPrompt({ condition: "x" }, "the owner stopped the run");
+  assert.match(prompt, /manual stop by the owner is NOT a hard blocker/i);
+});
+
 check("P1 a goal from another project never speaks in this chat", () => {
   g.startGoal("chat-secondman", "Secondman mission", { global: true, workspace: "C:\\Users\\armad\\Documents\\Secondman" });
   g.bindGoal("chat-secondman");

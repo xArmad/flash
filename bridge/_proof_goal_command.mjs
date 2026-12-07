@@ -44,7 +44,11 @@ check("S2 the command carries the condition, stores it, and does not rely on the
   const body = text.replace(/^---[\s\S]*?---\s*/, "");
   const expanded = body.replaceAll("$ARGUMENTS", "every test in tests/ passes 3 runs in a row");
   if (!expanded.includes("every test in tests/ passes 3 runs in a row")) throw new Error("the condition does not reach the message");
-  if (!/goal\.mjs set/.test(expanded)) throw new Error("the command does not store the goal (goal.mjs set)");
+  // It must store the goal through the CLI. `set-any` is the current verb (it
+  // covers the `pending` placeholder that binds on the first stop), and plain
+  // `set` is the older one; either proves the command does not rely on the
+  // server's own /goal.
+  if (!/goal\.mjs"? set(-any)?/.test(expanded)) throw new Error("the command does not store the goal (goal.mjs set-any)");
   if (/^\/goal \$ARGUMENTS$/m.test(body.trim())) throw new Error("a bare /goal passthrough would be refused by the server");
 });
 

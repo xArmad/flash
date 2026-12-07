@@ -4,7 +4,37 @@ const crypto = require("crypto");
 const fs = require("fs");
 const net = require("net");
 const path = require("path");
-const { getControl, postControl, panelHtml, applyMessage, ensureOutcome, skillCapStatus, supervisorStatus, cursorPatchRecord } = require("./control");
+
+// If anything below fails to load (a missing file, a syntax error, a
+// library that moved), VS Code reports only "activating extension failed"
+// and nothing on disk says which line. Write the real error next to the
+// other patch state, and into the Flash output channel, then rethrow so
+// Cursor still shows its own message. (Seen live on 3.33.23: no activation
+// line and no reason; this is the reason.)
+function flashLoadError(err) {
+  const message = err && err.stack ? err.stack : String(err);
+  try {
+    const here = path.dirname(__filename);
+    const stateDir = path.join(here, "..", "state");
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.writeFileSync(path.join(stateDir, "extension-load-error.txt"), message + "\n", "utf8");
+  } catch { /* never mask the original error */ }
+  try {
+    const channel = vscode.window && typeof vscode.window.createOutputChannel === "function"
+      ? vscode.window.createOutputChannel("Flash")
+      : null;
+    if (channel) { channel.appendLine(message); channel.show(true); }
+  } catch { /* the channel is optional */ }
+}
+
+const { getControl, postControl, panelHtml, applyMessage, ensureOutcome, skillCapStatus, supervisorStatus, cursorPatchRecord } = (() => {
+  try {
+    return require("./control");
+  } catch (err) {
+    flashLoadError(err);
+    throw err;
+  }
+})();
 
 // The extension folder is a junction to <install>\bridge\flash-switch, so its
 // parent is the bridge on every machine; the old fixed path stays as a fallback.
@@ -860,6 +890,9 @@ function startMemoryGuard(options = {}) {
 }
 
 function activate(context) {
+  try {
+    fs.rmSync(path.join(__dirname, "..", "state", "extension-load-error.txt"), { force: true });
+  } catch { /* best-effort */ }
   runWorkbenchPatchers();
   const item = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 1000);
   item.command = "flash.controls";

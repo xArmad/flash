@@ -1,5 +1,36 @@
 # Changes
 
+## 2026-12-07 - 205: Flash is update-proof across Cursor 3.30.8 -> 3.33.23, and the update is done
+
+**Request.** Owner: "update cursor but I want to make sure that the flash extension is update-proof, after you make sure it is, go ahead and update cursor to the latest".
+
+**Goal beyond the request.** Not "the pill still shows after one install" but "any Cursor update leaves every Cursor-side Flash patch applied or visibly named, and the customer sees the pill come back with nobody in the loop".
+
+**One hop map (full-picture rule).**
+1. Cursor sends the order again. Closed: nothing in this change touches the request path; `_proof_provider_host` 4/4.
+2. A second cook starts while the first is going. Closed: unchanged; the healer still takes `flash-selfheal.lock` and `MultipleInstances=IgnoreNew`.
+3. The worker dies, compacts, or keeps a queued instruction. Closed: the watcher keeps its pidfile/adoption protocol; `_proof_s67_watcher`/`_proof_s67d_keeper` are in the 79/79 suite.
+4. A tool call is handed off twice. Closed: no tool/handoff change this turn.
+5. A Claude reply lands on the wrong conversation. Closed: no transport, routing or account change; doctor shows host ok, 2 Claude accounts, 4 OpenCode keys, active `2fb0eeae`.
+6. Switching accounts rewrites the login file. Closed: `account-ids`/`active.json` untouched.
+7. The switch the customer sees lags, or a second control appears. **Open, shipped:** the pill sits on the registry row and link this turn makes self-repairing; after the update `open-wait` answers `{"open":false}` and a connection on `:8771` exists, but I did not watch the status bar with my own eyes (computer-use screenshots came back unreadable). The owner can confirm one glance at the pill.
+
+**Before.** A Cursor update could silently undo three things: `patch-skill-desc-cap.mjs` required the exact 39-byte `function Nv(e){return(0,Re.Ti)(e,1536)}`, so one minifier rename made it `unknown` forever; nothing rebuilt Cursor's `extensions.json` row (the installer's copy of the link logic never touched the registry); a moved composer anchor left the strip absent with every check green (only the skill cap had a panel line); and the healer's wait for Cursor to exit (10 min) outlived the task's own 5-minute limit.
+
+**What changed.**
+- `skill-cap-shape.mjs` (new): the one description-cap pattern, in both spellings Cursor has shipped (`e.slice(0,1536)` and `(0,Re.Ti)(e,1536)`), named-group based, whitespace `\s*` (an earlier `\s+` let the engine backtrack and miss — caught by the proof). `patch-skill-desc-cap.mjs` and `skill-cap-watcher.mjs` both import it (one source per fact); no helper = `signature-not-found`, two = `signature-ambiguous`, file left byte-identical.
+- `flash-extension-link.mjs` (new): rebuilds the junction and the registry row the installer can wipe; keeps every other row; replaces a stale copy of our own folder, refuses a foreign one; `--wait-lock` waits for Cursor (a running window rewrites the old registry from memory). `install.ps1` and `flash-selfheal.ps1` both call it; the healer waits 240 s, inside its 5-minute task limit.
+- `patch-state.mjs` (new): one record (`bridge/state/cursor-patches.json`, `FLASH_PATCH_STATE` redirectable) with the state, the sentence and `ok` per patch. The three patchers and the link repair write it; `control.js` panel footer and `flash-doctor.mjs` (`cursor-patches` finding) read it, so a breakage shows a line instead of four green checks.
+- `_proof_s84_claude_api_key.mjs`: P8's fixture date is computed from now (the hardcoded 2026-12-01 had made it red from 2026-12-02 with the parser working).
+
+**Proof.**
+- `_proof_cursor_update_resilience.mjs` 12/12 on sandboxed Cursor trees; its U0 runs the patcher at `d4f24bd~1` and shows it failing the renamed-helper fixture (`signature-not-found`), so the green is not vacuous.
+- Offline suite **79/79** (was 76/78 at the start: `_proof_s84` P8 fixed, `_proof_api_body_depth` passes alone but needs more than the suite's 15 s under load). Undefined names 0/35. Reload preflight exit 0. Provider host proof 4/4.
+- `docs/CHANGES.md` entry and commits `d4f24bd` + `cc1d905`.
+
+**The update, live.** Latest stable 3.33.23 (`CursorUserSetup-x64-3.33.23.exe`, Inno user-setup — the same family as the installed `Cursor (User) 3.30.8`; the `win32-x64` API asset is an NSIS "GrokBuild" build and was not used). `/VERYSILENT` still raises a modal ("Grok Build is currently running"), dismissed through its default button, then the log reads `Installation process succeeded`, no reboot. On 3.33.23: version files say 3.33.23; the extension junction and all six registry rows survived the update; the cap helper is now `function Hx(e){return(0,Le.Ti)(e,9e15)}` (renamed, and the shape patch + the watcher's own short-poll applied it within 13 s of the file landing, `state=patched` in `skill-cap-watcher.log`); both workbench bundles carry `flash-usage-strip` and `flash-context-usage`; doctor 11/11 ok with `cursor-patches: Skill descriptions: On; Chat usage strip: On; Context usage overlay: On; Flash extension: On`; supervisor/host/engine healthy, Cursor proxy `127.0.0.1:65180`; a new Cursor 3.33.23 window is running and a connection to `:8771` exists.
+
+**Left.** The status-bar glance (hop 7) is the owner's to confirm. The publisher hook mirrors this to `xArmad/flash` on its next quiet window; installs elsewhere get the fix with their next release pull.
 ## 2026-11-30 - 204: Pi is gone from this computer and from Flash
 
 **Request.** Owner: "delete pi from my computer and make sure there isn't any pi code left in flash/reversecursor".

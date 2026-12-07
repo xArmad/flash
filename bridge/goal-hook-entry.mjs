@@ -67,6 +67,14 @@ async function pickGoal(ids) {
 
 let out = { followup_message: "" };
 try {
+  // Delivery proof: log this invocation before anything can fail. The payload's
+  // top-level keys are recorded once, so the real shape Cursor sends is known.
+  try {
+    const { recordHookInvocation } = await import("./goal.mjs");
+    recordHookInvocation(conversationIds(payload)[0] || "", {
+      keys: typeof payload === "object" && payload ? Object.keys(payload).slice(0, 20) : [],
+    });
+  } catch { /* a log cannot break a stop */ }
   const ids = conversationIds(payload);
   const runStart = payload && typeof payload === "object" && typeof payload["--start"] === "string" ? payload["--start"] : "";
   const pick = runStart || "";

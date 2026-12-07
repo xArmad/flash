@@ -354,11 +354,12 @@ export function followupFor(goal) {
 export function evaluatorPrompt(goal, turnText) {
   return [
     "You judge whether a coding agent's completion condition is met.",
-    "You see the condition and the agent's latest turn (its messages and tool output).",
+    "You see the condition and the evidence recorded for the current turn.",
     "You cannot run tools; judge only from what is shown.",
     'Answer with one JSON object and nothing else: {"met": true|false, "impossible": true|false, "reason": "one short sentence"}',
     '- met=true only when the evidence shows the condition holds now.',
     '- impossible=true only when the evidence shows the condition cannot be met (a hard blocker), not merely "not yet".',
+    '- If the evidence shows the agent stopped while work it itself lists as unfinished remains (words like "still open", "remaining", "not done yet", "what is left", "tell me to continue", "let me know"), met=false unless the condition is visibly satisfied.',
     "",
     `CONDITION:\n${goal.condition}`,
     "",
@@ -467,6 +468,26 @@ export function resolveGoal(conversationId) {
     rows[0] ||
     null
   );
+}
+
+/** Record that the stop hook itself ran (delivery proof), before any judgement. */
+export function recordHookInvocation(conversationId, detail = {}) {
+  event("hook-invoked", { conversationId: String(conversationId || ""), ...detail });
+}
+
+/** The delivery report: has the stop hook ever run, and when. */
+export function hookDeliveries(limit = 5) {
+  const file = path.join(goalDir(), "events.jsonl");
+  const out = [];
+  try {
+    for (const line of fs.readFileSync(file, "utf8").trim().split(/\r?\n/)) {
+      try {
+        const e = JSON.parse(line);
+        if (e.type === "hook-invoked") out.push(e);
+      } catch { /* skip */ }
+    }
+  } catch { /* no log */ }
+  return out.slice(-limit);
 }
 
 /** Bind a goal to the conversation that first judged it (one goal per session). */
@@ -590,6 +611,31 @@ async function main(argv) {
     if (!s.goal) { out(null, "No goal set."); return; }
     const g = s.goal;
     out(g, `Stall: ${g.noProgressCount || 0} identical "not met" checks in a row (limit ${STALL_LIMIT}).\n${g.status === "paused" ? `Goal paused: ${g.condition}\n` : ""}${g.lastReason ? `Last check: ${g.lastReason}` : ""}`);
+    return;
+  }
+  if (verb === "verify") {
+    const fired = hookDeliveries(5);
+    const configured = (() => {
+      try {
+        const cfg = JSON.parse(fs.readFileSync(path.join(HERE, "..", ".cursor", "hooks.json"), "utf8"));
+        return (cfg.hooks?.stop || []).some((h) => /goal-hook-entry\.mjs/.test(String(h?.command || "")));
+      } catch { return false; }
+    })();
+    const res = {
+      hookConfigured: configured,
+      hookEverRan: fired.length > 0,
+      lastRuns: fired,
+      says: !configured
+        ? "the stop hook is not in .cursor/hooks.json"
+        : fired.length === 0
+          ? "the hook is configured but has never run: Cursor is not calling it on stop (trust the workspace, reload the window, and check the payload keys after a turn)"
+          : `the hook has run ${fired.length === 1 ? "once" : `${fired.length}+ times`}; last at ${fired[fired.length - 1].at}`,
+    };
+    out(res);
+    if (!json) {
+      process.stdout.write(`${res.says}\n`);
+      for (const r of fired) process.stdout.write(`  ${r.at} conv=${r.conversationId || "(none)"} keys=${(r.keys || []).join(",") || "(none)"}\n`);
+    }
     return;
   }
 

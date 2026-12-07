@@ -1,5 +1,38 @@
 # Changes
 
+## 2026-12-07 - 212: the trap, and why the hook never fired
+
+**The failure the owner caught.** A turn ended with "what's still open" and a
+menu of unfinished items. A goal exists to make that impossible, so the system,
+not the apology, is what changed:
+- the judge's contract now names admitted open work as not-met ("still open",
+  "remaining", "not done yet", "what is left", "tell me to continue");
+- `AGENTS.md` forbids ending a turn on a list of open items;
+- `_proof_goal_open_items.mjs` 4/4 pins all of it.
+
+**Delivery made observable, and the answer was no.** Every hook invocation is
+now logged before any work (`hook-invoked`), and `goal.mjs verify` reports
+`configured` / `everRan` / `lastRuns` plus the payload's key names. Run live on
+this machine: `hookConfigured: true`, `hookEverRan: false` — Cursor had never
+called the stop hook, which is why the system could not have caught the trap.
+
+**The cause, from Cursor's own log.** The workspace hooks output channel says
+`ERROR: Failed to parse project hooks configuration` / `No project hooks
+configuration found`, while it loads the user layer fine ("Loaded 8 user hook(s)
+for steps: … stop …"). The project file is refused; the user file is what runs.
+So the goal hook is now merged into `~/.cursor/hooks.json` by
+`_install_goal_user_hooks.mjs` — keeping the owner's existing stop hook, adding
+exactly one Flash stop hook (node + real script, timeout 300, no loop cap).
+`_proof_goal_user_hooks.mjs` 5/5 (merge, idempotent, runnable command, remove,
+Cursor config shape).
+
+**Next stop is the proof.** On the first stop after Cursor reloads the user
+hooks, `goal.mjs verify` flips to `hookEverRan: true` and records the payload's
+real key names; from then on a not-met goal returns its own next turn.
+
+**Proof.** open-items 4/4, user-hooks 5/5, adoption 5/5, gaps 7/7, wiring 7/7,
+replica 8/8, hook 6/6, loop 5/5, command 5/5, concurrency 4/4; offline suite
+87/87; undefined names 0/35. Flash stayed on.
 ## 2026-12-07 - 211: in-depth gap review, and the judge was right to say not yet
 
 **The serious bug the review found.** `goal-hook-entry.mjs` called

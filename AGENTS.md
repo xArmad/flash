@@ -29,6 +29,11 @@ judges it and returns the next turn on its own — see `bridge/goal-hook-entry.m
 
 - Do not end a turn with a question that only asks permission to continue, and
   do not stop "to report". Keep taking the next concrete step.
+- **Never end a turn by listing work that is still open.** "What's still open",
+  "remaining", "next steps" and similar at the end of a turn are the exact
+  failure a goal exists to prevent. If you catch yourself writing one, the turn
+  is not over: do that work now, or if it truly needs the owner, one sentence
+  naming the decision — never a menu of unfinished items.
 - Report only at these points: the completion check is about to be run (one
   line, saying which check), the check passing (the goal is complete), a hard
   blocker that needs a human decision, or the user's own message.

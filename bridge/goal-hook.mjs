@@ -80,11 +80,12 @@ function parsePayload(raw) {
 /**
  * Ask the judge. `judgeCmd` may be an argv array ([exe, ...args]), the word
  * "node" (our goal-ask through Flash), or a custom command string (our own
- * config, so a shell is acceptable there — never user text). Returns
- * {met, impossible, reason} or throws.
+ * config). With nothing configured the judge is goal-ask through this same
+ * Node — the hook is run by Cursor with no environment, so it must have a
+ * working default. Returns {met, impossible, reason} or throws.
  */
 export function askJudge(prompt, judgeCmd) {
-  const cmd = judgeCmd ?? process.env.FLASH_GOAL_JUDGE ?? "";
+  const cmd = judgeCmd ?? process.env.FLASH_GOAL_JUDGE ?? "node";
   if (!cmd) throw new Error("no judge configured (FLASH_GOAL_JUDGE)");
   const opts = { input: prompt, encoding: "utf8", timeout: Number(process.env.FLASH_GOAL_JUDGE_TIMEOUT_MS) || 120000, windowsHide: true };
   let res;

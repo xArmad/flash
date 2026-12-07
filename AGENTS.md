@@ -22,6 +22,24 @@ the model honours it.
 - `/goal status` reports the objective, what is done, what is left, and the
   check's latest result. `/goal clear` drops it.
 
+### While a goal is active, the owner should never have to say "continue"
+
+A goal is meant to run for hours or days. So, with an active goal (the stop hook
+judges it and returns the next turn on its own — see `bridge/goal-hook-entry.mjs`):
+
+- Do not end a turn with a question that only asks permission to continue, and
+  do not stop "to report". Keep taking the next concrete step.
+- Report only at these points: the completion check is about to be run (one
+  line, saying which check), the check passing (the goal is complete), a hard
+  blocker that needs a human decision, or the user's own message.
+- Between those points, silence in the transcript is correct; progress shows in
+  tool calls and the goal's own `status`/`events.jsonl`, not in prose.
+- If a turn must end while the goal is unfinished (context, compaction, a tool
+  that needs approval), write one line naming the next step and let the hook
+  start it; never end with "let me know if you want me to continue".
+- Keep tokens for the work: no restating the plan every turn, no summaries of
+  what was already done unless the check needs them.
+
 ## What runs
 
 ```

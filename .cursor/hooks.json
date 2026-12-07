@@ -5,8 +5,8 @@
       {
         "type": "command",
         "command": "node \"C:\\Users\\armad\\Documents\\reversecursor\\bridge\\goal-hook-entry.mjs\"",
-        "timeout": 180,
-        "loop_limit": 25
+        "timeout": 300,
+        "loop_limit": null
       }
     ]
   }

@@ -1,5 +1,39 @@
 # Changes
 
+## 2026-12-07 - 209: the hook fires on live turns; no turn cap; quiet while a goal runs
+
+**Evidence the Stop hook is live.** `state/goals/events.jsonl` holds two
+`judge-error … no judge configured (FLASH_GOAL_JUDGE)` events at 08:39:26 and
+08:41:52 on the real goal, with conversation id `reversecursor-current`. Nothing
+in this session called `runOnce` at those times and with no judge argument;
+`goal-hook-entry.mjs` is that path, and only Cursor runs it. So the workspace's
+stop hook is being executed on live turns.
+
+**Why those two failed, and the fix.** The hook required
+`FLASH_GOAL_JUDGE`; Cursor runs a hook with no environment, so the default had
+to be the judge itself. `askJudge` now falls back to `"node"` (goal-ask through
+Flash). Verified in a spawned process with no `FLASH_GOAL_JUDGE`: the very next
+stop printed `{"followup_message":"Goal complete: reply mentions ORANGE"}` and
+reasoned from the turn text.
+
+**Days, not turns.** `.cursor/hooks.json` had `loop_limit: 25`, which would have
+stopped a long goal on the second day. It is `null` (the validator's own "no
+limit"), the judge timeout is 300 s, and `_proof_goal_wiring.mjs` E7 fails if a
+cap ever comes back.
+
+**Quiet while the goal runs.** `AGENTS.md` now says what the owner asked for:
+with an active goal, never end a turn asking permission to continue, do not stop
+to report, speak only when the completion check is about to run, when it passes,
+on a hard blocker needing a human decision, or when the owner writes. Everything
+else is tool calls and the goal's own `events.jsonl`.
+
+**Note on the two live checks.** They came from turns where the agent had
+already said it was stopping; they were not yet the hook starting a new turn.
+The failure path still says something useful (`Goal paused: …`), but only after
+three failures; an operational failure now pauses rather than nagging.
+
+**Proof.** Wiring 7/7 (E1-E7), hook 6/6, replica 8/8, command 5/5; offline suite
+83/83; undefined names 0/35. Flash stayed on.
 ## 2026-12-07 - 208: the goal's Stop hook is wired, and a global goal judges this chat
 
 **What changed since 207.** Cursor runs command hooks from `.cursor/hooks.json`

@@ -124,5 +124,14 @@ check("E6 a finished goal prints nothing on the next stop", () => {
   assert.equal(second.followup_message, "");
 });
 
+check("E7 a goal may run for days: the stop hook has no loop cap", () => {
+  const file = path.join(HERE, "..", ".cursor", "hooks.json");
+  const cfg = JSON.parse(fs.readFileSync(file, "utf8"));
+  const script = cfg.hooks.stop.find((s) => /goal-hook-entry\.mjs/.test(String(s?.command || "")));
+  assert.ok(script, "the goal hook is not in .cursor/hooks.json");
+  assert.equal(script.loop_limit, null, `loop_limit is ${script.loop_limit}; null means no cap`);
+  assert.ok(script.timeout >= 120, "the judge needs at least two minutes on a slow turn");
+});
+
 console.log(`goal wiring: ${pass}/${pass + fail} passed`);
 process.exitCode = fail ? 1 : 0;

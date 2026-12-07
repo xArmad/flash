@@ -42,6 +42,9 @@ import * as goal from "./goal.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
+/** Cursor's loop_count ceiling before a follow-up would fight the client. */
+export const MAX_FOLLOWUP_LOOPS = Number(process.env.FLASH_GOAL_MAX_LOOPS || 25);
+
 /** Small file reader for the judge config (missing or broken = null). */
 function readJson(file) {
   try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return null; }
@@ -246,6 +249,51 @@ export function runOnce({ conversationId, payload, judgeCmd } = {}) {
   // One goal per session, as in Claude Code: a goal already driven by another
   // conversation is not judged here, so a second chat cannot inherit it.
   if (!goal.mayDrive(current, conversationId)) return { followup_message: "" };
+  // A goal belongs to a project. If this chat is opened on a different one, the
+  // goal is not judged here at all - that is how a Secondman goal reached a
+  // bloupsie chat.
+  if (!goal.sameWorkspace(current.boundWorkspace || current.workspace, workspaceOf(payload))) {
+    goal.recordSkip(conversationId, "another project");
+    return { followup_message: "" };
+  }
+  // Only inject after a turn that actually finished. An aborted, cancelled or
+  // errored turn is not a place to start the next one: injecting there is what
+  // cut a generation off mid-sentence.
+  const turnState = turnStateOf(payload);
+  if (turnState !== "ok") {
+    goal.recordSkip(conversationId, `turn ${turnState}`);
+    return { followup_message: "" };
+  }
+  // The owner stopping the generation is an instruction: go quiet now, and stay
+  // quiet until they resume. Saying "not met, continue" after a manual stop is
+  // exactly the loop the owner had to fight with STOP.
+  const stopped = detectUserStop(payload);
+  if (stopped) {
+    goal.noteUserStop(conversationId, stopped);
+    return { followup_message: "" };
+  }
+  // A turn that ended by handing work to subagents, background tasks or a running
+  // process is WAITING, not unfinished. Prompting it here is what produced
+  // "I'll continue when the subagents come back" followed by an interrupt.
+  const waiting = waitingForBackground(turnTextFrom(payload));
+  if (waiting) {
+    goal.recordSkip(conversationId, `waiting: ${waiting}`);
+    return { followup_message: "" };
+  }
+  // Cursor's own loop counter is a hard cap: past it, a follow-up would fight the
+  // client instead of helping the goal.
+  const loops = Number(payload?.loop_count);
+  if (Number.isFinite(loops) && loops >= MAX_FOLLOWUP_LOOPS) {
+    goal.recordSkip(conversationId, `loop_count ${loops}`);
+    return { followup_message: "" };
+  }
+  // One follow-up per turn: a repeated stop for the same turn (a retry, a
+  // re-render) must not queue a second prompt.
+  const turnKey = String(payload?.generation_id || payload?.session_id || "");
+  if (turnKey && current.lastTurnKey === turnKey) {
+    goal.recordSkip(conversationId, "same turn already answered");
+    return { followup_message: "" };
+  }
   // Claim it on the first judgement: from now on only this conversation drives it.
   if (!current.boundConversationId) current = goal.bindGoal(conversationId) || current;
   const turn = turnTextFrom(payload);
@@ -262,9 +310,119 @@ export function runOnce({ conversationId, payload, judgeCmd } = {}) {
     const after = goal.recordFailure(conversationId, error instanceof Error ? error.message : String(error));
     return { followup_message: after?.status === "paused" ? goal.followupFor(after) : "" };
   }
-  const after = goal.recordVerdict(conversationId, verdict);
+  const after = goal.recordVerdict(conversationId, verdict, { turnKey });
   // Finished goals report once; active goals get the next turn.
   return { followup_message: goal.followupFor(after) };
+}
+
+/**
+ * Does the turn say it is waiting on something that will finish on its own?
+ *
+ * The agent's own words are the signal: "I'll continue when the subagents come
+ * back", "waiting for the background task", "the build is still running". A
+ * goal may not prompt such a turn - the work is in flight, and a follow-up
+ * interrupts it. Returns the matched phrase, or "" when the turn is not waiting.
+ */
+export function waitingForBackground(turnText) {
+  const text = String(turnText ?? "");
+  if (!text.trim()) return "";
+  const patterns = [
+    /\b(wait|waiting|waits)\b[^.]{0,80}\b(sub-?agents?|background|tasks?|jobs?|workers?|process(?:es)?|runs?|builds?|tests?)\b/i,
+    /\b(sub-?agents?|background tasks?|background jobs?|workers?)\b[^.]{0,60}\b(are|is|still|come back|return|finish|complete|running|working)\b/i,
+    /\b(once|when|after)\b[^.]{0,60}\b(sub-?agents?|background|tasks?|jobs?)\b[^.]{0,40}\b(come back|return|finish|complete|done)\b/i,
+    // Something EXTERNAL is still running. "still working on the tests" is the
+    // agent describing its own progress and must not count.
+    /\b(still|currently)\s+(running|in progress|building|processing|compiling)\b/i,
+    /\bI(?:'ll| will)\s+(continue|resume|pick (?:this )?up)\b[^.]{0,80}\b(after|when|once)\b/i,
+    /\bleft (?:it )?running\b|\brunning in the background\b|\basynchronously\b/i,
+  ];
+  for (const re of patterns) {
+    const m = text.match(re);
+    if (m) return m[0].replace(/\s+/g, " ").slice(0, 80);
+  }
+  return "";
+}
+
+/**
+ * Did the owner stop this generation?
+ *
+ * Two independent signals, because a single unverified field is not enough:
+ *   1. the transcript's own end-of-turn record - Cursor writes `turn_ended` with
+ *      a non-success status when a generation is aborted, and the stop hook is
+ *      handed that transcript path;
+ *   2. the stop payload's `status`, when Cursor sends one.
+ * Either one means "the owner pressed stop", which is an instruction, not a
+ * verdict: the goal must go quiet until the owner resumes it.
+ */
+export function detectUserStop(payload) {
+  const p = payload && typeof payload === "object" ? payload : {};
+  const state = turnStateOf(p);
+  if (state === "aborted" || state === "error") return `turn ${state}`;
+  const record = transcriptTurnStatus(p);
+  if (record === "aborted" || record === "error") return `transcript turn ${record}`;
+  return "";
+}
+
+/**
+ * The status of the newest `turn_ended` record in the transcript the payload
+ * points at. "" when there is none or it cannot be read.
+ */
+export function transcriptTurnStatus(payload) {
+  const p = payload && typeof payload === "object" ? payload : {};
+  const target = String(p.transcript_path || "");
+  if (!target) return "";
+  let file = target;
+  try {
+    if (fs.statSync(target).isDirectory()) {
+      const files = fs.readdirSync(target).filter((n) => n.endsWith(".jsonl"));
+      const named = files.find((n) => p.conversation_id && n.startsWith(p.conversation_id));
+      const pick = named || files[0];
+      if (!pick) return "";
+      file = path.join(target, pick);
+    }
+  } catch {
+    return "";
+  }
+  try {
+    const st = fs.statSync(file);
+    const start = Math.max(0, st.size - 200000);
+    const buf = Buffer.alloc(st.size - start);
+    const fd = fs.openSync(file, "r");
+    try { fs.readSync(fd, buf, 0, buf.length, start); } finally { fs.closeSync(fd); }
+    const rows = buf.toString("utf8").split(/\r?\n/).filter(Boolean);
+    for (let i = rows.length - 1; i >= 0 && i >= rows.length - 40; i -= 1) {
+      try {
+        const o = JSON.parse(rows[i]);
+        if (o && o.type === "turn_ended") return String(o.status || "").toLowerCase();
+      } catch { /* keep scanning older rows */ }
+    }
+  } catch { /* unreadable transcript is not evidence */ }
+  return "";
+}
+
+/** The project this stop belongs to, from the payload Cursor sends. */
+export function workspaceOf(payload) {
+  const p = payload && typeof payload === "object" ? payload : {};
+  const roots = p.workspace_roots;
+  if (Array.isArray(roots) && roots.length && typeof roots[0] === "string") return roots[0];
+  if (typeof roots === "string" && roots) return roots;
+  return String(p.workspace || p.workspaceRoot || p.cwd || "");
+}
+
+/**
+ * Did the turn this stop reports actually finish? Cursor sends `status`; anything
+ * that is not a clean success (aborted, cancelled, error) must not be followed by
+ * another prompt, because the owner or the client already stopped that turn.
+ */
+export function turnStateOf(payload) {
+  const p = payload && typeof payload === "object" ? payload : {};
+  const raw = p.status ?? p.turn_status ?? p.reason;
+  if (raw === undefined || raw === null || raw === "") return "ok"; // older clients: do not block
+  const s = String(raw).toLowerCase();
+  if (["success", "ok", "completed", "done", "stop", "stopped", "end_turn", "finished"].includes(s)) return "ok";
+  if (["abort", "aborted", "cancelled", "canceled", "interrupted", "user_stop", "stopped_by_user"].includes(s)) return "aborted";
+  if (["error", "failed", "failure", "timeout"].includes(s)) return "error";
+  return "ok"; // an unknown status is not evidence of an abort
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))) {

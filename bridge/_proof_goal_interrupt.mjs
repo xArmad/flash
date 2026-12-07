@@ -1,0 +1,155 @@
+#!/usr/bin/env node
+/**
+ * @proof-kind offline
+ *
+ * The owner's four interruptions, each as its own regression test:
+ *
+ *   P1  a goal from another PROJECT never speaks in this chat
+ *   P2  an aborted / errored / user-stopped turn is never followed up
+ *   P3  a turn waiting on subagents or background work is never followed up
+ *   P4  the same generation is answered once, not twice
+ *   P5  Cursor's loop_count ceiling is respected
+ *   P6  a chat with its own goal still gets its follow-up (nothing over-blocked)
+ *   P7  a second goal is refused while one is active
+ *
+ * Usage: node bridge/_proof_goal_interrupt.mjs
+ */
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const box = fs.mkdtempSync(path.join(os.tmpdir(), "goal-int-proof-"));
+process.env.FLASH_GOAL_DIR = path.join(box, "goals");
+const g = await import("./goal.mjs");
+const { runOnce, waitingForBackground, turnStateOf, detectUserStop, transcriptTurnStatus } = await import("./goal-hook.mjs");
+
+let pass = 0;
+let fail = 0;
+const check = (name, fn) => {
+  try { fn(); pass += 1; console.log(`PASS ${name}`); } catch (e) { fail += 1; console.log(`FAIL ${name}: ${e.message}`); }
+};
+
+const judge = (met = false) => {
+  const file = path.join(box, `j-${Math.random().toString(36).slice(2)}.mjs`);
+  fs.writeFileSync(file, `let s='';process.stdin.on('data',c=>s+=c);process.stdin.on('end',()=>process.stdout.write(${JSON.stringify(JSON.stringify({ met, reason: met ? "done" : "not yet" }))}));\n`, "utf8");
+  return [process.execPath, file];
+};
+const run = (conversationId, payload) => runOnce({ conversationId, payload, judgeCmd: judge() });
+
+check("P0 the owner stopping the generation is detected and respected", () => {
+  // 0a: the payload says so.
+  assert.equal(detectUserStop({ status: "aborted" }), "turn aborted");
+  // 0b: the payload is silent but the transcript recorded the abort.
+  const dir = fs.mkdtempSync(path.join(box, "tr-"));
+  const file = path.join(dir, "conv-x.jsonl");
+  fs.writeFileSync(file, [
+    JSON.stringify({ role: "assistant", message: { content: [{ type: "text", text: "half a sentence" }] } }),
+    JSON.stringify({ type: "turn_ended", status: "aborted" }),
+  ].join("\n"), "utf8");
+  assert.equal(transcriptTurnStatus({ transcript_path: dir }), "aborted");
+  assert.equal(detectUserStop({ transcript_path: dir }), "transcript turn aborted");
+  // A clean transcript is not a stop.
+  fs.writeFileSync(file, `${JSON.stringify({ type: "turn_ended", status: "success" })}\n`, "utf8");
+  assert.equal(detectUserStop({ transcript_path: dir }), "");
+});
+
+check("P0b a stopped goal goes quiet AND stays quiet on later clean turns", () => {
+  g.startGoal("chat-stop", "an objective", { global: true, workspace: "C:\\Users\\armad\\Documents\\Secondman" });
+  g.bindGoal("chat-stop");
+  const dir = fs.mkdtempSync(path.join(box, "tr2-"));
+  fs.writeFileSync(path.join(dir, "c.jsonl"), `${JSON.stringify({ type: "turn_ended", status: "aborted" })}\n`, "utf8");
+  const stopped = run("chat-stop", { transcript_path: dir, conversation_id: "chat-stop", workspace_roots: ["C:\\Users\\armad\\Documents\\Secondman"] });
+  assert.equal(stopped.followup_message, "", "it prompted after a manual stop");
+  const goal = g.readGoal("chat-stop");
+  assert.equal(goal.status, "paused", `expected paused after a stop, got ${goal.status}`);
+  assert.ok(goal.stoppedByUserAt, "the stop was not recorded");
+  // A later, perfectly clean turn must not resurrect it.
+  const later = run("chat-stop", { status: "success", transcript: "all good now", generation_id: "gen-later", workspace_roots: ["C:\\Users\\armad\\Documents\\Secondman"] });
+  assert.equal(later.followup_message, "", "a stopped goal resumed itself on a later turn");
+  assert.equal(g.readGoal("chat-stop").status, "paused");
+  // Only an explicit resume brings it back.
+  g.resumeGoal("chat-stop");
+  assert.equal(g.readGoal("chat-stop").status, "active");
+  assert.equal(g.readGoal("chat-stop").stoppedByUserAt, null, "resume did not clear the stop");
+});
+
+check("P1 a goal from another project never speaks in this chat", () => {
+  g.startGoal("chat-secondman", "Secondman mission", { global: true, workspace: "C:\\Users\\armad\\Documents\\Secondman" });
+  g.bindGoal("chat-secondman");
+  // Same chat id reused in a different project directory: must stay silent.
+  const out = run("chat-secondman", { status: "success", transcript: "working", workspace_roots: ["C:\\Users\\armad\\Documents\\blooupsie"] });
+  assert.equal(out.followup_message, "", `IT SPOKE ACROSS PROJECTS: ${out.followup_message.slice(0, 100)}`);
+});
+
+check("P2 an aborted, errored or user-stopped turn is never followed up", () => {
+  for (const status of ["aborted", "cancelled", "interrupted", "error", "failed"]) {
+    const out = run("chat-secondman", { status, transcript: "I was cut off", workspace_roots: ["C:\\Users\\armad\\Documents\\Secondman"] });
+    assert.equal(out.followup_message, "", `it injected after a "${status}" turn`);
+  }
+});
+
+check("P3 a turn waiting on subagents or background work is never followed up", () => {
+  const phrases = [
+    "I'll continue working after the subagents come back from their work.",
+    "Waiting for the background task to finish before proceeding.",
+    "The build is still running; once it completes I will check the output.",
+    "I've left the harvest running in the background.",
+  ];
+  for (const transcript of phrases) {
+    assert.ok(waitingForBackground(transcript), `not recognised as waiting: ${transcript}`);
+    const out = run("chat-secondman", { status: "success", transcript, workspace_roots: ["C:\\Users\\armad\\Documents\\Secondman"] });
+    assert.equal(out.followup_message, "", `it interrupted a waiting turn: ${transcript}`);
+  }
+  // The opposite failure matters as much: an agent describing its OWN progress
+  // must still be followed up, or the goal silently stalls.
+  for (const transcript of ["still working", "I am still working through the failures", "I made progress on the parser."]) {
+    assert.equal(waitingForBackground(transcript), "", `false positive on ordinary progress: ${transcript}`);
+  }
+});
+
+check("P4 the same generation is answered once, not twice", () => {
+  const payload = { status: "success", transcript: "normal work, no waiting", generation_id: "gen-42", workspace_roots: ["C:\\Users\\armad\\Documents\\Secondman"] };
+  const first = run("chat-secondman", payload);
+  assert.match(first.followup_message, /Continue working/, "the first stop should have answered");
+  const second = run("chat-secondman", payload);
+  assert.equal(second.followup_message, "", "the same generation was answered twice");
+});
+
+check("P5 Cursor's loop_count ceiling is respected", () => {
+  const out = run("chat-secondman", { status: "success", transcript: "normal work", loop_count: 99, generation_id: "gen-99" });
+  assert.equal(out.followup_message, "", "it ignored loop_count");
+});
+
+check("P6 a chat's own goal still gets its follow-up", () => {
+  g.clearGoal("chat-secondman");
+  g.startGoal("chat-alive", "a real objective", { global: true, workspace: "C:\\Users\\armad\\Documents\\Secondman" });
+  g.bindGoal("chat-alive");
+  const out = run("chat-alive", { status: "success", transcript: "made progress", generation_id: "gen-1", workspace_roots: ["C:\\Users\\armad\\Documents\\Secondman"] });
+  assert.match(out.followup_message, /Continue working/, "the real owner lost its follow-up");
+});
+
+check("P7 a second goal is refused while one is active", () => {
+  const cli = path.join(HERE, "goal.mjs");
+  const out = spawnSync(process.execPath, [cli, "set-any", "pending", "a second objective"], {
+    encoding: "utf8",
+    timeout: 60000,
+    env: { ...process.env, FLASH_GOAL_DIR: process.env.FLASH_GOAL_DIR },
+  });
+  assert.equal(out.status, 64, `exit ${out.status}: ${out.stdout}`);
+  assert.match(out.stdout, /already active/);
+});
+
+check("turnStatus mapping is exact", () => {
+  assert.equal(turnStateOf({ status: "success" }), "ok");
+  assert.equal(turnStateOf({ status: "aborted" }), "aborted");
+  assert.equal(turnStateOf({ status: "error" }), "error");
+  assert.equal(turnStateOf({}), "ok", "a payload with no status must not block older clients");
+});
+
+fs.rmSync(box, { recursive: true, force: true });
+console.log(`goal interrupt: ${pass}/${pass + fail} passed`);
+process.exitCode = fail ? 1 : 0;

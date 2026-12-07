@@ -64,23 +64,38 @@ async function pickGoal(ids) {
 
 let out = { followup_message: "" };
 try {
-  // Delivery proof: log this invocation before anything can fail. The payload's
-  // top-level keys are recorded once, so the real shape Cursor sends is known.
+  // Delivery proof: log this invocation before anything can fail. Keys AND the
+  // few values that decide behaviour are recorded, so "what does a manual stop
+  // actually send?" is answered by evidence, not a guess. Transcripts and ids are
+  // never logged; only status, loop_count and the generation id's shape.
   try {
     const { recordHookInvocation } = await import("./goal.mjs");
+    const safe = (v) => (typeof v === "string" || typeof v === "number" ? String(v).slice(0, 40) : typeof v);
     recordHookInvocation(conversationIds(payload)[0] || "", {
       keys: typeof payload === "object" && payload ? Object.keys(payload).slice(0, 20) : [],
+      values: typeof payload === "object" && payload
+        ? {
+            status: safe(payload.status),
+            loop_count: safe(payload.loop_count),
+            hasGeneration: Boolean(payload.generation_id),
+            hookEvent: safe(payload.hook_event_name),
+            roots: Array.isArray(payload.workspace_roots) ? payload.workspace_roots.length : safe(payload.workspace_roots),
+          }
+        : {},
     });
   } catch { /* a log cannot break a stop */ }
   const ids = conversationIds(payload);
   // The goal command cannot know this chat's internal id. Adopt a goal for the
   // real conversation BEFORE picking one, so the judge rules on this chat's goal.
   const conversationId = ids[0] || "";
+  // The project this chat is open on. A goal from another project is never adopted.
+  const roots = payload && typeof payload === "object" ? payload.workspace_roots : "";
+  const workspace = Array.isArray(roots) ? roots[0] || "" : typeof roots === "string" ? roots : "";
 
   if (conversationId) {
     try {
       const { linkBoundGoal } = await import("./goal.mjs");
-      linkBoundGoal(conversationId);
+      linkBoundGoal(conversationId, workspace);
     } catch { /* a link never breaks a stop */ }
   }
 

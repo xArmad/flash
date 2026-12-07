@@ -68,6 +68,39 @@ export const MAX_FAILED_EVALS = 3;
 /** Consecutive identical "not met" checks that pause a goal (0 disables). */
 export const STALL_LIMIT = Number(process.env.FLASH_GOAL_STALL_LIMIT ?? 3);
 
+/** Every goal currently active, oldest first. Used to keep one at a time. */
+export function activeGoals() {
+  let files = [];
+  try { files = fs.readdirSync(goalDir()).filter((n) => n.endsWith(".json")); } catch { return []; }
+  const rows = [];
+  for (const file of files) {
+    try {
+      const g = JSON.parse(fs.readFileSync(path.join(goalDir(), file), "utf8"));
+      if (g.status === "active") rows.push(g);
+    } catch { /* skip */ }
+  }
+  return rows.sort((a, b) => Number(a.createdAt || 0) - Number(b.createdAt || 0));
+}
+
+/** One comparable form for a workspace root (lower-case, no trailing slash). */export function normalizeWorkspace(value) {
+  let v = String(value ?? "").trim();
+  if (!v) return "";
+  try { v = decodeURIComponent(v); } catch { /* keep as typed */ }
+  // file:///c:/Users/... -> c:/Users/...  (the leading slash after the scheme is
+  // an artifact of the URL form, not part of a Windows path)
+  v = v.replace(/^file:\/\//i, "").replace(/^\/+([a-z]:)/i, "$1");
+  v = v.replace(/\\/g, "/").replace(/\/+$/, "");
+  return v.toLowerCase();
+}
+
+/** True when two workspace values name the same project (or one is unknown). */
+export function sameWorkspace(a, b) {
+  const x = normalizeWorkspace(a);
+  const y = normalizeWorkspace(b);
+  if (!x || !y) return true; // unknown never blocks a legitimate chat
+  return x === y || x.endsWith(`/${y}`) || y.endsWith(`/${x}`);
+}
+
 export function goalDir() {
   return process.env.FLASH_GOAL_DIR || path.join(HERE, "state", "goals");
 }
@@ -179,7 +212,7 @@ export function parseGoalText(text) {
   return { type: "set", condition: arg.slice(0, MAX_CONDITION) };
 }
 
-export function startGoal(conversationId, condition, { now = Date.now(), global = false, bound = "" } = {}) {
+export function startGoal(conversationId, condition, { now = Date.now(), global = false, bound = "", workspace = "" } = {}) {
   const text = String(condition ?? "").trim();
   if (!text) throw new Error("a goal needs a completion condition");
   const goal = {
@@ -189,6 +222,19 @@ export function startGoal(conversationId, condition, { now = Date.now(), global 
     // that is this chat. A goal is then bound to it, so a second chat cannot be
     // driven by the same objective (Claude Code: one goal per session).
     boundConversationId: bound ? String(bound) : "",
+    // Set when the owner stops the goal by hand. A manually stopped goal does not
+    // resume itself, however many turns end afterwards.
+    stoppedByUserAt: null,
+    stoppedReason: "",
+    // The project this goal belongs to. A goal must never speak in a chat opened
+    // on a different project, however it was addressed.
+    boundWorkspace: workspace ? normalizeWorkspace(workspace) : "",
+    workspace: workspace ? normalizeWorkspace(workspace) : "",
+    lastInjectedAt: null,
+    // The generation this goal already answered, so a repeated stop for the same
+    // turn cannot queue a second prompt.
+    lastTurnKey: "",
+    skipReason: "",
     condition: text.slice(0, MAX_CONDITION),
     status: "active",
     global: Boolean(global) || process.env.FLASH_GOAL_GLOBAL === "1",
@@ -207,6 +253,25 @@ export function startGoal(conversationId, condition, { now = Date.now(), global 
   };
   writeGoal(conversationId, goal);
   event("set", { conversationId: goal.conversationId, condition: goal.condition });
+  return goal;
+}
+
+/**
+ * The owner stopped the generation. This is not a pause the system chose and not
+ * a "not met" verdict - it is a direct instruction, so the goal stays quiet until
+ * the owner resumes it. Recorded with when and why so status explains the silence.
+ */
+export function noteUserStop(conversationId, reason = "the owner stopped the generation", { now = Date.now() } = {}) {
+  const resolved = resolveGoal(conversationId);
+  const goal = resolved?.goal;
+  if (!goal || goal.status !== "active") return null;
+  goal.status = "paused";
+  goal.pausedAt = now;
+  goal.stoppedByUserAt = now;
+  goal.stoppedReason = String(reason || "").slice(0, 200);
+  goal.lastReason = "stopped by you";
+  writeGoal(resolved.id, goal);
+  event("user-stop", { conversationId: goal.conversationId, reason: goal.stoppedReason });
   return goal;
 }
 
@@ -233,6 +298,9 @@ export function resumeGoal(conversationId, { now = Date.now() } = {}) {
   // identical check just because the previous run ended that way.
   goal.lastNoProgressSignature = "";
   goal.noProgressCount = 0;
+  // An explicit resume clears a manual stop; that is the only way it clears.
+  goal.stoppedByUserAt = null;
+  goal.stoppedReason = "";
   writeGoal(resolved.id, goal);
   event("resume", { conversationId: goal.conversationId });
   return goal;
@@ -251,13 +319,25 @@ export function clearGoal(conversationId) {
   return goal;
 }
 
-export function recordVerdict(conversationId, verdict, { now = Date.now() } = {}) {
-  return updateGoal(conversationId, (goal) => applyVerdict(goal, verdict, now));
+export function recordVerdict(conversationId, verdict, { now = Date.now(), turnKey = "" } = {}) {
+  return updateGoal(conversationId, (goal) => applyVerdict(goal, verdict, now, turnKey));
+}
+
+/** Record why a stop was not answered, so the log explains every silence. */
+export function recordSkip(conversationId, reason) {
+  const goal = readGoal(conversationId);
+  if (!goal) return null;
+  goal.skipReason = String(reason || "").slice(0, 200);
+  writeGoal(conversationId, goal);
+  event("skip", { conversationId: goal.conversationId, reason: goal.skipReason });
+  return goal;
 }
 
 /** The pure "apply one verdict" step, run under the goal's lock. */
-function applyVerdict(goal, verdict, now) {
+function applyVerdict(goal, verdict, now, turnKey = "") {
   if (!goal || goal.status !== "active") return goal;
+  goal.lastTurnKey = String(turnKey || "");
+  goal.skipReason = "";
   goal.turnsEvaluated += 1;
   goal.lastEvaluatedAt = now;
   goal.lastReason = String(verdict.reason ?? "").slice(0, 2000);
@@ -541,7 +621,7 @@ export function bindGoal(conversationId) {
  * and the goal is bound to it. This is what makes `/goal` inside Cursor behave
  * like a session goal instead of a loose global one.
  */
-export function linkBoundGoal(conversationId) {
+export function linkBoundGoal(conversationId, workspace = "") {
   if (!conversationId) return null;
   if (readGoal(conversationId)) return null; // that chat already has a goal
   let files = [];
@@ -556,6 +636,9 @@ export function linkBoundGoal(conversationId) {
     let g;
     try { g = JSON.parse(fs.readFileSync(path.join(goalDir(), file), "utf8")); } catch { continue; }
     if (g.status !== "active" || !g.global || g.boundConversationId) continue;
+    // A goal that knows its project may only be adopted in the same project.
+    const home = g.boundWorkspace || g.workspace || "";
+    if (home && workspace && !sameWorkspace(home, workspace)) continue;
     unclaimed.push({ file, goal: g });
   }
   const stored = (g) => String(g.conversationId || "");
@@ -565,7 +648,12 @@ export function linkBoundGoal(conversationId) {
   ];
   for (const { file, goal: g } of candidates) {
     const from = path.join(goalDir(), file);
-    const moved = { ...g, conversationId: String(conversationId), boundConversationId: String(conversationId) };
+    const moved = {
+      ...g,
+      conversationId: String(conversationId),
+      boundConversationId: String(conversationId),
+      boundWorkspace: workspace ? normalizeWorkspace(workspace) : String(g.boundWorkspace || g.workspace || ""),
+    };
     writeGoal(conversationId, moved);
     try { fs.rmSync(from, { force: true }); } catch { /* both may be the same path */ }
     event("bind", { conversationId: moved.conversationId, from: g.conversationId });
@@ -733,6 +821,17 @@ async function main(argv) {
       process.stdout.write(
         `"${condition}" is a command, not a completion condition, so no goal was started.\n` +
           `Run /${command[1]} on its own line, then /goal with the objective to pursue.\n`,
+      );
+      process.exitCode = 64;
+      return;
+    }
+    // One goal at a time. More than one active goal is what let goals from
+    // different projects compete for the same chats. Pause or clear the live one.
+    const live = activeGoals();
+    if (live.length && !live.some((g) => g.conversationId === conversationId)) {
+      process.stdout.write(
+        `A goal is already active (${live.map((g) => g.conversationId).join(", ")}).\n` +
+          `Run \`node bridge/goal.mjs pause <id>\` or \`clear <id>\` before starting another.\n`,
       );
       process.exitCode = 64;
       return;

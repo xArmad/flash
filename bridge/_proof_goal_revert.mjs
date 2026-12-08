@@ -194,8 +194,7 @@ check("R7 clear drops the archive, so revert cannot resurrect a cleared goal", (
   assert.equal(g.readGoal(CHAT_A), null, "a cleared goal came back");
 });
 
-check("R8 a goal replaced before adoption keeps its history when the chat adopts it", () => {
-  fresh("r8");
+check("R8 a goal replaced before adoption keeps its history when the chat adopts it", () => {  fresh("r8");
   // The owner names the goal itself (a typed label, not `pending`) and re-aims it
   // before any stop, so the record lives under the label when the chat adopts it.
   assert.equal(cli(["set-any", "chat-typed", "FIRST (typed label)"]).status, 0);
@@ -250,6 +249,31 @@ check("R9 the owner's sentence is a new direction, and each revert walks back on
   assert.equal(g.readGoal(CHAT_A).condition, "direction ONE");
 });
 
+check("R10 any replacement archives, not just the CLI path", () => {
+  // The bug: archiving lived only in the CLI's `set`, so a replacement made by the
+  // hook (or any direct startGoal call) destroyed the previous goal and revert had
+  // nothing to restore - while the CLI path printed "(kept for /goal revert)".
+  fresh("r10");
+  g.startGoal(CHAT_A, "FIRST: the suite passes", { global: true });
+  g.bindGoal(CHAT_A);
+  g.recordEvidence(CHAT_A, "proof: 98/98");
+  g.recordVerdict(CHAT_A, { met: false, reason: "one check to go" });
+  // Replace through the API directly, exactly as the hook would.
+  g.startGoal(CHAT_A, "SECOND: an entirely different direction", { global: true });
+  const archived = g.archivedGoals(CHAT_A);
+  assert.equal(archived.length, 1, `the replaced goal was not archived (found ${archived.length})`);
+  assert.match(archived[0].goal.condition, /FIRST: the suite passes/);
+  const back = g.revertGoal(CHAT_A);
+  assert.match(back.says, /Restored this chat's previous goal: FIRST/);
+  assert.ok(!/replacing: FIRST/.test(back.says), `the message names the restored goal as replaced: ${back.says}`);
+  assert.match(back.says, /replacing: SECOND/, `the message does not name what it superseded: ${back.says}`);
+  const live = g.readGoal(CHAT_A);
+  assert.match(live.condition, /FIRST/);
+  assert.match(live.evidence, /98\/98/, "the restored goal lost its evidence");
+  assert.equal(live.checks.length, 1, "the restored goal lost its check history");
+});
+
 fs.rmSync(box, { recursive: true, force: true });
+
 console.log(`goal revert: ${pass}/${pass + fail} passed`);
 process.exitCode = fail ? 1 : 0;

@@ -1,5 +1,142 @@
 # Changes
 
+## 2026-12-07 - 222: goal lifecycle/storage — the state machine could destroy, revive and lie
+
+Adversarial review of `bridge/goal.mjs` only (the lifecycle and storage layer).
+Each bug was reproduced with a probe against a sandbox `FLASH_GOAL_DIR`, then
+fixed, then pinned by `_proof_goal_lifecycle_hardening.mjs` (14/14; red **0/14**
+against `git show HEAD:bridge/goal.mjs`). `_proof_goal_revert.mjs` **R8** was
+updated for the new minimum label length (a too-short label no longer adopts).
+Offline suite unchanged except the pre-existing `_proof_goal_judge_switch` J2,
+which fails identically under `HEAD` (it lives in `goal-ask.mjs`, another
+reviewer's file). No real goal store was touched: every probe set
+`FLASH_GOAL_DIR`/`FLASH_GOAL_CHECKS_DIR` to a temp dir.
+
+1. **A goal id could delete the whole store.** `goalFile("..")` produced an id
+   that passes `[A-Za-z0-9._-]`, giving `...json`; `clearGoal` then derived the
+   check folder `..` and removed the entire goal store *and another chat's check
+   history*. Dot-only ids are now hashed (H1).
+2. **Unlocked read-modify-write lost writes.** `recordSkip`, `recordEvidence`,
+   `recordFailure`, `noteUserStop`, `pauseGoal`, `resumeGoal`, `amendGoal` and
+   `bindGoal` read outside the lock and wrote under it, so a concurrent verdict
+   was overwritten (a completed goal flipped back to active, its reason erased).
+   All now mutate inside `updateGoal` (H2).
+3. **A finished goal was irrecoverable.** `set` archived only *active* goals, so a
+   new direction over a completed/impossible goal destroyed it and `revert` could
+   never bring it back. Any replaced record with a different condition is archived
+   (H6). Re-setting the *same* condition no longer archives (it is not a replaced
+   direction) and no longer piles up duplicates (H7).
+4. **A revert revived a finished goal as active** and wiped `completedReason`.
+   Restore now keeps `completed`/`impossible` as it was, with its reason (H6).
+5. **Archive identity was the condition, not the record.** A -> B -> A(new proof)
+   -> B skipped archiving the newer A because an older A shared its condition;
+   `revert` restored the older proof. Identity is now `createdAt|condition` (H7).
+6. **`STALL_LIMIT=0` paused on the first repeat** (`noProgressCount >= 0` is
+   always true) despite "0 disables". Guard is skipped when the limit is not
+   positive (H3).
+7. **`amend` on a completed goal claimed "scope added"** while the goal would
+   never be judged again; and it left the stall streak, so a widened goal re-paused
+   on the next identical check. It now refuses a finished goal, ignores a
+   duplicate, and resets the streak on success (H4/H5).
+8. **`pending-<hash>` collided for identical conditions.** Two chats typing the
+   same objective before adoption overwrote one file; the hash now includes a
+   nonce (H8).
+9. **`list`/`followup` crashed on one malformed goal file**; both skip it now (H9).
+10. **`--help`/`-h` answered "unknown command" with exit 64**; it prints usage and
+    exits 0 (H10).
+11. **A condition containing `--json`/`--global` was rewritten** (flags were
+    stripped from anywhere in argv). Flags are honoured only before a verb's free
+    text begins (H10).
+12. **`stall pending` said "No goal set" after adoption**; it resolves the record
+    like `status` (H11).
+13. **A one-letter typed label adopted an unrelated chat** (`id.includes(label)`).
+    Labels now need >= 8 characters and must not be placeholders (H12).
+14. **`parseVerdict` rejected an impossible-only answer.** `met` is optional when
+    `impossible` is present; a verdict with neither key is still rejected (H14).
+
+Not changed (judged correct): the "machine's only goal" placeholder fallback is
+documented and load-bearing (`/goal resume`/`clear` right after `set pending`); a
+bare `pending` is only ambiguous when several goals exist, which H13 pins.
+
+## 2026-12-07 - 221: the hook runtime — one turn answered twice, a goal that goes silent, a hung stop
+
+Adversarial review of `bridge/goal-hook.mjs` and `bridge/goal-hook-entry.mjs` (the
+half that decides whether a goal may inject a follow-up turn), each bug
+reproduced before the fix and pinned by `_proof_goal_hook_runtime.mjs` (12/12;
+red 0/12 against `git show HEAD:bridge/goal-hook*.mjs`) and
+`_proof_goal_hook_order.mjs` (6/6, the guard order). Before/after: offline suite
+101/101 (unchanged) plus these two files; no other proof changed.
+
+**1. One stop could inject twice.** Cursor delivered the same stop to two hook
+processes 38 ms apart (live `events.jsonl` 04:30:36.923 / .961) and both judged
+it: `_proof_goal_hook_runtime` **A1** reproduced 2 prompts and `turnsEvaluated=2`
+for one generation. The dedupe read the goal, judged (a model call), then wrote
+`lastTurnKey`, so two processes both passed the read. Now a per-turn claim
+(`wx` create under `FLASH_GOAL_DIR/.hook`) is taken *before* the judge; the loser
+prints `{}`. A1: 2 → 1.
+
+**2. A chat went permanently silent after its first prompt.** The turn key was
+`generation_id || session_id`; `session_id` repeats for every turn of a chat, so
+`lastTurnKey` matched forever. Live payloads always carry `generation_id`, but the
+fallback made one missing id cost the whole run. Dedupe now uses `generation_id`
+only; with no id each stop is judged on its own. A2: 1/3 → 3/3.
+
+**3. New status spellings slipped past as "ok".** `aborted_by_user`,
+`error_partial`, `user_cancelled`, `generation_failed` mapped to `ok`, so a
+stopped or broken turn could be followed up. `turnStateOf` now reads the stems
+(`abort|cancel|interrupt`, `error|fail|timeout`) as well as the exact words, so a
+new spelling blocks instead of passing. A3.
+
+**4. Nothing bounded a run.** The only cap was Cursor's `loop_count` (and a
+garbage `FLASH_GOAL_MAX_LOOPS` made it `NaN`, which never fires), while
+`.cursor/hooks.json` sets `loop_limit: null` on purpose. Added a rolling-hour
+cap: `MAX_FOLLOWUPS_PER_HOUR` (default 120, env-tunable) counted from a ledger of
+prompts actually emitted. Maximum per continuous run is now bounded: at most
+`MAX_FOLLOWUP_LOOPS` per Cursor loop number and at most
+`MAX_FOLLOWUPS_PER_HOUR` prompts in any rolling hour. A4.
+
+**5. The reader lost text and read the wrong turn.** A `content` that is one
+block object (not an array) produced `""`; a `tool_result` whose content is a
+list of blocks became raw JSON; a BOM made line 1 unparseable; a window starting
+mid-row kept a truncated line as "work"; a turn whose rows are only two
+back-to-back `turn_ended` markers (Cursor writes these after a stop) took one of
+the two slots and emptied the prompt; and `messages` was stringified whole, so
+the judge read the USER's brand-new prompt. All six fixed; `messages` now yields
+the assistant rows only. A5, A6, A8, A9.
+
+**6. The transcript directory could resolve to another chat.** The stop detector
+named a file only from `conversation_id` (never `conversationId` or
+`conversation.id`) and otherwise took `files[0]`, the alphabetically first file,
+not the newest: an old aborted chat's file decided the stop. It also only scanned
+40 rows for the newest marker. Both read paths now share `transcriptFileFrom`
+(any id shape, else newest mtime) and `rowsOf` (whole 200 KB window). A6, A7.
+
+**7. "Waiting" was read from older turns and missed wordings.** An older turn's
+"the build is still running" silenced the turn that had just finished; "two
+workers will report back", "kicked off the fan-out", "once the fan-out lands" were
+not recognised. The guard now reads the newest turn only and knows those
+wordings. A10.
+
+**8. The shim could hang.** `goal-hook-entry.mjs` did `for await` on stdin
+whatever it was; on an unopened TTY that never ends, so the hook held the turn
+with no output (reproduced: no exit, empty stdout). It now reads a pipe only and
+prints one object. A11.
+
+**9. The judge choice was read outside the sandbox.** `askJudge` read
+`bridge/state/goal-judge.json` by absolute path even when `FLASH_GOAL_DIR` moved
+the goals, so every sandboxed run used the owner's live judge. It now resolves
+beside the goals (same path in production, inside the sandbox in a proof). A12.
+
+Small fixes alongside: `FLASH_GOAL_MAX_LOOPS=abc` defaults to 25 instead of
+disabling the cap; an empty `{ followup_message: "" }` is still exactly one JSON
+object on every path.
+
+**Deliberate non-fixes.** A payload `status` of `"completed"` is never treated as
+a stop (`noteUserStop`) because a `completed` turn is the normal successful stop
+and pausing on it would kill the goal; a stop is detected from the transcript's
+`error`/`aborted` marker or an abort-shaped `status`. Reading the judge config
+from `goalDir()`'s parent rather than a new env var keeps one file per machine.
+
 ## 2026-12-07 - 220: `/goal` and `/judge` — the text now matches what the code does
 
 Adversarial review of the two command files, their installers, the docs and the

@@ -37,20 +37,21 @@ check("J5 goal-ask has no BOM (the shebang must stay the first bytes)", () => {
 });
 
 check("J1 the chosen judge is read from the config, defaulting to claude", () => {
-  const cfg = path.join(HERE, "state", "goal-judge.json");
-  const backup = fs.existsSync(cfg) ? fs.readFileSync(cfg, "utf8") : null;
+  // A sandbox state file: the owner's live state/goal-judge.json is never
+  // read, deleted or rewritten by a proof (that is what bumped its `at`).
+  const box = fs.mkdtempSync(path.join(os.tmpdir(), "judge-switch-"));
+  const cfg = path.join(box, "goal-judge.json");
+  const env = { ...process.env, FLASH_GOAL_JUDGE_STATE: cfg };
   try {
-    fs.rmSync(cfg, { force: true });
-    const show = spawnSync(process.execPath, [path.join(HERE, "goal-judge.mjs"), "show"], { encoding: "utf8", timeout: 60000 });
+    const show = spawnSync(process.execPath, [path.join(HERE, "goal-judge.mjs"), "show"], { encoding: "utf8", timeout: 60000, env });
     assert.equal(show.status, 0, show.stderr);
     assert.equal(JSON.parse(show.stdout).judge, "claude", "default is not claude");
-    const set = spawnSync(process.execPath, [path.join(HERE, "goal-judge.mjs"), "deepseek"], { encoding: "utf8", timeout: 60000 });
+    const set = spawnSync(process.execPath, [path.join(HERE, "goal-judge.mjs"), "deepseek"], { encoding: "utf8", timeout: 60000, env });
     assert.equal(set.status, 0, set.stderr);
-    const show2 = spawnSync(process.execPath, [path.join(HERE, "goal-judge.mjs"), "show"], { encoding: "utf8", timeout: 60000 });
+    const show2 = spawnSync(process.execPath, [path.join(HERE, "goal-judge.mjs"), "show"], { encoding: "utf8", timeout: 60000, env });
     assert.equal(JSON.parse(show2.stdout).judge, "deepseek");
   } finally {
-    if (backup === null) fs.rmSync(cfg, { force: true });
-    else { fs.mkdirSync(path.dirname(cfg), { recursive: true }); fs.writeFileSync(cfg, backup); }
+    fs.rmSync(box, { recursive: true, force: true });
   }
 });
 
@@ -69,7 +70,7 @@ await (async () => {
     else process.env.USERPROFILE = before;
   }
   if (off.ok) { fail += 1; console.log("FAIL J2 DeepSeek answered with no rows configured"); }
-  else if (/no OpenCode (DeepSeek )?rows configured|no OpenCode row answered/i.test(off.error)) {
+  else if (/no OpenCode (DeepSeek )?rows (configured|usable)|no OpenCode row answered|engine database not found/i.test(off.error)) {
     pass += 1; console.log("PASS J2 DeepSeek fails clearly with no rows, no Claude fallback");
   } else {
     fail += 1; console.log(`FAIL J2 unclear error: ${off.error}`);

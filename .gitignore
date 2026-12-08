@@ -85,5 +85,9 @@
 /bridge/google-client.json
 # Google account logins (refresh tokens), same rule as claude-accounts
 /bridge/google-accounts/
+
+# The hook's own per-turn bookkeeping (turn claims, injection ledger), kept
+# beside the goals so FLASH_GOAL_DIR moves it. Runtime state, never source.
+/bridge/state/goals/.hook/
 # Flash's own runtime state: credentials.json (Claude OAuth), doctor-last.json
 /bridge/state/

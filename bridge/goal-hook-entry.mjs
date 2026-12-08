@@ -23,8 +23,11 @@ import { runOnce } from "./goal-hook.mjs";
 
 let payload = {};
 try {
+  // Cursor normally writes the payload to a pipe. If stdin is an unopened TTY
+  // instead, `for await` never finishes and the hook holds the turn forever with
+  // no output; read a pipe only, and fail open (silent) otherwise.
   const chunks = [];
-  for await (const chunk of process.stdin) chunks.push(chunk);
+  if (!process.stdin.isTTY) for await (const chunk of process.stdin) chunks.push(chunk);
   const raw = Buffer.concat(chunks).toString("utf8").trim();
   if (raw) {
     try { payload = JSON.parse(raw); } catch { payload = raw; }

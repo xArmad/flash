@@ -34,6 +34,7 @@
  * Output: `{"followup_message":"..."}` on stdout when a turn should follow,
  * `{}` otherwise (also on every error, so a goal never breaks a chat).
  */
+import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -43,7 +44,18 @@ import * as goal from "./goal.mjs";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
 /** Cursor's loop_count ceiling before a follow-up would fight the client. */
-export const MAX_FOLLOWUP_LOOPS = Number(process.env.FLASH_GOAL_MAX_LOOPS || 25);
+function positiveLimit(value, fallback) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+export const MAX_FOLLOWUP_LOOPS = positiveLimit(process.env.FLASH_GOAL_MAX_LOOPS, 25);
+/**
+ * The second, independent cap: prompts one continuous run may receive in a
+ * rolling hour, whatever Cursor's `loop_count` says (an older client, or one
+ * that repeats 0 forever, otherwise lets a goal prompt without end). Cursor's
+ * enforced loop limit is null so a goal can run for days; this bounds a run.
+ */
+export const MAX_FOLLOWUPS_PER_HOUR = positiveLimit(process.env.FLASH_GOAL_MAX_FOLLOWUPS_PER_HOUR, 120);
 
 /** Small file reader for the judge config (missing or broken = null). */
 function readJson(file) {
@@ -73,41 +85,63 @@ function readStdin() {
 export function recordText(o) {
   if (!o || typeof o !== "object") return "";
   if (o.type === "turn_ended") return "";
-  const role = o.role || o.type || "?";
   const blocks = o?.message?.content ?? o?.content ?? o?.text ?? "";
   const parts = [];
-  if (typeof blocks === "string") parts.push(blocks);
-  else if (Array.isArray(blocks)) {
-    for (const b of blocks) {
-      if (!b || typeof b !== "object") { if (typeof b === "string") parts.push(b); continue; }
-      if (b.type === "text" && b.text) parts.push(String(b.text));
-      else if (b.type === "tool_use") parts.push(`[tool ${b.name || "?"} ${JSON.stringify(b.input ?? {}).slice(0, 400)}]`);
-      else if (b.type === "tool_result") {
-        const r = b.content ?? b.result ?? "";
-        parts.push(`[tool result ${String(typeof r === "string" ? r : JSON.stringify(r)).slice(0, 600)}]`);
-      } else if (b.type === "thinking" && b.thinking) parts.push(String(b.thinking).slice(0, 800));
-    }
-  }
+  const push = (b) => {
+    if (!b || typeof b !== "object") { if (typeof b === "string") parts.push(b); return; }
+    if (b.type === "text" && b.text) parts.push(String(b.text));
+    else if (b.type === "tool_use") parts.push(`[tool ${b.name || "?"} ${JSON.stringify(b.input ?? {}).slice(0, 400)}]`);
+    else if (b.type === "tool_result") {
+      const r = b.content ?? b.result ?? "";
+      const text = typeof r === "string" ? r : Array.isArray(r)
+        ? r.map((x) => (typeof x === "string" ? x : x?.text ?? "")).join(" ")
+        : JSON.stringify(r);
+      parts.push(`[tool result ${String(text).slice(0, 600)}]`);
+    } else if (b.type === "thinking" && b.thinking) parts.push(String(b.thinking).slice(0, 800));
+  };
+  // A single content object (not an array) is a block too, or its text is lost.
+  if (blocks && typeof blocks === "object" && !Array.isArray(blocks)) push(blocks);
+  else if (Array.isArray(blocks)) for (const b of blocks) push(b);
+  else if (typeof blocks === "string") parts.push(blocks);
   return parts.join("\n").trim();
 }
 
-/** The last N turns, oldest first, as readable text (the judge's input). */
+/**
+ * Every row in the read window, as objects (unparseable rows kept as `raw`).
+ * A window that starts mid-row leaves a partial first line, which is dropped:
+ * a truncated row is not an assistant message, and the next full line is.
+ */
+function rowsOf(file, bytes) {
+  const st = fs.statSync(file);
+  const start = Math.max(0, st.size - bytes);
+  const buf = Buffer.alloc(st.size - start);
+  const fd = fs.openSync(file, "r");
+  try { fs.readSync(fd, buf, 0, buf.length, start); } finally { fs.closeSync(fd); }
+  const lines = buf.toString("utf8").replace(/^\uFEFF/, "").split(/\r?\n/).filter(Boolean);
+  const rows = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    try { rows.push(JSON.parse(lines[i])); } catch {
+      // Only a window that begins mid-row can produce a truncated first line.
+      if (i === 0 && start > 0) continue;
+      rows.push({ role: "raw", text: lines[i].slice(0, 1500) });
+    }
+  }
+  return rows;
+}
+
+/**
+ * The last N turns, oldest first, as readable text (the judge's input).
+ *
+ * Only a turn that ENDED is complete. Turns with no ended marker are open. A
+ * turn whose rows are all markers (two `turn_ended` back to back, which Cursor
+ * writes after a stop) has no work to judge and must not take one of the N slots.
+ */
 export function turnsFromTranscript(file, { bytes = 400000, turns = 2 } = {}) {
   try {
-    const st = fs.statSync(file);
-    const start = Math.max(0, st.size - bytes);
-    const buf = Buffer.alloc(st.size - start);
-    const fd = fs.openSync(file, "r");
-    try { fs.readSync(fd, buf, 0, buf.length, start); } finally { fs.closeSync(fd); }
-    const rows = buf.toString("utf8").split(/\r?\n/).filter(Boolean);
-    // Split into turns at turn_ended markers; keep the newest `turns` complete
-    // turns. A turn is "complete" once its turn_ended row is present.
     const groups = [];
     let current = [];
-    for (const row of rows) {
-      let o;
-      try { o = JSON.parse(row); } catch { current.push({ role: "raw", text: row.slice(0, 1500) }); continue; }
-      if (o.type === "turn_ended") {
+    for (const o of rowsOf(file, bytes)) {
+      if (o && o.type === "turn_ended") {
         groups.push({ rows: current, status: o.status || "" });
         current = [];
       } else {
@@ -118,9 +152,14 @@ export function turnsFromTranscript(file, { bytes = 400000, turns = 2 } = {}) {
     // A turn that has not ended yet (the user's new prompt, or the turn this very
     // hook is judging) carries no finished assistant work. Judging it is what made
     // the judge say "no evidence" while the previous turn had just finished. Keep
-    // complete turns first; append an open turn only when nothing else exists.
+    // turns that hold work first; fall back to the newest open one only when
+    // nothing else exists.
     const complete = groups.filter((g) => g.status !== "open");
-    const picked = complete.length ? complete.slice(-Math.max(1, turns)) : groups.slice(-1);
+    const hasWork = (g) => g.rows.some((r) => recordText(r));
+    const withWork = complete.filter(hasWork);
+    const picked = withWork.length
+      ? withWork.slice(-Math.max(1, turns))
+      : complete.length ? complete.slice(-Math.max(1, turns)) : groups.filter(hasWork).slice(-1);
     return picked.map((g) => {
       const body = g.rows.map(recordText).filter(Boolean).join("\n");
       return `=== turn (${g.status}) ===\n${body}`;
@@ -130,37 +169,67 @@ export function turnsFromTranscript(file, { bytes = 400000, turns = 2 } = {}) {
   }
 }
 
-/**
- * The tail of a Cursor transcript file (JSONL). Cursor's stop payload points at
- * a directory containing <conversation>.jsonl; the newest part is the turn that
- * just ended, which is what the judge must read.
- */
-export function transcriptTail(file, options = {}) {
-  return turnsFromTranscript(file, options);
-}
-
 /** Everything the turn surfaced, from whatever the hook gave us. */
 export function turnTextFrom(payload) {
   if (typeof payload === "string") return payload.slice(0, 200000);
   const p = payload || {};
-  for (const key of ["transcript", "messages", "text", "response", "final_message"]) {
+  for (const key of ["transcript", "text", "response", "final_message"]) {
     const v = p[key];
     if (typeof v === "string" && v.trim()) return v.slice(0, 200000);
-    if (Array.isArray(v) && v.length) return JSON.stringify(v).slice(0, 200000);
   }
+  if (Array.isArray(p.messages) && p.messages.length) return messagesText(p.messages);
   if (typeof p.transcript_path === "string") {
-    const target = p.transcript_path;
-    try {
-      const st = fs.statSync(target);
-      if (st.isFile()) return transcriptTail(target);
-      // A directory: prefer the file named after the conversation, else newest.
-      const files = fs.readdirSync(target).filter((n) => n.endsWith(".jsonl"));
-      const named = files.find((n) => p.conversation_id && n.startsWith(p.conversation_id));
-      const pick = named || files.map((n) => ({ n, m: fs.statSync(path.join(target, n)).mtimeMs })).sort((a, b) => b.m - a.m)[0]?.n;
-      if (pick) return transcriptTail(path.join(target, pick));
-    } catch { /* fall through */ }
+    const file = transcriptFileFrom(p.transcript_path, p);
+    if (file) return transcriptTail(file);
   }
   return "";
+}
+
+/**
+ * The readable part of a `messages` array: the finished agent turns, without the
+ * user's newest prompt. A stop payload may include the whole conversation, and
+ * the last row then is the prompt the agent is answering - reading it is the
+ * "judge read the USER's brand-new prompt" failure.
+ */
+function messagesText(messages) {
+  const rows = messages.filter((m) => m && typeof m === "object");
+  const assistant = rows.filter((m) => /assistant|agent|model/i.test(String(m.role || "")));
+  // The agent's finished words, never the prompt it is answering. With no agent
+  // row at all, the older rows are still the only evidence there is.
+  const picked = assistant.length ? assistant : rows.length > 1 ? rows.slice(0, -1) : rows;
+  return picked.map((m) => recordText(m)).filter(Boolean).slice(-2).join("\n\n").slice(0, 200000);
+}
+
+/**
+ * The one transcript file a payload points at. `transcript_path` may name the
+ * file itself or the conversation's directory (several `<uuid>.jsonl` files, the
+ * newest is the live one). The conversation id is read from any of its shapes,
+ * so a directory resolves to THIS chat's file rather than whichever name sorts
+ * first. Both the reader and the stop detector use this, so they always read
+ * the same file.
+ */
+export function transcriptFileFrom(target, payload = {}) {
+  const p = payload && typeof payload === "object" ? payload : {};
+  let st;
+  try { st = fs.statSync(target); } catch { return ""; }
+  if (st.isFile()) return target;
+  let names = [];
+  try { names = fs.readdirSync(target).filter((n) => n.endsWith(".jsonl")); } catch { return ""; }
+  if (!names.length) return "";
+  const ids = [p.conversation_id, p.conversationId, p.conversation?.id, p.chat_id, p.session_id]
+    .filter((v) => typeof v === "string" && v);
+  const named = names.find((n) => ids.some((id) => n.startsWith(id) || n.includes(id)));
+  if (named) return path.join(target, named);
+  try {
+    return path.join(target, names.map((n) => ({ n, m: fs.statSync(path.join(target, n)).mtimeMs })).sort((a, b) => b.m - a.m)[0].n);
+  } catch {
+    return path.join(target, names[0]);
+  }
+}
+
+/** The tail of a Cursor transcript file (JSONL): the newest ended turns. */
+export function transcriptTail(file, options = {}) {
+  return turnsFromTranscript(file, options);
 }
 
 function parsePayload(raw) {
@@ -179,10 +248,12 @@ function parsePayload(raw) {
 export function askJudge(prompt, judgeCmd) {
   const opts = { input: prompt, encoding: "utf8", timeout: Number(process.env.FLASH_GOAL_JUDGE_TIMEOUT_MS) || 120000, windowsHide: true };
   // No explicit command: honour the persisted choice (provider, model, effort)
-  // so a judge picked with goal-judge.mjs is the one that actually answers.
+  // so a judge picked with goal-judge.mjs is the one that actually answers. The
+  // choice lives beside the goals, so a sandboxed run (FLASH_GOAL_DIR) never
+  // reads the owner's live judge setting.
   if (judgeCmd === undefined && !process.env.FLASH_GOAL_JUDGE) {
     try {
-      const cfg = readJson(path.join(HERE, "state", "goal-judge.json"));
+      const cfg = readJson(path.join(path.dirname(goal.goalDir()), "goal-judge.json"));
       if (cfg?.judge === "deepseek") {
         const args = [path.join(HERE, "goal-ask.mjs"), "--deepseek"];
         if (cfg.model) args.push("--model", String(cfg.model));
@@ -243,17 +314,105 @@ export function askJudge(prompt, judgeCmd) {
   return verdict;
 }
 
+/**
+ * Where the hook keeps its own per-chat bookkeeping (a claim marker per judged
+ * turn and the injection ledger). Beside the goals, so FLASH_GOAL_DIR moves it.
+ */
+function hookStateDir() {
+  return path.join(goal.goalDir(), ".hook");
+}
+
+/** Stable, file-name-safe key for one turn. */
+function turnClaimName(turnKey) {
+  const hash = createHash("sha256").update(String(turnKey)).digest("hex").slice(0, 24);
+  return `${hash}.turn`;
+}
+
+/**
+ * Claim one turn before judging it, atomically, across processes.
+ *
+ * Cursor can hand the same stop to two hook processes (observed live: two
+ * invocations 38 ms apart, both judged, one generation answered twice). A
+ * `wx` create is the one primitive that decides a winner without a read-then-
+ * write gap: the winner judges and injects, the loser returns {}.
+ *
+ * The marker survives a failed judge on purpose: the turn was answered, and a
+ * retry of the same stop must not queue a second prompt. Markers older than the
+ * jwt-shaped life of a chat are pruned so the folder stays small.
+ */
+function claimTurn(turnKey) {
+  if (!turnKey) return true; // no identity: the client sent no turn id, so there is nothing to dedupe
+  const dir = hookStateDir();
+  try { fs.mkdirSync(dir, { recursive: true }); } catch { return true; }
+  const file = path.join(dir, turnClaimName(turnKey));
+  try {
+    fs.writeFileSync(file, String(turnKey), { flag: "wx" });
+    pruneClaims(dir);
+    return true;
+  } catch (error) {
+    if (error?.code === "EEXIST") return false;
+    return true; // an unwritable marker must not stop a legitimate turn
+  }
+}
+
+/** Keep the claim folder bounded: drop markers nobody could repeat against. */
+function pruneClaims(dir) {
+  let names = [];
+  try { names = fs.readdirSync(dir).filter((n) => n.endsWith(".turn")); } catch { return; }
+  if (names.length < 200) return;
+  const now = Date.now();
+  for (const name of names) {
+    try {
+      if (now - fs.statSync(path.join(dir, name)).mtimeMs > 6 * 3600 * 1000) fs.rmSync(path.join(dir, name), { force: true });
+    } catch { /* another process pruned it */ }
+  }
+}
+
+/** The injection ledger: one line per prompt the hook actually emitted. */
+function injectionLedger() {
+  return path.join(hookStateDir(), "injected.log");
+}
+
+/** How many prompts this chat received in the last hour. */
+export function injectionsLastHour(conversationId, now = Date.now()) {
+  const file = injectionLedger();
+  let rows = [];
+  try { rows = fs.readFileSync(file, "utf8").split(/\r?\n/).filter(Boolean); } catch { return 0; }
+  const windowStart = now - 3600 * 1000;
+  let count = 0;
+  for (const row of rows) {
+    const [at, chat] = row.split("\t");
+    if (chat === String(conversationId) && Number(at) >= windowStart) count += 1;
+  }
+  return count;
+}
+
+/** Record one emitted prompt, and keep the ledger short. */
+function noteInjection(conversationId, now = Date.now()) {
+  const file = injectionLedger();
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.appendFileSync(file, `${now}\t${String(conversationId)}\n`, "utf8");
+    const size = fs.statSync(file).size;
+    if (size > 256 * 1024) {
+      const rows = fs.readFileSync(file, "utf8").split(/\r?\n/).filter(Boolean).slice(-1000);
+      fs.writeFileSync(file, `${rows.join("\n")}\n`, "utf8");
+    }
+  } catch { /* a ledger is best-effort; the loop_count cap still applies */ }
+}
+
 export function runOnce({ conversationId, payload, judgeCmd } = {}) {
-  let current = goal.readGoal(conversationId);
+  const chat = String(conversationId ?? "");
+  let current = goal.readGoal(chat);
   if (!current || current.status !== "active") return { followup_message: "" };
   // One goal per session, as in Claude Code: a goal already driven by another
   // conversation is not judged here, so a second chat cannot inherit it.
-  if (!goal.mayDrive(current, conversationId)) return { followup_message: "" };
+  if (!goal.mayDrive(current, chat)) return { followup_message: "" };
   // A goal belongs to a project. If this chat is opened on a different one, the
   // goal is not judged here at all - that is how a Secondman goal reached a
   // bloupsie chat.
   if (!goal.sameWorkspace(current.boundWorkspace || current.workspace, workspaceOf(payload))) {
-    goal.recordSkip(conversationId, "another project");
+    goal.recordSkip(chat, "another project");
     return { followup_message: "" };
   }
   // Only inject after a turn that actually finished. An aborted, cancelled or
@@ -261,7 +420,7 @@ export function runOnce({ conversationId, payload, judgeCmd } = {}) {
   // cut a generation off mid-sentence.
   const turnState = turnStateOf(payload);
   if (turnState !== "ok") {
-    goal.recordSkip(conversationId, `turn ${turnState}`);
+    goal.recordSkip(chat, `turn ${turnState}`);
     return { followup_message: "" };
   }
   // The owner stopping the generation is an instruction: go quiet now, and stay
@@ -269,34 +428,53 @@ export function runOnce({ conversationId, payload, judgeCmd } = {}) {
   // exactly the loop the owner had to fight with STOP.
   const stopped = detectUserStop(payload);
   if (stopped) {
-    goal.noteUserStop(conversationId, stopped);
+    goal.noteUserStop(chat, stopped);
     return { followup_message: "" };
   }
+  const turn = turnTextFrom(payload);
   // A turn that ended by handing work to subagents, background tasks or a running
   // process is WAITING, not unfinished. Prompting it here is what produced
-  // "I'll continue when the subagents come back" followed by an interrupt.
-  const waiting = waitingForBackground(turnTextFrom(payload));
+  // "I'll continue when the subagents come back" followed by an interrupt. Only
+  // the NEWEST turn can be waiting; an older turn's "build still running" must
+  // not silence the turn that just finished.
+  const waiting = waitingForBackground(newestTurnText(turn));
   if (waiting) {
-    goal.recordSkip(conversationId, `waiting: ${waiting}`);
+    goal.recordSkip(chat, `waiting: ${waiting}`);
     return { followup_message: "" };
   }
   // Cursor's own loop counter is a hard cap: past it, a follow-up would fight the
   // client instead of helping the goal.
   const loops = Number(payload?.loop_count);
   if (Number.isFinite(loops) && loops >= MAX_FOLLOWUP_LOOPS) {
-    goal.recordSkip(conversationId, `loop_count ${loops}`);
+    goal.recordSkip(chat, `loop_count ${loops}`);
     return { followup_message: "" };
   }
-  // One follow-up per turn: a repeated stop for the same turn (a retry, a
-  // re-render) must not queue a second prompt.
-  const turnKey = String(payload?.generation_id || payload?.session_id || "");
-  if (turnKey && current.lastTurnKey === turnKey) {
-    goal.recordSkip(conversationId, "same turn already answered");
+  // One follow-up per turn. `generation_id` identifies the turn; `session_id`
+  // identifies the chat and repeats across every turn, so it is never the key
+  // (using it made a goal answer once per chat and then go silent). With no id at
+  // all there is nothing to dedupe on, and each stop is judged on its own.
+  const generation = String(payload?.generation_id ?? "").trim();
+  const turnKey = generation || String(payload?.session_id ?? "").trim();
+  if (generation && current.lastTurnKey === generation) {
+    goal.recordSkip(chat, "same turn already answered");
     return { followup_message: "" };
   }
-  // Claim it on the first judgement: from now on only this conversation drives it.
-  if (!current.boundConversationId) current = goal.bindGoal(conversationId) || current;
-  const turn = turnTextFrom(payload);
+  // Bound one continuous run: however the client numbers its loops (a repeat of
+  // 0, a missing counter, an older client), a chat cannot receive more than
+  // MAX_FOLLOWUPS_PER_HOUR prompts. The ledger counts what was actually emitted.
+  const recent = injectionsLastHour(chat);
+  if (recent >= MAX_FOLLOWUPS_PER_HOUR) {
+    goal.recordSkip(chat, `${recent} prompts in the last hour`);
+    return { followup_message: "" };
+  }
+  // Claim the turn BEFORE the judge: a second process handed the same stop must
+  // lose here, not after both have judged and both have injected.
+  if (!claimTurn(generation)) {
+    goal.recordSkip(chat, "same turn already answered");
+    return { followup_message: "" };
+  }
+  // Claim the goal on the first judgement: from now on only this chat drives it.
+  if (!current.boundConversationId) current = goal.bindGoal(chat) || current;
   // Cursor's stop payload carries the turn's metadata, not its prose, so a
   // follow-up turn would otherwise be judged against an empty or stale turn
   // (observed live 08:48: the judge quoted the previous turn). When the payload
@@ -307,12 +485,26 @@ export function runOnce({ conversationId, payload, judgeCmd } = {}) {
   try {
     verdict = askJudge(prompt, judgeCmd);
   } catch (error) {
-    const after = goal.recordFailure(conversationId, error instanceof Error ? error.message : String(error));
-    return { followup_message: after?.status === "paused" ? goal.followupFor(after) : "" };
+    const after = goal.recordFailure(chat, error instanceof Error ? error.message : String(error));
+    const message = after?.status === "paused" ? goal.followupFor(after) : "";
+    if (message) noteInjection(chat);
+    return { followup_message: message };
   }
-  const after = goal.recordVerdict(conversationId, verdict, { turnKey });
+  const after = goal.recordVerdict(chat, verdict, { turnKey });
   // Finished goals report once; active goals get the next turn.
-  return { followup_message: goal.followupFor(after) };
+  const message = goal.followupFor(after);
+  if (message) noteInjection(chat);
+  return { followup_message: message };
+}
+
+/**
+ * The newest turn alone, from the `=== turn (...) ===` blocks `turnTextFrom`
+ * builds. A payload that is plain text (or a single turn) is returned unchanged.
+ */
+export function newestTurnText(turnText) {
+  const text = String(turnText ?? "");
+  const at = text.lastIndexOf("=== turn (");
+  return at < 0 ? text : text.slice(at);
 }
 
 /**
@@ -328,13 +520,16 @@ export function waitingForBackground(turnText) {
   if (!text.trim()) return "";
   const patterns = [
     /\b(wait|waiting|waits)\b[^.]{0,80}\b(sub-?agents?|background|tasks?|jobs?|workers?|process(?:es)?|runs?|builds?|tests?)\b/i,
-    /\b(sub-?agents?|background tasks?|background jobs?|workers?)\b[^.]{0,60}\b(are|is|still|come back|return|finish|complete|running|working)\b/i,
-    /\b(once|when|after)\b[^.]{0,60}\b(sub-?agents?|background|tasks?|jobs?)\b[^.]{0,40}\b(come back|return|finish|complete|done)\b/i,
+    /\b(sub-?agents?|background tasks?|background jobs?|workers?)\b[^.]{0,60}\b(are|is|still|come back|return|finish|complete|running|working|report(?:s|ed)? back|will report|notify)\b/i,
+    /\b(once|when|after)\b[^.]{0,60}\b(sub-?agents?|background|tasks?|jobs?|fan-?out|workers?)\b[^.]{0,40}\b(come back|return|finish|complete|done|report|lands?|landed|notify)\b/i,
     // Something EXTERNAL is still running. "still working on the tests" is the
     // agent describing its own progress and must not count.
     /\b(still|currently)\s+(running|in progress|building|processing|compiling)\b/i,
     /\bI(?:'ll| will)\s+(continue|resume|pick (?:this )?up)\b[^.]{0,80}\b(after|when|once)\b/i,
     /\bleft (?:it )?running\b|\brunning in the background\b|\basynchronously\b/i,
+    // The turn handed work to something that will report back on its own.
+    /\b(they|it|those|the (?:agents?|workers?|jobs?|tasks?))\b[^.]{0,40}\b(report back|notify me|ping me|check back)\b/i,
+    /\b(kick(?:ed|ing)? off|launched|started|spawned)\b[^.]{0,60}\b(fan-?out|sub-?agents?|background|parallel (?:agents?|workers?))\b/i,
   ];
   for (const re of patterns) {
     const m = text.match(re);
@@ -371,32 +566,14 @@ export function transcriptTurnStatus(payload) {
   const p = payload && typeof payload === "object" ? payload : {};
   const target = String(p.transcript_path || "");
   if (!target) return "";
-  let file = target;
-  try {
-    if (fs.statSync(target).isDirectory()) {
-      const files = fs.readdirSync(target).filter((n) => n.endsWith(".jsonl"));
-      const named = files.find((n) => p.conversation_id && n.startsWith(p.conversation_id));
-      const pick = named || files[0];
-      if (!pick) return "";
-      file = path.join(target, pick);
-    }
-  } catch {
-    return "";
+  const file = transcriptFileFrom(target, p);
+  if (!file) return "";
+  // The newest marker is whichever row it is: Cursor can append a stop marker
+  // after a late tool result, more than a few lines back. Scan the whole window
+  // (the last 200 KB) rather than a fixed number of rows.
+  for (const o of rowsOf(file, 200000).slice().reverse()) {
+    if (o && o.type === "turn_ended") return String(o.status || "").toLowerCase();
   }
-  try {
-    const st = fs.statSync(file);
-    const start = Math.max(0, st.size - 200000);
-    const buf = Buffer.alloc(st.size - start);
-    const fd = fs.openSync(file, "r");
-    try { fs.readSync(fd, buf, 0, buf.length, start); } finally { fs.closeSync(fd); }
-    const rows = buf.toString("utf8").split(/\r?\n/).filter(Boolean);
-    for (let i = rows.length - 1; i >= 0 && i >= rows.length - 40; i -= 1) {
-      try {
-        const o = JSON.parse(rows[i]);
-        if (o && o.type === "turn_ended") return String(o.status || "").toLowerCase();
-      } catch { /* keep scanning older rows */ }
-    }
-  } catch { /* unreadable transcript is not evidence */ }
   return "";
 }
 
@@ -422,6 +599,12 @@ export function turnStateOf(payload) {
   if (["success", "ok", "completed", "done", "stop", "stopped", "end_turn", "finished"].includes(s)) return "ok";
   if (["abort", "aborted", "cancelled", "canceled", "interrupted", "user_stop", "stopped_by_user"].includes(s)) return "aborted";
   if (["error", "failed", "failure", "timeout"].includes(s)) return "error";
+  // A client that prefixes its own nouns ("aborted_by_user", "error_partial",
+  // "user_cancelled", "gen_failed") is saying the same thing. Read the stems, so
+  // a new status spelling cannot slip past the guard as "ok" and get a prompt
+  // injected into a stopped or broken turn.
+  if (/(^|_)(abort|cancel|interrupt|stopped_by|user_stop)/.test(s)) return "aborted";
+  if (/(^|_)(error|fail|timeout|timed_out)/.test(s)) return "error";
   return "ok"; // an unknown status is not evidence of an abort
 }
 

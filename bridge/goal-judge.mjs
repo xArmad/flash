@@ -29,7 +29,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const CONFIG = path.join(HERE, "state", "goal-judge.json");
+// FLASH_GOAL_JUDGE_STATE lets a proof drive the real CLI without rewriting the
+// owner's settings file. Production always uses <bridge>/state/goal-judge.json.
+const CONFIG = process.env.FLASH_GOAL_JUDGE_STATE || path.join(HERE, "state", "goal-judge.json");
+const VALID_EFFORT = ["low", "high", "max"];
 
 const JUDGES = {
   claude: { label: "Claude Haiku 5.5 (Flash transport :8771)", env: {} },
@@ -71,32 +74,76 @@ const DEFAULTS = {
 };
 
 function current() {
-  const cfg = readJson(CONFIG) || {};
-  const judge = cfg.judge === "deepseek" ? "deepseek" : "claude";
+  const cfg = readJson(CONFIG);
+  const corrupted = fs.existsSync(CONFIG) && cfg === null;
+  const value = cfg || {};
+  const judge = value.judge === "deepseek" ? "deepseek" : "claude";
   const d = DEFAULTS[judge];
-  return { judge, model: String(cfg.model || d.model), effort: cfg.effort === undefined ? d.effort : String(cfg.effort || "") };
+  // A value written by hand (or by an older version) has reached the request
+  // body before: "medium" is refused by DeepSeek's validator mid-call. Unknown
+  // efforts fall back to the provider default and say so; `at` and any other
+  // field keep flowing through save().
+  const raw = value.effort === undefined ? d.effort : String(value.effort ?? "");
+  const effort = VALID_EFFORT.includes(raw) || raw === "" ? raw : "";
+  return {
+    judge,
+    model: String(value.model || d.model),
+    effort,
+    ...(corrupted ? { corrupted: true } : {}),
+    ...(value.effort !== undefined && effort !== raw ? { rejectedEffort: String(value.effort) } : {}),
+  };
 }
-
 function save(next) {
   fs.mkdirSync(path.dirname(CONFIG), { recursive: true });
-  const value = { ...next, at: new Date().toISOString() };
-  fs.writeFileSync(CONFIG, `${JSON.stringify(value, null, 2)}\n`, "utf8");
+  // Fields this script does not know (written by a newer version, or by hand)
+  // must survive a change to one of the three it owns: read the file back and
+  // merge, so `effort low` never quietly deletes someone else's setting.
+  const onDisk = readJson(CONFIG) || {};
+  const value = { ...onDisk, ...next, at: new Date().toISOString() };
+  if (value.rejectedEffort !== undefined) delete value.rejectedEffort; // a view field, never data
+  // Atomic write: the hook reads this file on every judged turn, and a plain
+  // writeFileSync truncates it first, so a read in that window saw a half file
+  // (or an empty one) and silently fell back to Claude. rename is atomic.
+  const tmp = `${CONFIG}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, "utf8");
+  fs.renameSync(tmp, CONFIG);
   return value;
 }
 
 async function probe(cfg) {
+  // A probe proves the judge can produce a VERDICT, not merely that a model
+  // answered. `ok` used to be res.ok, so any sentence counted as a pass even
+  // though the hook then fails on "answer is not a verdict". The same parser the
+  // hook uses decides here, so a green probe cannot lie.
+  const { parseVerdict } = await import("./goal.mjs");
   if (cfg.judge === "deepseek") {
     const ext = await engineExternalApi();
     if (!ext.enabled || !ext.hasKey) {
       return { ...cfg, ok: false, why: `engine external API is off (enabled=${ext.enabled}, key=${ext.hasKey}); turn it on in Flash's settings, then re-run --probe` };
     }
-    const { askDeepSeek } = await import("./goal-ask.mjs");
-    const res = await askDeepSeek({ prompt: "Reply with exactly: JUDGE-OK", model: cfg.model, effort: cfg.effort });
-    return { ...cfg, ok: res.ok, answer: res.answer?.slice(0, 80), url: res.url, usedEffort: res.effort, why: res.ok ? "" : res.error };
+    const { probeJudge } = await import("./goal-ask.mjs");
+    const res = await probeJudge({ judge: "deepseek", model: cfg.model, effort: cfg.effort });
+    const verdict = res.ok ? parseVerdict(res.answer) : null;
+    return {
+      ...cfg,
+      ok: Boolean(verdict),
+      answer: res.answer?.slice(0, 80),
+      url: res.url,
+      row: res.row,
+      usedEffort: res.effort,
+      why: res.ok ? (verdict ? "" : `the judge answered but not with a verdict: ${JSON.stringify(String(res.answer || "").slice(0, 120))}`) : res.error,
+    };
   }
-  const { ask } = await import("./goal-ask.mjs");
-  const res = await ask({ prompt: "Reply with exactly: JUDGE-OK", model: cfg.model });
-  return { ...cfg, ok: res.ok, answer: res.answer?.slice(0, 80), url: res.url, why: res.ok ? "" : res.error };
+  const { probeJudge } = await import("./goal-ask.mjs");
+  const res = await probeJudge({ judge: "claude", model: cfg.model });
+  const verdict = res.ok ? parseVerdict(res.answer) : null;
+  return {
+    ...cfg,
+    ok: Boolean(verdict),
+    answer: res.answer?.slice(0, 80),
+    url: res.url,
+    why: res.ok ? (verdict ? "" : `the judge answered but not with a verdict: ${JSON.stringify(String(res.answer || "").slice(0, 120))}`) : res.error,
+  };
 }
 
 const arg = process.argv[2] || "";
@@ -121,25 +168,44 @@ if (!arg || arg === "show") {
     },
   }, null, 2));
 } else if (arg === "--probe") {
-  console.log(JSON.stringify(await probe(current()), null, 2));
+  // A failed probe must FAIL the process, so a caller reading the exit code
+  // cannot report success when the judge did not answer with a verdict.
+  const result = await probe(current());
+  console.log(JSON.stringify(result, null, 2));
+  if (!result.ok) process.exitCode = 1;
 } else if (JUDGES[arg]) {
+  // Switching providers resets the effort: a Claude row admitted "medium" must
+  // not carry that invalid level to DeepSeek.
   const cfg = save({ judge: arg, ...DEFAULTS[arg] });
   console.log(`judge -> ${arg} (${cfg.model}${cfg.effort ? `, effort ${cfg.effort}` : ""})`);
+  if (cfg.rejectedEffort !== undefined) console.log(`ignored effort ${JSON.stringify(cfg.rejectedEffort)}: it is not low, high or max`);
   const ext = await engineExternalApi();
   if (arg === "deepseek" && (!ext.enabled || !ext.hasKey)) {
     console.log(`engine external API: enabled=${ext.enabled}, key=${ext.hasKey} — DeepSeek cannot answer until that is on (Flash settings).`);
   }
   console.log("Restart Cursor (or log out and back in) for new chats to use it.");
-} else if (arg === "model" && value) {
+} else if (arg === "model") {
   const cfg = current();
-  const next = save({ ...cfg, model: value });
-  console.log(`judge model -> ${next.model} (judge ${next.judge}${next.effort ? `, effort ${next.effort}` : ""})`);
+  // The model is everything after "model", so a quoted id with spaces works;
+  // a missing value is refused instead of silently landing in the status view.
+  const id = process.argv.slice(3).join(" ").trim();
+  if (!id) {
+    console.log("usage: node bridge/goal-judge.mjs model <id>");
+    process.exitCode = 64;
+  } else {
+    const next = save({ ...cfg, model: id });
+    console.log(`judge model -> ${next.model} (judge ${next.judge}${next.effort ? `, effort ${next.effort}` : ""})`);
+  }
 } else if (arg === "effort") {
   const cfg = current();
   const level = value.trim().toLowerCase();
-  const allowed = cfg.judge === "deepseek" ? ["low", "high", "max", ""] : [""];
-  if (!allowed.includes(level)) {
-    console.log(`effort for ${cfg.judge} must be one of: ${allowed.filter(Boolean).join(", ")}${allowed.includes("") ? " (or empty)" : ""}`);
+  if (cfg.judge !== "deepseek" && level) {
+    console.log(`effort applies to DeepSeek only; the judge is ${cfg.judge}. Run "node bridge/goal-judge.mjs deepseek" first.`);
+    process.exitCode = 64;
+  } else if (cfg.judge === "deepseek" && level && !VALID_EFFORT.includes(level)) {
+    // An explicit value is never silently emptied: the owner wrote a level and
+    // must learn it was rejected, not find the judge moved to the default.
+    console.log(`effort must be one of: ${VALID_EFFORT.join(", ")} (or empty for the provider default)`);
     process.exitCode = 64;
   } else {
     const next = save({ ...cfg, effort: level });

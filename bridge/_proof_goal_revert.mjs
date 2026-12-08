@@ -197,6 +197,8 @@ check("R7 clear drops the archive, so revert cannot resurrect a cleared goal", (
 check("R8 a goal replaced before adoption keeps its history when the chat adopts it", () => {  fresh("r8");
   // The owner names the goal itself (a typed label, not `pending`) and re-aims it
   // before any stop, so the record lives under the label when the chat adopts it.
+  // The label must be distinctive (>= 8 chars) or adoption would refuse it as a
+  // too-generic substring of any id.
   assert.equal(cli(["set-any", "chat-typed", "FIRST (typed label)"]).status, 0);
   const second = cli(["set-any", "chat-typed", "SECOND (typed label)"]);
   assert.equal(second.status, 0, second.stdout);

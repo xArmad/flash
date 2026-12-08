@@ -191,7 +191,11 @@ export const ARCHIVE_LIMIT = Number(process.env.FLASH_GOAL_ARCHIVE_LIMIT ?? 5);
 /** One goal per conversation; the conversation id keys the file. */
 export function goalFile(conversationId) {
   const id = String(conversationId || "default");
-  const safe = /^[A-Za-z0-9._-]{1,80}$/.test(id) ? id : createHash("sha256").update(id).digest("hex").slice(0, 32);
+  // A name of only dots ("." or "..") passes the character class but is a path
+  // component, not a file stem: `${id}.json` for ".." becomes "...json", whose
+  // basename without ".json" is "..", so clear() would delete the whole goal
+  // store (and another chat's check folder). Hash those like any unsafe id.
+  const safe = /^[A-Za-z0-9._-]{1,80}$/.test(id) && !/^\.+$/.test(id) ? id : createHash("sha256").update(id).digest("hex").slice(0, 32);
   return path.join(goalDir(), `${safe}.json`);
 }
 
@@ -235,6 +239,12 @@ function liveGoalForSet(target) {
  */
 function archiveGoal(conversationId, goal) {
   try {
+    // Never store the same record twice: the CLI archives before calling
+    // startGoal, and startGoal archives too. Two identical re-sets (same record,
+    // same condition) must cost one history slot, not burn the whole archive and
+    // push a genuinely older direction out of it.
+    const key = recordKey(goal);
+    if (archivedGoals(conversationId).some((entry) => recordKey(entry.goal) === key)) return true;
     const dir = archiveChatDir(conversationId);
     fs.mkdirSync(dir, { recursive: true });
     const at = Date.now();
@@ -260,6 +270,11 @@ function pruneArchive(conversationId) {
   for (const name of names.slice(0, Math.max(0, names.length - ARCHIVE_LIMIT))) {
     try { fs.rmSync(path.join(dir, name), { force: true }); } catch { /* already gone */ }
   }
+}
+
+/** A stable identity for one goal record, used to avoid archiving it twice. */
+function recordKey(goal) {
+  return `${String(goal?.createdAt ?? "")}|${String(goal?.condition ?? "")}`;
 }
 
 /** Delete one archived entry by its file name, so a revert consumes it. */
@@ -388,13 +403,15 @@ export function startGoal(conversationId, condition, { now = Date.now(), global 
   // Replacing is the same operation on every path. Archiving used to live only in
   // the CLI's `set`, so a replacement made by the hook or another caller silently
   // destroyed the previous goal and `revert` had nothing to restore. Archive here,
-  // where the replacement actually happens - but skip a record the CLI already
-  // archived a moment earlier, or a single replace would archive twice.
+  // where the replacement actually happens - but skip the exact record the CLI
+  // already archived a moment earlier, or a single replace would archive twice.
+  // The identity is the whole record (`createdAt` distinguishes two goals that
+  // share a condition); matching on the condition alone skipped archiving a newer
+  // run of a direction already in history, so a revert brought back older proof.
   const replaced = readGoal(conversationId);
   if (replaced && String(replaced.condition || "") !== "" && String(replaced.condition) !== text) {
-    const alreadyKept = archivedGoals(conversationId).some(
-      (entry) => String(entry.goal?.condition || "") === String(replaced.condition || ""),
-    );
+    const key = recordKey(replaced);
+    const alreadyKept = archivedGoals(conversationId).some((entry) => recordKey(entry.goal) === key);
     if (!alreadyKept) {
       try { archiveGoal(conversationId, replaced); } catch { /* history is best-effort */ }
     }
@@ -455,56 +472,74 @@ export function startGoal(conversationId, condition, { now = Date.now(), global 
  */
 export function noteUserStop(conversationId, reason = "the owner stopped the generation", { now = Date.now() } = {}) {
   const resolved = resolveGoal(conversationId);
-  const goal = resolved?.goal;
-  if (!goal || goal.status !== "active") return null;
-  goal.status = "paused";
-  goal.pausedAt = now;
-  goal.stoppedByUserAt = now;
-  goal.stoppedReason = String(reason || "").slice(0, 200);
-  goal.lastReason = "stopped by you";
-  writeGoal(resolved.id, goal);
+  if (!resolved) return null;
+  // Read-modify-write under the goal's lock: the judge can finish the goal
+  // between this read and write, and an unlocked copy would flip a completed
+  // goal back to paused.
+  let changed = false;
+  const goal = updateGoal(resolved.id, (current) => {
+    if (!current || current.status !== "active") return current;
+    changed = true;
+    current.status = "paused";
+    current.pausedAt = now;
+    current.stoppedByUserAt = now;
+    current.stoppedReason = String(reason || "").slice(0, 200);
+    current.lastReason = "stopped by you";
+    return current;
+  });
+  if (!changed) return null;
   event("user-stop", { conversationId: goal.conversationId, reason: goal.stoppedReason });
   return goal;
 }
 
 export function pauseGoal(conversationId, reason = "paused by the user", { now = Date.now() } = {}) {
   const resolved = resolveGoal(conversationId);
-  const goal = resolved?.goal;
-  if (!goal || goal.status !== "active") return null;
-  goal.status = "paused";
-  goal.pausedAt = now;
-  goal.lastReason = reason;
-  writeGoal(resolved.id, goal);
+  if (!resolved) return null;
+  let changed = false;
+  const goal = updateGoal(resolved.id, (current) => {
+    if (!current || current.status !== "active") return current;
+    changed = true;
+    current.status = "paused";
+    current.pausedAt = now;
+    current.lastReason = reason;
+    return current;
+  });
+  if (!changed) return null;
   event("pause", { conversationId: goal.conversationId, reason });
   return goal;
 }
 
 export function resumeGoal(conversationId, { now = Date.now() } = {}) {
   const resolved = resolveGoal(conversationId);
-  const goal = resolved?.goal;
   // `impossible` is resumable too. The judge calls a goal impossible when it sees
   // a hard blocker, and "blocked until the user says continue" is the common case;
   // if that were terminal, a manual stop would have permanently killed the goal
   // (it did, once). Resume is the owner's override.
-  if (!goal || (goal.status !== "paused" && goal.status !== "impossible")) return null;
-  goal.status = "active";
-  goal.pausedAt = null;
-  goal.completedAt = null;
-  goal.completedReason = "";
-  goal.consecutiveFailures = 0;
-  // A resume is a fresh run: do not let the stall guard re-pause on the first
-  // identical check just because the previous run ended that way.
-  goal.lastNoProgressSignature = "";
-  goal.noProgressCount = 0;
-  // An explicit resume clears a manual stop; that is the only way it clears.
-  goal.stoppedByUserAt = null;
-  goal.stoppedReason = "";
-  // And it clears the verdict that ended the previous run, so the revived goal is
-  // not judged against a stale "blocked until the user says continue" reason.
-  goal.lastReason = "";
-  goal.skipReason = "";
-  goal.lastTurnKey = "";
-  writeGoal(resolved.id, goal);
+  if (!resolved) return null;
+  let changed = false;
+  const goal = updateGoal(resolved.id, (current) => {
+    if (!current || (current.status !== "paused" && current.status !== "impossible")) return current;
+    changed = true;
+    current.status = "active";
+    current.pausedAt = null;
+    current.completedAt = null;
+    current.completedReason = "";
+    current.consecutiveFailures = 0;
+    // A resume is a fresh run: do not let the stall guard re-pause on the first
+    // identical check just because the previous run ended that way.
+    current.lastNoProgressSignature = "";
+    current.noProgressCount = 0;
+    // An explicit resume clears a manual stop; that is the only way it clears.
+    current.stoppedByUserAt = null;
+    current.stoppedReason = "";
+    // And it clears the verdict that ended the previous run, so the revived goal is
+    // not judged against a stale "blocked until the user says continue" reason.
+    current.lastReason = "";
+    current.skipReason = "";
+    current.lastTurnKey = "";
+    return current;
+  });
+  if (!changed) return null;
   event("resume", { conversationId: goal.conversationId });
   return goal;
 }
@@ -564,25 +599,30 @@ export function revertGoal(conversationId) {
     return revertGoal(conversationId);
   }
 
+  // A finished goal is restored as finished, not revived: bringing back a
+  // completed objective as `active` would restart a judge loop over work the owner
+  // already saw pass, and wiping its completedReason loses the proof of why it
+  // ended. Only a goal that was running comes back running.
+  const wasFinished = previous.status === "completed" || previous.status === "impossible";
   const restored = {
     ...previous,
     conversationId: target,
     boundConversationId: target || previous.boundConversationId || "",
-    status: "active",
+    status: wasFinished ? previous.status : "active",
     // The restored objective brings the scope the owner added to IT; an
     // amendment made to the direction being replaced is not its scope.
     amendments: Array.isArray(previous.amendments) ? previous.amendments : [],
     // A restore is a fresh run of the old objective: do not carry the abandoned
     // direction's counters or verdict into it.
-    lastReason: "",
+    lastReason: wasFinished ? String(previous.completedReason || "") : "",
     lastTurnKey: "",
     skipReason: "",
     lastNoProgressSignature: "",
     noProgressCount: 0,
     consecutiveFailures: 0,
     pausedAt: null,
-    completedAt: null,
-    completedReason: "",
+    completedAt: wasFinished ? previous.completedAt ?? null : null,
+    completedReason: wasFinished ? String(previous.completedReason || "") : "",
     stoppedByUserAt: null,
     stoppedReason: "",
     revertedAt: Date.now(),
@@ -601,6 +641,7 @@ export function revertGoal(conversationId) {
     superseded: live,
     remaining: archive.length - 1,
     says: `Restored this chat's previous goal: ${restored.condition}${live ? ` (replacing: ${live.condition})` : ""}`
+      + (wasFinished ? ` - it was already ${restored.status}; resume or set a new goal to work again` : "")
       + `${archive.length - 1 ? ` - ${archive.length - 1} more earlier goal(s); /goal revert again for the one before` : ""}`,
   };
 }
@@ -611,10 +652,13 @@ export function recordVerdict(conversationId, verdict, { now = Date.now(), turnK
 
 /** Record why a stop was not answered, so the log explains every silence. */
 export function recordSkip(conversationId, reason) {
-  const goal = readGoal(conversationId);
+  // Under the lock: a skip is written by the hook while the agent's command may
+  // be writing evidence, and an unlocked copy would erase whatever landed first.
+  const goal = updateGoal(conversationId, (current) => {
+    current.skipReason = String(reason || "").slice(0, 200);
+    return current;
+  });
   if (!goal) return null;
-  goal.skipReason = String(reason || "").slice(0, 200);
-  writeGoal(conversationId, goal);
   event("skip", { conversationId: goal.conversationId, reason: goal.skipReason });
   return goal;
 }
@@ -641,8 +685,11 @@ function applyVerdict(goal, verdict, now, turnKey = "") {
   // Stall guard: if the same evidence keeps being judged "not met", the agent is
   // not making progress toward the condition (or the goal is simply wrong). Pause
   // after STALL_LIMIT repeats so a long goal neither spins nor burns tokens; the
-  // owner can resume with `goal.mjs resume`.
-  if (!verdict.met && !verdict.impossible) {
+  // owner can resume with `goal.mjs resume`. `STALL_LIMIT=0` disables it (0 is
+  // not a positive limit), as the constant documents; it used to pause on the
+  // very first repeat because `noProgressCount >= 0` is always true.
+  const stallEnabled = Number.isFinite(STALL_LIMIT) && STALL_LIMIT > 0;
+  if (stallEnabled && !verdict.met && !verdict.impossible) {
     const signature = stallSignature(goal, verdict);
     if (signature && signature === goal.lastNoProgressSignature) {
       goal.noProgressCount = Number(goal.noProgressCount || 0) + 1;
@@ -706,18 +753,25 @@ export function redactSecrets(text) {
 }
 
 export function recordFailure(conversationId, reason, { now = Date.now() } = {}) {
-  const goal = readGoal(conversationId);
-  if (!goal || goal.status !== "active") return goal;
-  goal.consecutiveFailures = Number(goal.consecutiveFailures || 0) + 1;
-  goal.lastReason = `evaluation failed: ${redactSecrets(String(reason ?? "")).slice(0, 400)}`;
-  if (goal.consecutiveFailures >= MAX_FAILED_EVALS) {
-    goal.status = "paused";
-    goal.pausedAt = now;
-    event("pause", { conversationId: goal.conversationId, reason: goal.lastReason, after: goal.consecutiveFailures });
-  } else {
-    event("judge-error", { conversationId: goal.conversationId, reason: goal.lastReason, count: goal.consecutiveFailures });
-  }
-  writeGoal(conversationId, goal);
+  let paused = false;
+  let counted = false;
+  const goal = updateGoal(conversationId, (current) => {
+    if (!current || current.status !== "active") return current;
+    counted = true;
+    current.consecutiveFailures = Number(current.consecutiveFailures || 0) + 1;
+    current.lastReason = `evaluation failed: ${redactSecrets(String(reason ?? "")).slice(0, 400)}`;
+    if (current.consecutiveFailures >= MAX_FAILED_EVALS) {
+      current.status = "paused";
+      current.pausedAt = now;
+      paused = true;
+    }
+    return current;
+  });
+  // A failure on a goal that already finished is not this goal's problem: do not
+  // log it as a fresh judge error against a run that is over.
+  if (!goal || !counted) return goal;
+  if (paused) event("pause", { conversationId: goal.conversationId, reason: goal.lastReason, after: goal.consecutiveFailures });
+  else event("judge-error", { conversationId: goal.conversationId, reason: goal.lastReason, count: goal.consecutiveFailures });
   return goal;
 }
 
@@ -806,19 +860,26 @@ export function parseVerdict(text) {
   const candidate = end > i ? raw.slice(i, end + 1) : `${raw.slice(i)}"}`;
   try {
     const o = JSON.parse(candidate);
-    if (typeof o.met !== "boolean") return null;
-    return { met: o.met, impossible: o.impossible === true, reason: String(o.reason ?? "").slice(0, 1000) };
+    // `met` is optional only when the judge answered `impossible`; a verdict with
+    // neither is not a decision and must be rejected.
+    const hasMet = typeof o.met === "boolean";
+    const hasImpossible = typeof o.impossible === "boolean";
+    if (!hasMet && !hasImpossible) return null;
+    return { met: o.met === true, impossible: o.impossible === true, reason: String(o.reason ?? "").slice(0, 1000) };
   } catch {
     // Last resort for a cut reason: met + impossible are the decision.
     const met = /"met"\s*:\s*(true|false)/.exec(raw);
     const impossible = /"impossible"\s*:\s*(true|false)/.exec(raw);
-    if (!met) return null;
-    return { met: met[1] === "true", impossible: impossible ? impossible[1] === "true" : false, reason: "" };
+    if (!met && !impossible) return null;
+    return { met: met ? met[1] === "true" : false, impossible: impossible ? impossible[1] === "true" : false, reason: "" };
   }
 }
 
 export function goalSummary(conversationId) {
-  const goal = readGoal(conversationId);
+  // Resolve, like every other read verb: after adoption the record moved from
+  // `pending` to the chat's real id, and a literal read of `pending` would find
+  // nothing. A real chat id still reads exactly that chat's goal.
+  const goal = resolveGoal(conversationId)?.goal || null;
   if (!goal) return { active: false, says: "no goal" };
   const mins = goal.status === "active" && goal.startedAt ? Math.round((Date.now() - goal.startedAt) / 60000) : null;
   const says =
@@ -973,13 +1034,14 @@ export function deliveryProof(limit = 200) {
 
 /** Bind a goal to the conversation that first judged it (one goal per session). */
 export function bindGoal(conversationId) {
-  const goal = readGoal(conversationId);
-  if (!goal) return null;
-  if (!goal.boundConversationId) {
-    goal.boundConversationId = String(conversationId);
-    writeGoal(conversationId, goal);
-    event("bind", { conversationId: goal.conversationId });
-  }
+  let bound = false;
+  const goal = updateGoal(conversationId, (current) => {
+    if (!current || current.boundConversationId) return current;
+    current.boundConversationId = String(conversationId);
+    bound = true;
+    return current;
+  });
+  if (bound) event("bind", { conversationId: goal.conversationId });
   return goal;
 }
 
@@ -1006,13 +1068,35 @@ export function amendGoal(conversationId, text, { now = Date.now() } = {}) {
   if (!resolved) {
     return { goal: null, says: "No goal set in this chat, so there is no scope to widen. Start one with /goal <objective>, then amend it." };
   }
-  const goal = resolved.goal;
-  goal.amendments = Array.isArray(goal.amendments) ? goal.amendments : [];
+  // Read-modify-write under the lock, and refuse a goal that is no longer running:
+  // a completed/impossible goal is never judged again, so "scope added" would be a
+  // lie and the amendment would never be read. A paused goal keeps it for the resume.
   const entry = { at: now, text: added.slice(0, MAX_CONDITION) };
-  goal.amendments.push(entry);
-  // Keep the newest additions; the latest instruction is the one that governs.
-  if (MAX_AMENDMENTS > 0) goal.amendments = goal.amendments.slice(-MAX_AMENDMENTS);
-  writeGoal(resolved.id, goal);
+  let outcome = "ok";
+  const goal = updateGoal(resolved.id, (current) => {
+    if (!current) { outcome = "gone"; return current; }
+    if (current.status === "completed" || current.status === "impossible") { outcome = "finished"; return current; }
+    current.amendments = Array.isArray(current.amendments) ? current.amendments : [];
+    // Type the same sentence twice and it is already covered: one scope item, not two.
+    if (current.amendments.some((a) => String(a?.text ?? "") === entry.text)) { outcome = "duplicate"; return current; }
+    current.amendments.push(entry);
+    // Keep the newest additions; the latest instruction is the one that governs.
+    if (MAX_AMENDMENTS > 0) current.amendments = current.amendments.slice(-MAX_AMENDMENTS);
+    // The added scope changes the work, so the next identical "not met" is not the
+    // same evidence as before: reset the stall streak or it re-pauses immediately.
+    current.lastNoProgressSignature = "";
+    current.noProgressCount = 0;
+    return current;
+  });
+  if (outcome === "gone") {
+    return { goal: null, says: "No goal set in this chat, so there is no scope to widen. Start one with /goal <objective>, then amend it." };
+  }
+  if (outcome === "finished") {
+    return { goal, says: `This chat's goal is already ${goal.status}, so there is no running objective to widen. Start a new one with /goal <objective>.` };
+  }
+  if (outcome === "duplicate") {
+    return { goal, says: `That scope is already part of this chat's goal, so nothing changed.\nOriginal objective unchanged: ${goal.condition}` };
+  }
   event("amend", { conversationId: goal.conversationId, chars: entry.text.length, count: goal.amendments.length, text: entry.text.slice(0, 200) });
   return {
     goal,
@@ -1080,8 +1164,15 @@ export function linkBoundGoal(conversationId, workspace = "") {
     unclaimed.push({ file, goal: g });
   }
   const stored = (g) => String(g.conversationId || "");
+  // Pass 1: a goal stored under a hand-typed label the real id actually contains
+  // ("chat-typed" inside "aaaa-chat-typed-..."). Only a LABEL (not a placeholder)
+  // qualifies, and only when it is long enough to be meaningful: a one- or
+  // two-letter label is a substring of almost any id, so it would let a stray goal
+  // adopt the first unrelated chat that stopped. Eight characters admits a UUID
+  // prefix and a distinctive label while excluding a generic short word.
+  const meaningful = (label) => label.length >= 8 && String(conversationId).includes(label);
   const candidates = [
-    ...unclaimed.filter((r) => stored(r.goal).length > 0 && String(conversationId).includes(stored(r.goal))),
+    ...unclaimed.filter((r) => stored(r.goal).length > 0 && !isPlaceholderId(stored(r.goal)) && meaningful(stored(r.goal))),
     ...unclaimed.filter((r) => stored(r.goal).startsWith("pending")).sort((a, b) => Number(a.goal.createdAt || 0) - Number(b.goal.createdAt || 0)),
   ];
   for (const { file, goal: g } of candidates) {
@@ -1141,9 +1232,15 @@ export function rememberCheck(conversationId, verdict, { now = Date.now() } = {}
 export function recordEvidence(conversationId, text) {
   const resolved = resolveGoal(conversationId);
   if (!resolved) return null;
-  const goal = resolved.goal;
-  goal.evidence = String(text ?? "").slice(0, MAX_CONDITION * 2);
-  writeGoal(resolved.id, goal);
+  const evidence = String(text ?? "").slice(0, MAX_CONDITION * 2);
+  // Under the lock: the hook may write a skip or a verdict while the agent's
+  // command runs, and an unlocked copy would erase one of the two updates.
+  const goal = updateGoal(resolved.id, (current) => {
+    if (!current) return current;
+    current.evidence = evidence;
+    return current;
+  });
+  if (!goal) return null;
   event("evidence", { conversationId: goal.conversationId, chars: goal.evidence.length });
   return goal;
 }
@@ -1151,9 +1248,27 @@ export function recordEvidence(conversationId, text) {
 // ---- CLI ---------------------------------------------------------------------
 
 async function main(argv) {
-  const json = argv.includes("--json");
-  const args = argv.filter((a) => a !== "--json");
-  const verb = String(args[0] || "").toLowerCase();
+  // `--json` / `--global` are flags OUTSIDE a verb's free-text arguments - a
+  // completion condition or a piece of evidence is the owner's words and may
+  // legitimately contain the literal word "--json" ("make the --json output
+  // stable"). Stripping every occurrence from argv rewrote that condition and
+  // could switch the output format by accident, so a flag is honoured only before
+  // the verb's text begins.
+  const isFlag = (value) => value === "--json" || value === "--global";
+  // The verb is the first token that is not a flag (a flag may precede it).
+  const verbAt = argv.findIndex((value) => !isFlag(value));
+  const verb = String(verbAt >= 0 ? argv[verbAt] : "").toLowerCase();
+  const textVerbs = new Set(["set", "set-any", "amend", "evidence"]);
+  // Free text starts two tokens after the verb (verb, chat id, then the text).
+  const textFrom = verbAt >= 0 && textVerbs.has(verb) ? verbAt + 2 : Number.POSITIVE_INFINITY;
+  const args = [];
+  let json = false;
+  let globalFlag = false;
+  argv.forEach((value, index) => {
+    if (index < textFrom && value === "--json") { json = true; return; }
+    if (index < textFrom && value === "--global") { globalFlag = true; return; }
+    args.push(value);
+  });
   // Declared before any verb reads it: `stall` used to reference this binding
   // above its `const`, so the whole verb died with a ReferenceError instead of
   // reporting the stall.
@@ -1164,9 +1279,11 @@ async function main(argv) {
     process.exitCode = 0;
   };
 
-  if (!verb || verb === "help" || (flags("--help") && !verb)) { out({ usage: usage() }, usage()); return; }
+  // `goal.mjs --help` (or `-h`) is the documented way to ask for usage; it must
+  // answer with the usage and exit 0 rather than "unknown command: --help".
+  if (!verb || verb === "help" || verb === "-h" || verb === "--help") { out({ usage: usage() }, usage()); return; }
 
-  function flags(name) { return argv.includes(name); }
+  function flags(name) { return args.includes(name); }
 
   if (verb === "native") {
     const { nativeGoalAvailability } = await import("./goal-native.mjs");
@@ -1181,9 +1298,12 @@ async function main(argv) {
     return;
   }
   if (verb === "stall") {
-    const s = goalSummary(conversationId);
-    if (!s.goal) { out(null, "No goal set."); return; }
-    const g = s.goal;
+    // Resolve like `status`: after adoption the record lives under the chat's real
+    // id, so `stall pending` must find it instead of reading a literal `pending`
+    // file that no longer exists.
+    const resolved = resolveGoal(conversationId);
+    if (!resolved) { out(null, "No goal set."); return; }
+    const g = resolved.goal;
     out(g, `Stall: ${g.noProgressCount || 0} identical "not met" checks in a row (limit ${STALL_LIMIT}).\n${g.status === "paused" ? `Goal paused: ${g.condition}\n` : ""}${g.lastReason ? `Last check: ${g.lastReason}` : ""}`);
     return;
   }
@@ -1226,12 +1346,17 @@ async function main(argv) {
     const dir = goalDir();
     let files = [];
     try { files = fs.readdirSync(dir).filter((n) => n.endsWith(".json")); } catch { /* none */ }
-    const rows = files.map((n) => {
-      const g = JSON.parse(fs.readFileSync(path.join(dir, n), "utf8"));
-      return { conversation: g.conversationId, status: g.status, condition: g.condition, checks: g.turnsEvaluated, reason: g.lastReason };
-    });
+    // One unreadable file (a half-written record, a stray fixture) must not make
+    // `list` crash: the other goals are still worth showing.
+    const rows = [];
+    for (const n of files) {
+      try {
+        const g = JSON.parse(fs.readFileSync(path.join(dir, n), "utf8"));
+        rows.push({ conversation: g.conversationId, status: g.status, condition: g.condition, checks: g.turnsEvaluated, reason: g.lastReason });
+      } catch { /* skip an unreadable record */ }
+    }
     if (json) out(rows);
-    else out(rows, rows.length ? rows.map((r) => `${r.status.padEnd(9)} ${r.conversation}: ${r.condition}`).join("\n") : "No goals.");
+    else out(rows, rows.length ? rows.map((r) => `${String(r.status).padEnd(9)} ${r.conversation}: ${r.condition}`).join("\n") : "No goals.");
     return;
   }
 
@@ -1253,8 +1378,8 @@ async function main(argv) {
   }
 
   if (verb === "set" || verb === "set-any") {
-    const wantGlobal = verb === "set-any" || args.includes("--global") || process.env.FLASH_GOAL_GLOBAL === "1";
-    const condition = args.slice(2).filter((a) => a !== "--global").join(" ").trim();
+    const wantGlobal = verb === "set-any" || globalFlag || process.env.FLASH_GOAL_GLOBAL === "1";
+    const condition = args.slice(2).join(" ").trim();
     if (!condition) { process.stdout.write("A goal needs a completion condition.\n"); process.exitCode = 64; return; }
     // A bare control word is the verb, not an objective. The command text above is
     // free-form, so an agent following it for "/goal revert" would otherwise run
@@ -1288,12 +1413,17 @@ async function main(argv) {
     // A goal belongs to a chat. A command cannot know its chat's internal id, so
     // `pending` is the slot the first stop adopts. Two chats typing /goal at once
     // must not overwrite one slot, so an already-unclaimed placeholder pushes the
-    // new goal to its own `pending-<hash>` slot (linkBoundGoal adopts any of them,
-    // oldest first).
+    // new goal to a `pending-<hash>` slot (linkBoundGoal adopts any of them,
+    // oldest first). The hash covers the condition AND a random nonce: keyed on
+    // the condition alone, two chats that typed the SAME objective collided on one
+    // file and the second silently replaced the first, before either was adopted.
     let target = conversationId;
     if (isPlaceholderId(conversationId)) {
       const taken = activeGoals().some((g) => isPlaceholderId(g.conversationId) && !g.boundConversationId);
-      if (taken) target = `pending-${createHash("sha256").update(String(condition)).digest("hex").slice(0, 12)}`;
+      if (taken) {
+        const nonce = `${Date.now()}-${process.pid}-${Math.random()}`;
+        target = `pending-${createHash("sha256").update(`${condition}\u0000${nonce}`).digest("hex").slice(0, 12)}`;
+      }
     }
     // The command is run from a chat, and Cursor exports that chat's id to its
     // shell. Before any adoption the goal is still a placeholder, so without this
@@ -1313,16 +1443,36 @@ async function main(argv) {
     // condition and last check go to the event log first, and the whole record is
     // archived so `revert` can bring the old objective AND its proof back.
     const existing = liveGoalForSet(target);
-    if (existing?.goal?.status === "active") {
-      event("replace", {
-        conversationId: existing.id,
-        condition: existing.goal.condition,
-        turns: existing.goal.turnsEvaluated,
-        lastReason: existing.goal.lastReason,
-      });
-      const kept = archiveGoal(existing.id, existing.goal);
-      process.stdout.write(`Replacing this chat's goal: ${existing.goal.condition}${kept ? " (kept for /goal revert)" : ""}\n`);
+    // Any live record is archived before it is overwritten - completed and
+    // impossible included - EXCEPT when the condition is unchanged. Re-setting the
+    // same objective is not a replaced direction: archiving it would burn an
+    // archive slot on a duplicate (revert into "the same goal" is a no-op) and,
+    // repeated, push a genuinely older direction out of the archive. Only an
+    // *active* goal gets the "Replacing" sentence, too.
+    if (existing?.goal && String(existing.goal.condition || "") !== "" && String(existing.goal.condition) !== condition) {
+      const previous = existing.goal;
+      if (previous.status === "active") {
+        event("replace", {
+          conversationId: existing.id,
+          condition: previous.condition,
+          turns: previous.turnsEvaluated,
+          lastReason: previous.lastReason,
+        });
+        const kept = archiveGoal(existing.id, previous);
+        process.stdout.write(`Replacing this chat's goal: ${previous.condition}${kept ? " (kept for /goal revert)" : ""}\n`);
+      } else {
+        event("replace", {
+          conversationId: existing.id,
+          condition: previous.condition,
+          turns: previous.turnsEvaluated,
+          lastReason: previous.lastReason,
+          was: previous.status,
+        });
+        archiveGoal(existing.id, previous);
+      }
       // The record may sit under a placeholder while the chat is elsewhere.
+      target = existing.id;
+    } else if (existing?.goal) {
       target = existing.id;
     }
     const g = startGoal(target, condition, {
@@ -1339,7 +1489,11 @@ async function main(argv) {
     const dir = goalDir();
     let files = [];
     try { files = fs.readdirSync(dir).filter((n) => n.endsWith(".json")); } catch { /* none */ }
-    const goals = files.map((n) => JSON.parse(fs.readFileSync(path.join(dir, n), "utf8")));
+    // Skip an unreadable record instead of crashing the whole verb on it.
+    const goals = [];
+    for (const n of files) {
+      try { goals.push(JSON.parse(fs.readFileSync(path.join(dir, n), "utf8"))); } catch { /* skip */ }
+    }
     const g = goals.find((x) => x.conversationId === conversationId) || goals.find((x) => x.global && x.status === "active");
     out(g ? followupFor(g) : "", g ? followupFor(g) : "No goal set.");
     return;

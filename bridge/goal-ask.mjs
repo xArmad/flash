@@ -32,7 +32,80 @@ const DEFAULT_MODEL = process.env.FLASH_GOAL_MODEL || "claude-haiku-5-5";
 
 function arg(name, fallback = "") {
   const i = process.argv.indexOf(name);
-  return i >= 0 && process.argv[i + 1] ? process.argv[i + 1] : fallback;
+  const next = i >= 0 ? process.argv[i + 1] : "";
+  // A flag with no value must not swallow the next flag ("--effort --model x"
+  // used to read the model id as the effort and then treat the model as gone).
+  return next && !String(next).startsWith("--") ? next : fallback;
+}
+
+/**
+ * DeepSeek effort is low | high | max and nothing else. Anything else is refused
+ * by the provider's own validator mid-call, which spent a request to learn it;
+ * refuse before spending one. Empty means "the provider's default".
+ */
+export const EFFORTS = ["low", "high", "max"];
+export function judgeEffort(value) {
+  const level = String(value ?? "").trim().toLowerCase();
+  if (!level) return "";
+  if (!EFFORTS.includes(level)) {
+    throw new Error(`effort must be one of ${EFFORTS.join(" | ")} (or empty for the provider default), got ${JSON.stringify(String(value))}`);
+  }
+  return level;
+}
+
+/**
+ * The total wall time the judge may spend, across every row, and the most one
+ * row may take. Per-row alone made the bound N rows x timeout (4 x 60 s = 240 s,
+ * measured), while the hook that spawns us kills the whole judge at
+ * FLASH_GOAL_JUDGE_TIMEOUT_MS (default 120 s) - so a slow morning lost the
+ * verdict instead of reporting a failure. FLASH_GOAL_ROW_TIMEOUT_MS bounds a
+ * single row so one dead row cannot spend the whole budget and leave the
+ * healthy rows untried. The total keeps a margin for process start, the
+ * response read and the exit, and applies once, across every surface.
+ */
+export function judgeBudgetMs() {
+  const outer = Number(process.env.FLASH_GOAL_JUDGE_TIMEOUT_MS) || 120000;
+  const budget = Math.max(2000, outer - 2000);
+  const row = Math.min(Number(process.env.FLASH_GOAL_ROW_TIMEOUT_MS) || 30000, budget);
+  return { budget, row };
+}
+
+/**
+ * An error string safe to print: it is the hook's `lastReason` and its
+ * judge-error event, so it can never carry a credential. Stored API keys have
+ * been copied with an invisible or malformed byte, and Node/undici answers such
+ * a header with the header value verbatim ("Headers.append: \"Bearer
+ * sk-...\" is an invalid header value"); that whole key reached stderr. Also
+ * redacts every key we hold, in case a provider echoes one back to us.
+ */
+export function safeError(error, secrets = []) {
+  let text = String(error?.cause?.code || error?.message || error || "unknown error");
+  const forms = [];
+  for (const secret of secrets) {
+    const value = String(secret || "");
+    if (value.length < 8) continue;
+    forms.push(value, `Bearer ${value}`, encodeURIComponent(value));
+  }
+  forms.sort((a, b) => b.length - a.length);
+  for (const form of forms) if (form) text = text.split(form).join("[redacted]");
+  text = text.replace(/[A-Za-z0-9_\-+/=]{24,}/g, (token) => (/^[0-9a-f]{24,}$/i.test(token) ? token : "[redacted]"));
+  return text.replace(/[\r\n]+/g, " ").trim().slice(0, 300);
+}
+
+/** The row's own OpenAI Chat endpoint: <base_url without trailing slash>/chat/completions. */
+export function rowUrl(baseUrl) {
+  return `${String(baseUrl).replace(/\/+$/, "")}/chat/completions`;
+}
+
+/** The answer text, whether it is a string or an array of content blocks. */
+export function messageText(content) {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => (typeof part === "string" ? part : typeof part?.text === "string" ? part.text : ""))
+      .join("");
+  }
+  return "";
 }
 
 function readStdin() {
@@ -81,49 +154,84 @@ export function candidates() {
  * upstream (opencode.ai) enforces its own Go limit and balance per account,
  * separately from Cursor's inference route. A 402 is the provider, not Flash.
  */
-export async function askDeepSeek({ prompt, model = process.env.FLASH_GOAL_DS_MODEL || "deepseek-v4.1-flash", endpoint = "", effort = "" } = {}) {
-  const level = String(effort || process.env.FLASH_GOAL_DS_EFFORT || "").trim().toLowerCase();
+export async function askDeepSeek({ prompt, model = process.env.FLASH_GOAL_DS_MODEL || "deepseek-v4.1-flash", endpoint = "", effort = "", rows: injected = null } = {}) {
+  let level;
+  try { level = judgeEffort(effort || process.env.FLASH_GOAL_DS_EFFORT || ""); }
+  catch (error) { return { ok: false, error: safeError(error) }; }
   // The /byok route collapses every OpenCode row into ONE public id (models.rs
   // dedupes "{group}/{model_id}"), so it always uses the first row - the one that
   // is rate-limited. Call each row's own key instead, exactly the way the engine
   // does: <base_url without trailing /v1>/chat/completions, Bearer <row key>,
   // and x-opencode-session. This is the same account rotation the chat gets.
-  const rows = await openCodeRows(model);
-  if (!rows.length) return { ok: false, error: "no OpenCode DeepSeek rows configured" };
+  const found = injected ? { rows: injected } : await openCodeRows(model);
+  const rows = found.rows;
+  if (!rows.length) {
+    return { ok: false, error: `no OpenCode DeepSeek rows usable: ${found.why || "none configured"}` };
+  }
+  const secrets = rows.map((row) => row.apiKey);
+  const { budget, row: rowCap } = judgeBudgetMs();
+  const deadline = Date.now() + budget;
   const tried = [];
-  for (const row of rows) {
-    const url = endpoint || `${String(row.baseUrl).replace(/\/+$/, "")}/chat/completions`;
+  for (const [index, row] of rows.entries()) {
+    const left = deadline - Date.now();
+    if (left <= 0) break; // the whole judge is out of time; the last row owns the report
+    // A fair share of what is left, so one dead row cannot spend the budget and
+    // leave a healthy row untried; rowCap still bounds a single row.
+    const rowsLeft = rows.length - index;
+    const share = Math.max(1000, Math.floor(left / rowsLeft));
+    const rowMs = Math.max(1000, Math.min(rowCap, share, left));
+    let url;
+    try { url = endpoint || rowUrl(row.baseUrl); }
+    catch (error) { tried.push(`${row.label}: ${safeError(error, secrets)}`); continue; }
     const body = JSON.stringify({
       model: row.modelId,
       max_tokens: Number(process.env.FLASH_GOAL_MAX_TOKENS) || 1500,
       messages: [{ role: "user", content: prompt }],
       ...(level ? { reasoning_effort: level, thinking: { type: "enabled" } } : {}),
     });
+    let answer = "";
     try {
+      // A key copied with a stray byte makes fetch refuse the header, and the
+      // refusal repeats the key. The key is never sent, so skip the row without
+      // letting Node's message through.
+      if (/[\r\n\0]/.test(String(row.apiKey))) throw new Error("stored key has whitespace and cannot be a header");
       const r = await fetch(url, {
         method: "POST",
         headers: { "content-type": "application/json", authorization: `Bearer ${row.apiKey}`, "x-opencode-session": `flash-goal-${Date.now()}` },
         body,
-        signal: AbortSignal.timeout(Number(process.env.FLASH_GOAL_JUDGE_TIMEOUT_MS) || 90000),
+        signal: AbortSignal.timeout(rowMs),
       });
       const text = await r.text();
       if (!r.ok) {
-        tried.push(`${row.label}: ${r.status}`);
+        tried.push(`${row.label}: ${r.status}${errorText(text, secrets) ? ` ${errorText(text, secrets)}` : ""}`);
         // 401/403 means that key is unusable; 402/429 means it is out of quota.
         // Either way the next row may answer, so keep going.
         continue;
       }
-      const parsed = JSON.parse(text);
-      const answer = parsed?.choices?.[0]?.message?.content ?? "";
-      if (typeof answer === "string" && answer.trim()) {
+      let parsed;
+      try { parsed = JSON.parse(text); } catch { tried.push(`${row.label}: HTTP ${r.status} but not JSON`); continue; }
+      if (!Array.isArray(parsed?.choices)) { tried.push(`${row.label}: HTTP ${r.status} with no choices`); continue; }
+      answer = messageText(parsed?.choices?.[0]?.message?.content);
+      if (answer.trim()) {
         return { ok: true, url, row: row.label, answer, effort: level || "(provider default)", tokens: Number(parsed?.usage?.total_tokens) || 0 };
       }
       tried.push(`${row.label}: empty answer`);
     } catch (error) {
-      tried.push(`${row.label}: ${error?.cause?.code || error?.message}`);
+      tried.push(`${row.label}: ${safeError(error, secrets)}`);
     }
   }
-  return { ok: false, error: `no OpenCode row answered (${tried.join(", ")})` };
+  return { ok: false, error: `no OpenCode row answered (${tried.join(", ") || "out of time"})` };
+}
+
+/** A provider's own error sentence, when it sent one, with keys removed. */
+function errorText(text, secrets) {
+  try {
+    const parsed = JSON.parse(text);
+    const message = parsed?.error?.message || parsed?.message || "";
+    return safeError(new Error(String(message)), secrets).slice(0, 120);
+  } catch {
+    return "";
+  }
 }
 
 /**
@@ -131,31 +239,39 @@ export async function askDeepSeek({ prompt, model = process.env.FLASH_GOAL_DS_MO
  * database in read-only mode (the connection is opened on the file, no copy:
  * the database is tens of gigabytes). Sorted so a row with obvious headroom is
  * tried first when route-health is readable; otherwise configured order.
+ *
+ * Returns { rows, why }: an empty `rows` with a `why` is a real diagnosis (no
+ * file, a busy/locked database, a table the engine has not created yet) instead
+ * of the old bare "no rows configured", which sent the hook down the wrong path.
+ * FLASH_BYOK_DB overrides the path for proofs, so no real engine file is opened.
  */
 export async function openCodeRows(model = "deepseek-v4.1-flash") {
   const rows = [];
+  const db = process.env.FLASH_BYOK_DB || path.join(os.homedir(), ".cursor-byok-v3", "cursor-byok.db");
+  if (!fs.existsSync(db)) return { rows, why: `engine database not found at ${db}` };
+  let s;
   try {
-    const db = path.join(os.homedir(), ".cursor-byok-v3", "cursor-byok.db");
     const { DatabaseSync } = await import("node:sqlite");
-    const s = new DatabaseSync(db, { readOnly: true });
-    try {
-      const found = s
-        .prepare("select display_name, model_id, api_key, base_url from model_configs where model_id like ? and base_url like '%opencode%' order by sort_order")
-        .all(`%${model.replace(/^.*\//, "")}%`);
-      const seen = new Set();
-      for (const r of found) {
-        const key = String(r.api_key || "");
-        if (!key || seen.has(key)) continue; // the same account appears twice
-        seen.add(key);
-        rows.push({ label: String(r.display_name || "OpenCode"), modelId: String(r.model_id), apiKey: key, baseUrl: String(r.base_url) });
-      }
-    } finally {
-      s.close();
+    // `timeout` is sqlite's busy timeout: a live engine holding the WAL used to
+    // surface as SQLITE_BUSY and read as "no rows configured".
+    s = new DatabaseSync(db, { readOnly: true, timeout: 5000 });
+    const found = s
+      .prepare("select display_name, model_id, api_key, base_url from model_configs where model_id like ? and base_url like '%opencode%' order by sort_order")
+      .all(`%${model.replace(/^.*\//, "")}%`);
+    const seen = new Set();
+    for (const r of found) {
+      const key = String(r.api_key || "");
+      if (!key || seen.has(key)) continue; // the same account appears twice
+      seen.add(key);
+      rows.push({ label: String(r.display_name || "OpenCode"), modelId: String(r.model_id), apiKey: key, baseUrl: String(r.base_url) });
     }
-  } catch {
-    return [];
+  } catch (error) {
+    return { rows, why: `engine database unreadable: ${safeError(error, []).slice(0, 120)}` };
+  } finally {
+    try { s?.close(); } catch { /* already closed */ }
   }
-  return rows;
+  if (!rows.length) return { rows, why: `no OpenCode rows match ${model} in the engine database` };
+  return { rows };
 }
 
 /**
@@ -213,24 +329,39 @@ export async function ask({ prompt, model = DEFAULT_MODEL, url = "" } = {}) {
     messages: [{ role: "user", content: prompt }],
   });
   const targets = url ? [url] : candidates();
+  const { budget } = judgeBudgetMs();
+  const deadline = Date.now() + budget;
   const errors = [];
   for (const target of targets) {
+    const left = deadline - Date.now();
+    if (left <= 0) break;
     try {
-      const r = await fetch(target, { method: "POST", headers, body, signal: AbortSignal.timeout(Number(process.env.FLASH_GOAL_JUDGE_TIMEOUT_MS) || 90000) });
+      const r = await fetch(target, { method: "POST", headers, body, signal: AbortSignal.timeout(Math.max(250, left)) });
       const text = await r.text();
-      if (!r.ok) { errors.push(`${target}: HTTP ${r.status} ${text.slice(0, 160)}`); continue; }
+      if (!r.ok) { errors.push(`${target}: HTTP ${r.status} ${safeError(new Error(text.slice(0, 160)), [token])}`); continue; }
       const answer = answerFromResponse(text);
       if (answer.trim()) return { ok: true, url: target, answer, tokens: usageFromResponse(text) };
       errors.push(`${target}: empty answer`);
     } catch (error) {
-      errors.push(`${target}: ${error?.cause?.code || error?.message}`);
+      errors.push(`${target}: ${safeError(error, [token])}`);
     }
   }
   return { ok: false, error: errors.join("; ") };
 }
 
-/**
- * The answer text, whether the endpoint answered one JSON object or an SSE
+/** A short, single-provider probe: can this judge answer with a VERDICT? */
+export async function probeJudge({ judge = "deepseek", model = "", effort = "" } = {}) {
+  // The probe must ask for what the hook actually needs. It used to ask for
+  // "JUDGE-OK", a plain sentence, so the probe could not tell a working judge
+  // from one whose answers the hook rejects - and now that it grades the answer
+  // it would fail every healthy judge. Ask for the verdict itself.
+  const prompt = 'Reply with one JSON object and nothing else: {"met": true, "impossible": false, "reason": "probe"}';
+  return judge === "deepseek"
+    ? askDeepSeek({ prompt, model: model || "deepseek-v4.1-flash", effort })
+    : ask({ prompt, model: model || DEFAULT_MODEL });
+}
+
+/** The answer text, whether the endpoint answered one JSON object or an SSE
  * stream (the Claude transport streams: `event: content_block_delta` + a
  * `data: {...delta:{text_delta}}` line per chunk).
  */
@@ -241,7 +372,7 @@ export function answerFromResponse(text) {
     try {
       const parsed = JSON.parse(trimmed);
       if (Array.isArray(parsed.content)) {
-        return parsed.content.filter((b) => b?.type === "text").map((b) => b.text).join("");
+        return messageText(parsed.content.filter((b) => b?.type === "text"));
       }
     } catch { /* an SSE stream that starts with '{'? fall through */ }
   }
@@ -279,7 +410,15 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToP
   if (!prompt.trim()) { process.stderr.write("goal-ask: empty prompt\n"); process.exit(2); }
   const useDeepSeek = process.env.FLASH_GOAL_DS === "1" || process.argv.includes("--deepseek");
   const result = useDeepSeek
-    ? await askDeepSeek({ prompt, model: arg("--model", process.env.FLASH_GOAL_DS_MODEL || "deepseek-v4.1-flash"), endpoint: arg("--url", "") })
+    ? await askDeepSeek({
+      prompt,
+      model: arg("--model", process.env.FLASH_GOAL_DS_MODEL || "deepseek-v4.1-flash"),
+      endpoint: arg("--url", ""),
+      // The hook passes --effort; without this the stored effort was silently
+      // dropped and every call used the provider default. FLASH_GOAL_DS_EFFORT
+      // stays the fallback the /judge command uses.
+      effort: arg("--effort", ""),
+    })
     : await ask({ prompt, model: arg("--model", DEFAULT_MODEL), url: arg("--url", "") });
   if (!result.ok) { process.stderr.write(`goal-ask: ${result.error}\n`); process.exit(2); }
   try { process.stderr.write(`goal-ask usage: ${JSON.stringify({ tokens: result.tokens || 0 })}\n`); } catch { /* optional */ }

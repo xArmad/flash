@@ -683,11 +683,33 @@ function applyVerdict(goal, verdict, now, turnKey = "") {
   return goal;
 }
 
+/**
+ * Strip anything that looks like a credential from text that will be persisted.
+ *
+ * A failure reason is written to the goal record, copied into the event log, shown
+ * by `goal.mjs status`, and fed back to the judge as evidence - so a provider whose
+ * error echoes the `Authorization` header would put an API key on disk, in the UI,
+ * and in a model's context. Redaction happens HERE, at the single point every
+ * failure passes through, rather than trusting each caller.
+ */
+export function redactSecrets(text) {
+  let s = String(text ?? "");
+  // Bearer tokens and sk-/flash-goal- style keys.
+  s = s.replace(/\bBearer\s+[A-Za-z0-9._\-]{8,}/gi, "Bearer [redacted]");
+  s = s.replace(/\b(sk|pk|api|key)[-_][A-Za-z0-9._\-]{12,}/gi, "[redacted]");
+  s = s.replace(/\bflash-goal-[a-f0-9]{16,}/gi, "[redacted]");
+  s = s.replace(/\b[Aa]uthorization"?\s*[:=]\s*"?[^\s",}]{8,}/g, "authorization: [redacted]");
+  s = s.replace(/\bx-api-key"?\s*[:=]\s*"?[^\s",}]{8,}/gi, "x-api-key: [redacted]");
+  // A long opaque run that appears after a key-ish label.
+  s = s.replace(/\b(key|token|secret)\b\s*[:=]\s*["']?[A-Za-z0-9._\-]{16,}/gi, "$1: [redacted]");
+  return s;
+}
+
 export function recordFailure(conversationId, reason, { now = Date.now() } = {}) {
   const goal = readGoal(conversationId);
   if (!goal || goal.status !== "active") return goal;
   goal.consecutiveFailures = Number(goal.consecutiveFailures || 0) + 1;
-  goal.lastReason = `evaluation failed: ${String(reason ?? "").slice(0, 400)}`;
+  goal.lastReason = `evaluation failed: ${redactSecrets(String(reason ?? "")).slice(0, 400)}`;
   if (goal.consecutiveFailures >= MAX_FAILED_EVALS) {
     goal.status = "paused";
     goal.pausedAt = now;

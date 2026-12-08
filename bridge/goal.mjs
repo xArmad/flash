@@ -143,12 +143,35 @@ export function sameWorkspace(a, b) {
   return x === y || x.endsWith(`/${y}`) || y.endsWith(`/${x}`);
 }
 
+/**
+ * Where this machine's goals live.
+ *
+ * FLASH_GOAL_DIR exists so proofs and tests can sandbox themselves. It must be an
+ * ABSOLUTE path: a relative one (a shell that mangled a temp path, a stray
+ * `set FLASH_GOAL_DIR=goals`) silently writes goal state into whatever directory
+ * the process happens to be standing in - which once dropped `u.json` and an
+ * `events.jsonl` into the project root. A value that is not absolute is ignored
+ * with a warning, and the real store is used instead of polluting the cwd.
+ */
 export function goalDir() {
-  return process.env.FLASH_GOAL_DIR || path.join(HERE, "state", "goals");
+  const configured = String(process.env.FLASH_GOAL_DIR || "").trim();
+  if (configured) {
+    if (path.isAbsolute(configured)) return configured;
+    try {
+      process.emitWarning(`FLASH_GOAL_DIR is not an absolute path (${configured}); using the real goal store instead`);
+    } catch { /* a warning is optional */ }
+  }
+  // The real store's root. FLASH_GOAL_ROOT exists so a test that deliberately
+  // passes a bad FLASH_GOAL_DIR can point the fallback at a temp directory instead
+  // of writing its own fixture beside the owner's goals.
+  const root = String(process.env.FLASH_GOAL_ROOT || "").trim();
+  return path.join(root && path.isAbsolute(root) ? root : HERE, "state", "goals");
 }
 
 export function checkDir() {
-  return process.env.FLASH_GOAL_CHECKS_DIR || path.join(path.dirname(goalDir()), "goal-checks");
+  const configured = String(process.env.FLASH_GOAL_CHECKS_DIR || "").trim();
+  if (configured && path.isAbsolute(configured)) return configured;
+  return path.join(path.dirname(goalDir()), "goal-checks");
 }
 
 /**

@@ -99,7 +99,32 @@ export function activeGoals() {
   return rows.sort((a, b) => Number(a.createdAt || 0) - Number(b.createdAt || 0));
 }
 
-/** One comparable form for a workspace root (lower-case, no trailing slash). */export function normalizeWorkspace(value) {
+/**
+ * The chat Cursor says this command is running in, normalised once.
+ *
+ * Returns a lower-case UUID, or "" when the value is absent or unreadable. Every
+ * verb goes through this, so "which chat am I?" has exactly one answer: a stray
+ * quote, an object stringified by a shell, or an upper-case id cannot make one
+ * verb see a chat while another sees none.
+ */
+export function currentChatId(env = null) {
+  const source = env || process.env;
+  let raw = source?.CURSOR_CONVERSATION_ID ?? source?.CURSOR_CONVERSATIONID ?? "";
+  if (raw && typeof raw === "object") raw = raw.id ?? raw.conversationId ?? "";
+  let v = String(raw ?? "").trim();
+  if (!v || v === "undefined" || v === "null" || v === "[object Object]") return "";
+  if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1).trim();
+  // Take the id out of a value that carries extra path noise, but accept whatever
+  // Cursor actually exports. Demanding a UUID shape rejected legitimate ids and
+  // made the chat look unknown, so only the common shapes are unwrapped.
+  const uuid = v.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
+  if (uuid) return uuid[0].toLowerCase();
+  const head = v.split(/[\/\\?#]/)[0].trim();
+  return /^[A-Za-z0-9._-]{1,80}$/.test(head) ? head.toLowerCase() : "";
+}
+
+/** One comparable form for a workspace root (lower-case, no trailing slash). */
+export function normalizeWorkspace(value) {
   let v = String(value ?? "").trim();
   if (!v) return "";
   try { v = decodeURIComponent(v); } catch { /* keep as typed */ }
@@ -493,7 +518,7 @@ export function clearGoal(conversationId) {
  */
 export function revertGoal(conversationId) {
   const wanted = String(conversationId ?? "").trim();
-  const chat = String(process.env.CURSOR_CONVERSATION_ID || "").trim();
+  const chat = currentChatId();
   // A placeholder or a typed label cannot be trusted to find a history: Cursor's
   // id must name it, or the caller must have passed the real chat id.
   const target = isPlaceholderId(wanted) || !wanted ? (isChatId(chat) ? chat : "") : wanted;
@@ -807,7 +832,7 @@ export function mayDrive(goal, conversationId) {
  */
 export function resolveGoal(conversationId) {
   const wanted = String(conversationId);
-  const chat = String(process.env.CURSOR_CONVERSATION_ID || "").trim();
+  const chat = currentChatId();
   if (isPlaceholderId(wanted) && chat) {
     const mine = readGoal(chat);
     if (mine) return { id: chat, goal: mine };
@@ -959,7 +984,7 @@ export function amendmentList(goal) {
 /** The bound goal, when this chat is the one it belongs to; never a guess. */
 function ownGoalFor(conversationId) {
   const wanted = String(conversationId ?? "");
-  const chat = String(process.env.CURSOR_CONVERSATION_ID || "").trim();
+  const chat = currentChatId();
   // A placeholder is a slot, not the chat: only Cursor's exported id names it.
   const id = isPlaceholderId(wanted) ? (isChatId(chat) ? chat : "") : wanted;
   if (!id) return null;
@@ -1232,7 +1257,7 @@ async function main(argv) {
     // task. Prefer the exported chat so a re-aim actually replaces, and archives,
     // this chat's goal.
     if (isPlaceholderId(target) && !isChatId(target)) {
-      const here = String(process.env.CURSOR_CONVERSATION_ID || "").trim();
+      const here = currentChatId();
       if (isChatId(here)) target = here;
     }
     // One goal per chat, and only per chat. This guard used to refuse whenever ANY

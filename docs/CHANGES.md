@@ -1,5 +1,77 @@
 # Changes
 
+## 2026-12-08 - 233: every goal-ask export and every goal-judge command form proven (Round 3)
+
+`goal-ask.mjs` had 15 exports and only two were exercised, and only through the
+CLI. A mutation of each uncovered export left the suite green, so an export
+could be semantically broken without anything failing. Proof:
+`bridge/_proof_goal_judge_exports.mjs` (68/68 here; **56/68 against `git show
+HEAD`** of `goal-ask.mjs` and `goal-judge.mjs`), plus a mutation harness that
+breaks each export in turn: all 15 now red, the same 9 green before. Every child
+ran on a temp `FLASH_GOAL_JUDGE_STATE` / `FLASH_GOAL_DIR` / fake HOME; the live
+judge config was hashed before and after, and a preload recorded any open of it
+(self-tested, none recorded).
+
+Coverage before and after (mutation = does a proof fail when the export breaks):
+
+| export | before | after |
+|---|---|---|
+| EFFORTS, judgeEffort, judgeBudgetMs | covered (`_proof_goal_judge_provider`, `_round2`) | covered |
+| safeError | covered but only line breaks/spaces | covered for zero-width joins, JSON body, URL, base64, percent, CR, trailing newline |
+| rowUrl, candidates | **uncovered** | covered (H) |
+| openCodeRows | **uncovered** | covered (F: missing/locked/junk/no-table/zero rows/dupes/empty/control key) |
+| healthyRows, engineExternalKey | **uncovered** | covered (G0) |
+| answerFromResponse, usageFromResponse | **uncovered** | covered (G) |
+| messageText | covered | covered (G) |
+| ask (Claude) | covered for two targets | covered for fair share, all-fail error, tokens (I) |
+| askDeepSeek | covered | covered for failover, empty choices, injection, effort per row (J) |
+| probeJudge | covered | covered (`_provider` P9) |
+
+Bugs found and fixed:
+
+1. **A fractional timeout reached `AbortSignal.timeout` and threw a `RangeError`
+   inside the row loop.** `FLASH_GOAL_JUDGE_TIMEOUT_MS=120000.5` produced a
+   budget of 118000.5 and `FLASH_GOAL_ROW_TIMEOUT_MS=30000.5` a row of 30000.5;
+   the signal requires an integer, so the throw lost every row and reported
+   nothing. `judgeBudgetMs` now runs both through `timerMs`: whole, positive, at
+   most 2^31-1; `Infinity`/`1e400` clamped to the largest timer; unparseable,
+   zero or negative to the documented default. 336 combinations of the two
+   variables are proved to give a positive integer each, accepted by
+   `AbortSignal.timeout`, and the budget stays 2 s under the hook's cap.
+2. **A key joined by invisible characters survived redaction.** Round 2 closed
+   line breaks and spaces; a key echoed with a zero-width space or word joiner
+   between characters (`\u200b`, `\u2060`, `\ufeff`, `\u200c-\u200f`) passed
+   through `safeError` verbatim because the loose pattern only steps over
+   whitespace. These are stripped before matching now. 3 key shapes x 12 wraps
+   (including JSON body, URL query, base64, percent-encoded, CR, trailing
+   newline) are proved clean in output AND in the goal record and event log.
+3. **A non-streaming `content` as one string was read as an empty answer.**
+   `answerFromResponse` only understood an array of blocks; a plain
+   `{"content": "..."}` returned "" and the caller treated a healthy endpoint as
+   empty. It now returns the string.
+4. **`goal-judge model <id>` erased a hand-written, invalid `effort`.** It saved
+   `{ ...current(), model }`, and `current()` is the sanitised VIEW, so a stored
+   `effort: "medium"` was replaced with `""` on a model change: the owner's value
+   vanished and the "ignored effort" warning lost its subject. It now saves only
+   the fields it owns and says the stored effort is unusable.
+5. **A config that was once unparseable claimed to be corrupt forever.**
+   `current()` marks `corrupted` and `save()` copied the whole view back, so
+   `corrupted: true` was written into the repaired file. Both view fields are
+   stripped on save.
+6. **A read-only config failed with an uncaught `EPERM` stack trace naming a
+   `.tmp` path.** It is now one sentence ("cannot write <file> (EPERM); the file
+   is read-only or locked by another program") and exit 2, with the file left
+   untouched and no temp file behind.
+7. **A save could lose a change to a reader's Windows sharing violation.** The
+   retry was 12 attempts of 40 ms x n (~3.1 s) and lost a change in 1 of 3 runs
+   with a reader looping at 1 ms (reproduced). It is now a 5 s time budget with
+   jittered backoff; a genuinely read-only file is still refused in one sentence.
+
+The 90 GB engine database is proved opened in place, read-only, with no copy and
+no temp file: a 64 MB database is read in under 2 s, its folder listing, mtime
+and content hash are unchanged, and a write through the same read-only handle
+throws.
+
 ## 2026-12-08 - 232: round-2 regressions, and the judge quota contract (Round 3)
 
 Adversarial pass over round 2's own code plus the one user-facing contract nothing

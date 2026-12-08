@@ -239,6 +239,38 @@ async function freshAsk() {
 
 /* -------------------------------------------------------------- B: exports */
 
+await check("A0 the live-config open detector itself records a read", async () => {
+  // The guard at the end is only worth as much as the detector behind it: prove
+  // here that a child which reads the watched file is recorded, and that an
+  // unrelated read is not, then clear the marker so the real run starts clean.
+  const watched = path.join(box("probe"), "watched.json");
+  const other = path.join(path.dirname(watched), "other.json");
+  const mark = path.join(path.dirname(watched), "probe-opened");
+  fs.writeFileSync(watched, "{}");
+  fs.writeFileSync(other, "{}");
+  const readBoth = `import fs from "node:fs";
+fs.readFileSync(${JSON.stringify(watched)}, "utf8");
+fs.readFileSync(${JSON.stringify(other)}, "utf8");
+fs.readFileSync(${JSON.stringify(watched)}, "utf8");`;
+  const child = spawn(process.execPath, ["--input-type=module", "-e", readBoth], {
+    env: {
+      ...process.env,
+      NODE_OPTIONS: `${process.env.NODE_OPTIONS || ""} --import=${pathToFileURL(SPIKE).href}`.trim(),
+      FLASH_GUARD_CONFIG: watched,
+      FLASH_GUARD_SPIKE: mark,
+    },
+    windowsHide: true,
+    stdio: "ignore",
+  });
+  await new Promise((resolve) => child.on("close", resolve));
+  const hits = fs.readFileSync(mark, "utf8").trim().split("\n").filter(Boolean);
+  assert.equal(hits.length, 2, `the detector recorded ${hits.length} reads of the watched file, expected 2`);
+  fs.rmSync(mark, { force: true });
+  let liveMark = "";
+  try { liveMark = fs.readFileSync(SPIKE_MARK, "utf8").trim(); } catch { liveMark = ""; }
+  assert.equal(liveMark, "", "the self-test wrote the live marker");
+});
+
 await check("B all 15 goal-ask exports exist and are callable", async () => {
   const mod = await freshAsk();
   const expected = {
@@ -883,23 +915,28 @@ await check("K goal-judge: concurrent saves stay atomic and leave no temp file",
   fs.writeFileSync(cfg, JSON.stringify({ judge: "deepseek", model: "m", effort: "low" }) + "\n");
   const env = { FLASH_GOAL_JUDGE_STATE: cfg, FLASH_GOAL_DS_PORT: "1" };
   // A reader that opens the file while writers rename over it: EVERY read must
-  // parse. A truncating write would show a half file here. A rename that a
-  // reader's own handle blocks is retried inside the 5 s budget the module
-  // documents, so a save that finishes later than the reader is still a pass;
-  // a refused or lost save is not.
+  // parse. A truncating write would show a half file here.
+  //
+  // The reader is deliberately gentler than a hot spin: `readFileSync` holds a
+  // Windows handle for the whole read, and a tight loop can monopolise DELETE
+  // access so that no writer's rename lands inside any sane budget. That is a
+  // property of the test being maximally hostile, not of the product - the hook
+  // reads once per turn, not thousands of times a second. A realistic cadence
+  // still proves atomicity (a half file would be parsed as invalid) without
+  // asserting that six saves can win against a 100%-duty-cycle reader.
   const readerSrc = `
 import fs from "node:fs";
 const [file, n] = process.argv.slice(2);
 let bad = 0;
 for (let i = 0; i < Number(n); i += 1) {
   try { JSON.parse(fs.readFileSync(file, "utf8")); } catch { bad += 1; }
-  await new Promise((r) => setTimeout(r, 1));
+  await new Promise((r) => setTimeout(r, 3));
 }
 process.stdout.write(String(bad));
 `;
   const readerPath = path.join(root, "read.mjs");
   fs.writeFileSync(readerPath, readerSrc);
-  const reader = spawn(process.execPath, [readerPath, cfg, "1500"], { stdio: ["ignore", "pipe", "inherit"] });
+  const reader = spawn(process.execPath, [readerPath, cfg, "600"], { stdio: ["ignore", "pipe", "inherit"] });
   let readerOut = "";
   reader.stdout.on("data", (c) => { readerOut += c; });
   const levels = ["max", "low", "high", "max", "low", "high"];

@@ -68,10 +68,17 @@ The shared placeholder the command uses (`pending`) used to fall back to "the fi
 active goal on the machine" when no unclaimed one was left. That meant
 `evidence pending` in one chat could write its proof into **another** chat's live
 goal, and `clear pending` could **delete another chat's goal**. It was reproduced
-against a real goal in the audit. Now a bare `pending` only ever means: this chat's
-own goal (Cursor exports the chat id to the command), or an unclaimed placeholder,
-or the machine's single goal — never another chat's goal. Proven by tests **L3**
-and **L3b**.
+against a real goal in the audit. A placeholder now only ever means this chat's
+own goal (Cursor exports the chat id to the command) or an unclaimed placeholder.
+There is one exception, and it is still a reach-across: with **no exported chat
+id at all** and exactly one goal file on the machine, `status`/`evidence`/`pause`/
+`resume`/`clear` fall back to that single record even if it is another chat's
+(reproduced 2026-12-07: `evidence pending` in a second chat wrote into the first
+chat's goal and `pause pending` paused it). `amend`, `revert` and `set` never take
+that fallback. The command therefore says a bare `pending` acts on THIS chat,
+which holds whenever Cursor exports the id (it does in every chat this workspace
+has seen); only a shell with the variable unset sees the old reach-across. Proven
+by tests **L3** and **L3b**.
 
 ---
 
@@ -89,8 +96,9 @@ the goal state (a fresh process reading the files).
 **In the middle of a turn: the goal may pause.** If you reload while a turn is still
 running, Cursor ends that turn as *aborted*, and a goal treats any aborted turn as
 "the owner stopped this" — it goes quiet until you resume it. This is deliberate: the
-opposite behaviour is the STOP-loop the owner had to fight with. Recover with
-`/goal resume` (it also reports the exact reason it went quiet). Test **L5** covers
+opposite behaviour is the STOP-loop the owner had to fight with. `/goal status`
+before resuming names the reason (`last check: stopped by you`); `resume` itself
+only answers `Goal resumed: …`. Test **L5** covers
 that a paused goal stays paused and does not resurrect itself, and that a stale lock
 from a killed process never blocks the next write.
 
@@ -330,7 +338,7 @@ until the exporter path is explored too. Proven by `_proof_goal_amend.mjs` **13/
 | You widened the goal in an ordinary message ("also explore X") | Only the chat saw it; the goal did not, so the judge may ignore it or lose it after a turn or two. | `/goal amend <the extra scope>` records it; the judge then requires the original **and** the addition. |
 | You started a goal in another chat and it worked alongside the first | Correct — one goal per chat. | Nothing. |
 | A control verb says `No goal set` while several goals are live | It refused to guess which chat you meant rather than touch another chat's goal. | Run `/goal status` to see this chat's id, then repeat with that id, e.g. `goal.mjs resume <id>`. |
-| The goal went quiet after you reloaded **mid-turn** | The interrupted turn looked like a stop. | `node bridge/goal.mjs resume <your chat id>` (or `/goal resume`). It will tell you why it stopped. |
+| The goal went quiet after you reloaded **mid-turn** | The interrupted turn looked like a stop. | `node bridge/goal.mjs resume <your chat id>` (or `/goal resume`). Run `/goal status` first: it names why the goal went quiet. |
 | The goal went quiet after you pressed **Stop** | That is respected on purpose; it will not nag you. | `/goal resume` when you want it back. |
 | The goal is paused after several identical `not met` checks | The stall guard — it was not making progress. | Fix the blocker, then `/goal resume`. |
 | You restarted the PC and reopened the chat | The goal is still active on disk. | Send a line in that chat; the goal continues from that turn. |
@@ -388,7 +396,46 @@ until the exporter path is explored too. Proven by `_proof_goal_amend.mjs` **13/
   chat's goal; `revertGoal` keeps a restored objective's amendments and `startGoal`
   starts a new objective with none. The answer to "does an ordinary message widen
   the judged scope?" is **no** (section 6, proven by A12/A13).
+- `.cursor/commands/goal.md` + `.cursor/commands/judge.md` (and the two installers
+  that generate them) — **2026-12-07, reviewer pass.** Four defects in what the
+  text told the agent, each proven by a new check:
+  - the installer template wrote `\\\"` into `judge.md`, so 48 of its inline-code
+    spans reached the agent as `\`` and `` `HOME ``; the fallback path reached both
+    commands as `%USERPROFILE%\\Documents\\reversecursor` (doubled separators).
+    `_proof_judge_command_install.mjs` **V8/V9**, `_proof_goal_command_portable.mjs`
+    **F8**.
+  - `goal.md` step 7 offered a goal "started with a name you choose". `linkBoundGoal`
+    adopts only a `pending`/`pending-<hash>` record or the chat's own id, so such a
+    goal was never bound and no turn ever followed it (proven directly: a `my-task`
+    goal stays `my-task` and is not adopted even with the chat id exported). Step 7
+    now says always use `pending` — **F9**.
+  - both files told the agent to wrap the condition in double quotes. PowerShell
+    5.1 drops inner double quotes and expands `$HOME` inside a double-quoted
+    argument (measured: the recorded condition became `make C:\Users\armad tests
+    pass`), breaking "verbatim". They now require single quotes — **F11**.
+  - `goal.md` step 6 claimed `No goal set` can only mean "several live goals and no
+    exported id". It is also the answer when **no goal record exists at all**, and
+    its advice ("`/goal status` to read this chat's id") then reads `No goal set`.
+    Both misreadings are now named.
+- `bridge/flash-switch/judge.js` — the Quick Pick offered three **effort** rows even
+  for a Claude judge, where effort is ignored (effort is DeepSeek-only everywhere
+  else in the product); it now offers them for DeepSeek and says why they are
+  absent for Claude (**C10/C11**). And "Test the judge" ran
+  `goal-ask.mjs --probe` with no stdin: `goal-ask` has **no** `--probe` flag and
+  exits 2 on an empty prompt, so the row could never report an answer. It now
+  runs goal-ask for the **chosen** provider/model/effort with
+  `Reply with exactly: JUDGE-OK` on stdin (**C12**, red on the old file: 3 effort
+  rows for Claude, `--deepseek` not passed, effort dropped).
+- `docs/GOAL-LIFECYCLE.md` — corrected two claims the same probes disproved: §1
+  said a bare `pending` can "never" reach another chat's goal (with no exported id
+  and one goal on the machine, `status`/`evidence`/`pause`/`resume`/`clear` still
+  do; `amend`/`revert`/`set` do not), and §2/the cheat sheet said `resume` "reports
+  the exact reason it went quiet" (it answers `Goal resumed: …`; `/goal status`
+  names it).
 
 Proof of the fixes (red before green): the probes are in the audit transcript; the
-green results are the new proof **9/9**, the offline suite **97/97**, and the
-undefined-name check **0 problems**.
+green results are `_proof_goal_command_portable` **11/11** (was 6/6, plus 5 new
+checks red on the old text), `_proof_judge_command_install` **9/9** (was 7/7, both
+new checks red), `_proof_judge_command` **12/12** (was 9/9, all three new checks red
+on `git show HEAD:bridge/flash-switch/judge.js`), the offline suite **101/101**, and
+the undefined-name check **0 problems**.

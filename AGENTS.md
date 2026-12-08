@@ -15,12 +15,14 @@ the model honours it.
 - Before starting, restate the objective and name the check that proves it is
   done (a command, a test, a measurement). If the check is not yet known, find
   it from the code first.
-- Ending a turn does not end the goal. Make concrete progress, say what is
-  left, and continue on the next turn without being re-asked.
+- Ending a turn does not end the goal. Make concrete progress and continue on the
+  next turn without being re-asked.
 - Mark the goal complete only when the check passes, never because work is
   stopping. If the user says `pause`, stop and wait; `resume` continues.
-- `/goal status` reports the objective, what is done, what is left, and the
-  check's latest result. `/goal clear` drops it.
+- `/goal status` is the place for the full picture: the objective, what is done,
+  what is left, and the check's latest result. `/goal clear` drops it. That report
+  belongs in the answer to `/goal status`, not at the end of every turn (see the
+  rule below).
 
 ### While a goal is active, the owner should never have to say "continue"
 

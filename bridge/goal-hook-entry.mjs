@@ -52,7 +52,13 @@ try {
         try { process.stdin.pause(); process.stdin.destroy(); } catch { /* already closed */ }
         const raw = Buffer.concat(chunks).toString("utf8").trim();
         if (!raw) return resolve({});
-        try { resolve(JSON.parse(raw)); } catch { resolve(raw); }
+        try { resolve(JSON.parse(raw)); } catch {
+          // A payload cut at the bound is truncated JSON: feeding the half-parsed
+          // text to the judge as prose is worse than judging without it, because a
+          // partial object can carry a stale id or half a condition. Plain text
+          // that is NOT over the bound is a legitimate payload shape.
+          resolve(total >= STDIN_MAX_BYTES ? {} : raw);
+        }
       };
       const timer = setTimeout(finish, STDIN_BUDGET_MS);
       process.stdin.on("data", (chunk) => {

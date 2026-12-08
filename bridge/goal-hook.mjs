@@ -109,26 +109,63 @@ export function recordText(o) {
 
 /**
  * Every row in the read window, as objects (unparseable rows kept as `raw`).
- * A window that starts mid-row leaves a partial first line, which is dropped:
- * a truncated row is not an assistant message, and the next full line is.
+ *
+ * The window is aligned to a row boundary: it starts at the first newline at or
+ * after `size - bytes`, so the newest rows are never cut. Round 2 read the raw
+ * window and DROPPED a partial first line - correct for a straddled row in the
+ * middle of the file, but it silently lost the whole turn when the newest row was
+ * itself bigger than the window: one 500 KB assistant row (a long tool result, a
+ * big diff) left the judge an EMPTY turn, so it judged the work not done. A single
+ * row larger than the window is now read whole (the window grows to that one row
+ * and no further), so the evidence the judge exists to read is never dropped.
  */
 function rowsOf(file, bytes) {
   const st = fs.statSync(file);
-  const start = Math.max(0, st.size - bytes);
-  const buf = Buffer.alloc(st.size - start);
+  const size = st.size;
+  let start = Math.max(0, size - bytes);
+  if (start > 0) {
+    // Read just enough to reach the newline that begins the first whole row. The
+    // gap is one row, so this reads at most that row's length; a row bigger than
+    // `bytes` is read from its own start so it survives.
+    let aligned = start;
+    const probeLen = Math.min(4096, size - start);
+    const probe = Buffer.alloc(probeLen);
+    const fd = fs.openSync(file, "r");
+    try {
+      fs.readSync(fd, probe, 0, probeLen, start);
+      const nl = probe.indexOf(0x0a);
+      if (nl >= 0) {
+        aligned = start + nl + 1;
+      } else {
+        // No newline in the next 4 KB: this is one very long row. Walk back to
+        // the start of the row that CONTAINS `start` (bounded by MAX_ROW_SCAN).
+        aligned = start;
+        const back = Math.min(MAX_ROW_BACKSCAN, start);
+        const head = Buffer.alloc(back);
+        fs.readSync(fd, head, 0, back, start - back);
+        const at = head.lastIndexOf(0x0a);
+        aligned = at >= 0 ? start - back + at + 1 : 0;
+      }
+    } finally { fs.closeSync(fd); }
+    start = aligned;
+  }
+  const buf = Buffer.alloc(size - start);
   const fd = fs.openSync(file, "r");
   try { fs.readSync(fd, buf, 0, buf.length, start); } finally { fs.closeSync(fd); }
   const lines = buf.toString("utf8").replace(/^\uFEFF/, "").split(/\r?\n/).filter(Boolean);
   const rows = [];
   for (let i = 0; i < lines.length; i += 1) {
     try { rows.push(JSON.parse(lines[i])); } catch {
-      // Only a window that begins mid-row can produce a truncated first line.
-      if (i === 0 && start > 0) continue;
+      // A line that still will not parse is kept as raw evidence rather than
+      // dropped: an unparseable newest row is exactly what a judge must see.
       rows.push({ role: "raw", text: lines[i].slice(0, 1500) });
     }
   }
   return rows;
 }
+
+/** The furthest back a window may walk to find a row start (a 200 MB row is not a transcript). */
+const MAX_ROW_BACKSCAN = 64 * 1024 * 1024;
 
 /**
  * The last N turns, oldest first, as readable text (the judge's input).
@@ -436,6 +473,61 @@ function noteInjection(conversationId, now = Date.now()) {
   } catch { /* a ledger is best-effort; the loop_count cap still applies */ }
 }
 
+/**
+ * Is this judge failure the provider running out of quota (rather than a broken
+ * judge)? The distinction is the owner's, not an implementation detail: a quota
+ * failure is nobody's fault, happens to the whole account, and comes back on its
+ * own, so the goal must not burn its "three failures then pause" budget on it and
+ * the owner must be told which provider ran out and when it resets.
+ *
+ * Two shapes are recognised. The transports Flash controls answer with a
+ * `limitNotice` sentence ("... hit its weekly usage limit (quota exceeded; resets
+ * at 3:00 PM, in 4 h). No other saved Claude account has room: ..."), which
+ * carries the reset time. A raw provider error carries only a code and a type
+ * (`HTTP 429 ... rate_limit_error`, `402 ... balance is too low`), which names
+ * the provider but no reset; the caller says so plainly instead of inventing one.
+ */
+export function judgeQuotaFailure(text) {
+  const s = String(text ?? "");
+  if (!s.trim()) return null;
+  const resetAt = (() => {
+    // "resets at <clock>, in <duration>" (limitNotice), and the ISO shapes some
+    // providers send.
+    const clock = /resets?\s+at\s+([^;,.)]{2,40}?)(?:,\s*in\s+([^.)]{1,30}))?[.)]/i.exec(s);
+    if (clock) return { at: clock[1].trim(), in: (clock[2] || "").trim() };
+    const iso = /\breset\w*[^0-9]{0,8}(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?Z?)/i.exec(s);
+    if (iso) return { at: iso[1], in: "" };
+    const epoch = /\breset\w*[^0-9]{0,8}(\d{10,13})\b/i.exec(s);
+    if (epoch) return { at: new Date(Number(epoch[1].length > 10 ? epoch[1] : `${epoch[1]}000`)).toISOString(), in: "" };
+    return null;
+  })();
+  const notice = /quota exceeded/i.test(s) && /\b(usage limit|usage limits|no api credit|balance)/i.test(s);
+  const raw = [
+    /\bHTTP\s*(429|402)\b/i,
+    /\brate_limit_error\b|\binsufficient_quota\b|\bcredit balance is too low\b/i,
+    /\b(weekly|daily|monthly|five[- ]hour|5[- ]hour)\s+(usage\s+)?limit\b/i,
+    /\b(usage|rate|quota)\s+limit\s+(reached|exceeded|hit)\b/i,
+    /\binsufficient\s+(credit|credits|funds|balance)\b/i,
+  ].some((re) => re.test(s));
+  if (!notice && !raw) return null;
+  // A failure that also says the judge itself is broken is not a clean quota
+  // answer; keep it a judge error. (`judge exited 2:` is the hook's own wrapper,
+  // not the judge's complaint, so it is not on this list.)
+  if (/\bnot a verdict\b|\bjudge failed to start\b|\bENOENT\b/i.test(s)) return null;
+  const provider = /anthropic|claude/i.test(s) ? "Claude"
+    : /deepseek|opencode/i.test(s) ? "DeepSeek"
+      // An Anthropic-shaped error body names no product, but `rate_limit_error`
+      // is Anthropic's own type string, so it is named rather than left generic.
+      : /rate_limit_error|anthropic-ratelimit/i.test(s) ? "Claude"
+        : "";
+  const status = (/\bHTTP\s*(\d{3})/i.exec(s) || [])[1] || (/402|balance|credit/i.test(s) ? "402" : "429");
+  const window = (/weekly\b/i.test(s) ? "weekly"
+    : /\b(five|5)[- ]hour\b/i.test(s) ? "five-hour"
+      : /monthly\b/i.test(s) ? "monthly"
+        : "usage") + " limit";
+  return { provider, window, status, resetAt, unfunded: /no api credit|credit balance is too low|insufficient (credit|credits|funds|balance)/i.test(s) && !resetAt };
+}
+
 export function runOnce({ conversationId, payload, judgeCmd } = {}) {
   const chat = String(conversationId ?? "");
   let current = goal.readGoal(chat);
@@ -526,7 +618,19 @@ export function runOnce({ conversationId, payload, judgeCmd } = {}) {
   try {
     verdict = askJudge(prompt, judgeCmd);
   } catch (error) {
-    const after = goal.recordFailure(chat, error instanceof Error ? error.message : String(error));
+    const reason = error instanceof Error ? error.message : String(error);
+    // Out of quota is not a broken judge. Record it as its own kind so `status`
+    // can tell the owner which provider ran out and when it resets, so it does
+    // not spend the "three failures then pause" budget that exists for a judge
+    // that is actually broken, and so the agent is never told it is their fault.
+    const quota = judgeQuotaFailure(reason);
+    if (quota) {
+      const after = goal.recordQuotaFailure(chat, { ...quota, reason });
+      const message = goal.followupFor(after);
+      if (message) noteInjection(chat);
+      return { followup_message: message };
+    }
+    const after = goal.recordFailure(chat, reason);
     const message = after?.status === "paused" ? goal.followupFor(after) : "";
     if (message) noteInjection(chat);
     return { followup_message: message };

@@ -12,6 +12,10 @@
  *         let two writers proceed unlocked (old: the deadline proceeded unlocked,
  *         a future mtime was never stale; 2 of 4 / 3 of 4 updates were lost)
  *   R2-2  clear racing a verdict leaves the goal cleared (old: it came back ~7/12)
+ *   R2-2b every mutator refuses to recreate a cleared goal (old: the tombstone
+ *         lived in `updateGoal` only, so the whole-record writers skipped it)
+ *   R2-2c revert and adoption racing a clear never recreate the goal (old: 13/16
+ *         for revert, 2/16 for adoption, measured before the single write gate)
  *   R2-3  two chats stopping on the same pending goal never both adopt it (15/15)
  *   R2-4  event-log rotation keeps `deliveryProof` proven and bounds total history
  *         (old: proven flipped true -> false; .1 was overwritten)
@@ -127,6 +131,82 @@ await check("R2-2 a clear racing a verdict does not resurrect the goal", async (
   assert.ok(fs.existsSync(dir), "sandbox vanished");
 });
 
+// R2-2b EVERY mutator, not only the one that goes through `updateGoal`: after a
+// clear, each must leave no goal file and must not throw. Round 2 put the
+// tombstone check inside `updateGoal` alone, so the functions that write a whole
+// record (revertGoal, linkBoundGoal) still recreated a cleared goal beside its
+// own tombstone - measured 13/16 for revert and 2/16 for adoption in a race.
+await check("R2-2b every mutator refuses to resurrect a cleared goal", async () => {
+  const chat = "cccccccc-2222-2222-2222-222222222222";
+  const mutators = {
+    recordVerdict: (c) => g.recordVerdict(c, { met: false, reason: "late" }),
+    recordEvidence: (c) => g.recordEvidence(c, "late evidence"),
+    recordSkip: (c) => g.recordSkip(c, "late skip"),
+    recordFailure: (c) => g.recordFailure(c, "late judge failure"),
+    recordQuotaFailure: (c) => g.recordQuotaFailure(c, { provider: "Claude", window: "weekly limit", status: "429" }),
+    amendGoal: (c) => g.amendGoal(c, "extra scope"),
+    resumeGoal: (c) => g.resumeGoal(c),
+    bindGoal: (c) => g.bindGoal(c),
+    noteUserStop: (c) => g.noteUserStop(c, "late stop"),
+    pauseGoal: (c) => g.pauseGoal(c, "late pause"),
+    linkBoundGoal: (c) => g.linkBoundGoal(c, "C:\\Users\\armad\\Documents\\reversecursor"),
+    revertGoal: (c) => g.revertGoal(c),
+    rememberCheck: (c) => g.rememberCheck(c, { met: false, reason: "late check" }),
+    clearGoal: (c) => g.clearGoal(c),
+  };
+  const failed = [];
+  for (const [name, call] of Object.entries(mutators)) {
+    fresh(`r2b-${name}`);
+    g.startGoal(chat, "objective that was cleared", { global: true, bound: chat });
+    g.bindGoal(chat);
+    // A history entry too, so `revertGoal` has something it genuinely wants to
+    // restore: the interesting case is a revert with a live archive beside a clear.
+    g.startGoal(chat, "objective that replaced it", { global: true, bound: chat });
+    g.clearGoal(chat);
+    assert.equal(fs.existsSync(g.goalFile(chat)), false, `${name}: fixture did not clear`);
+    let threw = "";
+    try { call(chat); } catch (e) { threw = e.message; }
+    if (threw) failed.push(`${name} threw: ${threw}`);
+    if (fs.existsSync(g.goalFile(chat))) {
+      const back = g.readGoal(chat);
+      failed.push(`${name} resurrected the goal (status=${back?.status}, checks=${back?.turnsEvaluated})`);
+    }
+  }
+  assert.deepEqual(failed, [], failed.join(" | "));
+});
+
+// R2-2c The two writers that bypassed `updateGoal` under real concurrency.
+await check("R2-2c revert and adoption racing a clear never recreate the goal", async () => {
+  const chat = "dddddddd-3333-3333-3333-333333333333";
+  const cases = {
+    revert: (c) => `g.revertGoal(${JSON.stringify(c)});`,
+    adoption: (c) => `g.linkBoundGoal(${JSON.stringify(c)}, "C:\\\\Users\\\\armad\\\\Documents\\\\reversecursor");`,
+  };
+  for (const [kind, body] of Object.entries(cases)) {
+    let resurrected = 0;
+    for (let i = 0; i < 10; i += 1) {
+      fresh(`r2c-${kind}`);
+      if (kind === "revert") {
+        g.startGoal(chat, "first direction", { global: true, bound: chat });
+        g.bindGoal(chat);
+        g.startGoal(chat, "second direction", { global: true, bound: chat });
+      } else {
+        g.startGoal("pending", "adoptable direction", { global: true });
+        g.startGoal(chat, "objective being cleared", { global: true, bound: chat });
+      }
+      const loser = worker(kind, body(chat));
+      const clearer = worker("clearer", `g.clearGoal(${JSON.stringify(chat)});`);
+      const at = Date.now() + 80;
+      await Promise.all([
+        run(loser, [String(at + (i % 5))]),
+        run(clearer, [String(at + ((i + 2) % 5))]),
+      ]);
+      if (fs.existsSync(g.goalFile(chat)) && fs.existsSync(`${g.goalFile(chat)}.cleared`)) resurrected += 1;
+    }
+    assert.equal(resurrected, 0, `${kind} recreated a cleared goal beside its tombstone ${resurrected}/10 times`);
+  }
+});
+
 // R2-3  two chats stopping on one pending goal must not both adopt it.
 await check("R2-3 one pending goal is adopted by exactly one chat", async () => {
   for (let i = 0; i < 8; i += 1) {
@@ -213,6 +293,20 @@ await check("R2-6 the newest turn of a huge transcript is kept, not the oldest",
   const text = h.turnTextFrom({ transcript_path: file });
   assert.match(text, /NEWEST-USEFUL-WORK/, "the newest work was truncated away");
   assert.ok(Date.now() - t0 < 5000, "reading a huge transcript was not bounded");
+  // The window must also survive ONE row bigger than itself: round 2 read the raw
+  // window, dropped the partial first line, and so lost an entire turn whose only
+  // row was 600 KB (the judge saw an empty turn). `rowsOf` now aligns the window to
+  // a row start.
+  const oneBig = path.join(box, "one-big-row.jsonl");
+  fs.writeFileSync(oneBig, [
+    JSON.stringify({ role: "assistant", message: { content: [{ type: "text", text: "OLD-TURN-WORK" }] } }),
+    JSON.stringify({ type: "turn_ended", status: "success" }),
+    JSON.stringify({ role: "assistant", message: { content: [{ type: "text", text: "BIG-ROW-MARKER" + "Q".repeat(600000) }] } }),
+    JSON.stringify({ type: "turn_ended", status: "success" }),
+  ].join("\n") + "\n", "utf8");
+  const bigText = h.turnTextFrom({ transcript_path: oneBig });
+  assert.ok(bigText.length >= 199000, `an oversized row left only ${bigText.length} chars: it was dropped`);
+  assert.match(bigText, /BIG-ROW-MARKER|Q{200}/, "the newest oversized row was dropped entirely");
 });
 
 // R2-7  an orphan temp file from a killed writer is swept, not kept.

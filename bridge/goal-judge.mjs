@@ -101,7 +101,11 @@ function save(next) {
   // merge, so `effort low` never quietly deletes someone else's setting.
   const onDisk = readJson(CONFIG) || {};
   const value = { ...onDisk, ...next, at: new Date().toISOString() };
-  if (value.rejectedEffort !== undefined) delete value.rejectedEffort; // a view field, never data
+  // View fields, never data: `rejectedEffort` is derived on read, and `corrupted`
+  // was being copied from `current()` into the file on every change, so a config
+  // that was once unparseable claimed to be corrupt forever after it was fixed.
+  if (value.rejectedEffort !== undefined) delete value.rejectedEffort;
+  if (value.corrupted !== undefined) delete value.corrupted;
   // Atomic write: the hook reads this file on every judged turn, and a plain
   // writeFileSync truncates it first, so a read in that window saw a half file
   // (or an empty one) and silently fell back to Claude. rename is atomic.
@@ -115,24 +119,43 @@ function save(next) {
     renameWithRetry(tmp, CONFIG);
   } catch (error) {
     try { fs.rmSync(tmp, { force: true }); } catch { /* already gone */ }
-    throw error;
+    // A read-only or policy-locked config must read as a refusal, not as an
+    // uncaught stack trace with a .tmp path the user cannot act on.
+    const why = error?.code === "EPERM" || error?.code === "EACCES" || error?.code === "EROFS"
+      ? `cannot write ${CONFIG} (${error.code}); the file is read-only or locked by another program`
+      : `cannot save ${CONFIG}: ${error?.code || error?.message || error}`;
+    const refused = new Error(why);
+    refused.code = "FLASH_JUDGE_CONFIG_READONLY";
+    throw refused;
   }
   return value;
 }
 
-/** renameSync, retried over a short window for Windows sharing violations. */
-function renameWithRetry(from, to, attempts = 12) {
+/**
+ * renameSync, retried over a short window for Windows sharing violations.
+ *
+ * On Windows a rename must take DELETE access on the target, so a reader that
+ * opened the file without FILE_SHARE_DELETE (Node's own readFileSync does this)
+ * blocks it with EPERM/EBUSY. The hook reads this file on every judged turn and
+ * an antivirus scanner may hold it, so the wait is a TIME budget, not a fixed
+ * attempt count: attempts of 40 ms x n exhausted after 3.1 s and lost a change
+ * while a slow scanner still held the file (measured 1 failure in 3 runs with a
+ * reader looping at 1 ms). The deadline is longer than any scanner hold we have
+ * seen and still short enough that a genuinely read-only file is refused fast.
+ */
+function renameWithRetry(from, to, budgetMs = 5000) {
+  const deadline = Date.now() + budgetMs;
   for (let attempt = 1; ; attempt += 1) {
     try {
       fs.renameSync(from, to);
       return;
     } catch (error) {
       const transient = ["EPERM", "EACCES", "EBUSY", "EEXIST"].includes(error?.code);
-      if (!transient || attempt >= attempts) throw error;
-      // A hook reading this 100-byte file, or a scanner, holds it for
-      // milliseconds to a couple of seconds; wait that out rather than lose the
-      // change or fall back to a truncating write.
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 40 * attempt);
+      if (!transient || Date.now() >= deadline) throw error;
+      // A jittered backoff so two writers retrying at once do not collide in
+      // lockstep forever, capped so the last tries still land inside the budget.
+      const wait = Math.min(20 + attempt * 20 + Math.floor(Math.random() * 20), Math.max(1, deadline - Date.now()));
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, wait);
     }
   }
 }
@@ -176,6 +199,24 @@ async function probe(cfg) {
 const arg = process.argv[2] || "";
 const value = process.argv[3] || "";
 
+/**
+ * save(), with a config we cannot write reported as a one-line refusal.
+ *
+ * A read-only or policy-locked file used to escape as an uncaught EPERM stack
+ * trace naming a .tmp path. Nothing a caller can act on; this prints the file
+ * and the reason, fails with exit 2, and returns null so the caller stops.
+ */
+function commit(next) {
+  try {
+    return save(next);
+  } catch (error) {
+    if (error?.code !== "FLASH_JUDGE_CONFIG_READONLY") throw error;
+    console.error(`goal-judge: ${error.message}`);
+    process.exitCode = 2;
+    return null;
+  }
+}
+
 if (!arg || arg === "show") {
   const cfg = current();
   const ext = await engineExternalApi();
@@ -203,14 +244,15 @@ if (!arg || arg === "show") {
 } else if (JUDGES[arg]) {
   // Switching providers resets the effort: a Claude row admitted "medium" must
   // not carry that invalid level to DeepSeek.
-  const cfg = save({ judge: arg, ...DEFAULTS[arg] });
-  console.log(`judge -> ${arg} (${cfg.model}${cfg.effort ? `, effort ${cfg.effort}` : ""})`);
-  if (cfg.rejectedEffort !== undefined) console.log(`ignored effort ${JSON.stringify(cfg.rejectedEffort)}: it is not low, high or max`);
-  const ext = await engineExternalApi();
-  if (arg === "deepseek" && (!ext.enabled || !ext.hasKey)) {
-    console.log(`engine external API: enabled=${ext.enabled}, key=${ext.hasKey} — DeepSeek cannot answer until that is on (Flash settings).`);
+  const cfg = commit({ judge: arg, ...DEFAULTS[arg] });
+  if (cfg) {
+    console.log(`judge -> ${arg} (${cfg.model}${cfg.effort ? `, effort ${cfg.effort}` : ""})`);
+    const ext = await engineExternalApi();
+    if (arg === "deepseek" && (!ext.enabled || !ext.hasKey)) {
+      console.log(`engine external API: enabled=${ext.enabled}, key=${ext.hasKey} — DeepSeek cannot answer until that is on (Flash settings).`);
+    }
+    console.log("Restart Cursor (or log out and back in) for new chats to use it.");
   }
-  console.log("Restart Cursor (or log out and back in) for new chats to use it.");
 } else if (arg === "model") {
   const cfg = current();
   // The model is everything after "model", so a quoted id with spaces works;
@@ -220,8 +262,15 @@ if (!arg || arg === "show") {
     console.log("usage: node bridge/goal-judge.mjs model <id>");
     process.exitCode = 64;
   } else {
-    const next = save({ ...cfg, model: id });
-    console.log(`judge model -> ${next.model} (judge ${next.judge}${next.effort ? `, effort ${next.effort}` : ""})`);
+    // Only the fields this command owns are written. Spreading `cfg` (the
+    // sanitised VIEW) used to replace a hand-written, invalid `effort` with ""
+    // on a model change, so the owner's value vanished silently and the
+    // "ignored effort" warning lost its subject.
+    const next = commit({ judge: cfg.judge, model: id });
+    if (next) {
+      console.log(`judge model -> ${next.model} (judge ${next.judge}${next.effort ? `, effort ${next.effort}` : ""})`);
+      if (cfg.rejectedEffort !== undefined) console.log(`ignored effort ${JSON.stringify(cfg.rejectedEffort)}: it is not low, high or max`);
+    }
   }
 } else if (arg === "effort") {
   const cfg = current();
@@ -235,8 +284,8 @@ if (!arg || arg === "show") {
     console.log(`effort must be one of: ${VALID_EFFORT.join(", ")} (or empty for the provider default)`);
     process.exitCode = 64;
   } else {
-    const next = save({ ...cfg, effort: level });
-    console.log(`judge effort -> ${next.effort || "(provider default)"}`);
+    const next = commit({ judge: cfg.judge, effort: level });
+    if (next) console.log(`judge effort -> ${next.effort || "(provider default)"}`);
   }
 } else {
   console.log("usage: node bridge/goal-judge.mjs [show|claude|deepseek|model <id>|effort <level>|--probe]");

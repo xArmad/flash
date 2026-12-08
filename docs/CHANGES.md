@@ -1,5 +1,64 @@
 # Changes
 
+## 2026-12-08 - 232: round-2 regressions, and the judge quota contract (Round 3)
+
+Adversarial pass over round 2's own code plus the one user-facing contract nothing
+had tested: what happens when the JUDGE runs out of quota (the owner hit a Claude
+`429 weekly limit` mid-goal and the chat's agent replied "the judge itself is
+failing on API quota - not my problem to fix" and stopped).
+
+Proof: `bridge/_proof_goal_round3.mjs` (16/16 here, **5/16 against `git show
+HEAD`** of the owned files) and the extended `bridge/_proof_goal_chaos2.mjs`
+(11/11 here, **9/11 on HEAD**: R2-2b/R2-2c red). Suite: **113/113 offline**.
+Every probe ran in a temp `FLASH_GOAL_DIR`; the four live goals were listed only.
+
+1. **The tombstone was consulted on ONE write path, not all of them.** Round 2's
+   claim ("clear cannot resurrect") held only for `updateGoal`; the two writers of
+   whole records - `revertGoal` and `linkBoundGoal`'s adoption - went through
+   `writeGoal`, which never looked at the tombstone. Reproduced in a race:
+   **13/16 errors for revert, 2/16 for adoption** recreated a just-cleared goal
+   beside its own tombstone. All whole-record writes now pass one gate
+   (`writeGoal` with a `started` instant + tombstone check); only `startGoal` may
+   spend a tombstone, because that write IS the owner's new goal. Now 0/16 both.
+2. **An upper-case bound chat id made a goal undriveable.** `goalStem` and
+   `currentChatId` fold case, but `startGoal` stored `boundConversationId` with
+   the caller's spelling. A goal started as `ABCDEF00-...` was bound to an id no
+   stop could match, `mayDrive` refused every judgement, and the hook stayed silent
+   forever (measured: 0 checks). Both id fields are folded at the one place the
+   record is built. `_proof_chat_identity` C3 still holds (no direct env read).
+3. **The 400 KB read window silently dropped a whole turn.** `rowsOf` read the raw
+   window and dropped the partial first line. When the newest row was itself
+   bigger than the window - one 600 KB tool result is ordinary - the judge got an
+   EMPTY turn and marked done work as not done (measured: 23 chars of a turn whose
+   evidence was there). The window now aligns to a row start, and a single row
+   larger than the window is read from its own start.
+4. **A payload cut at the stdin bound became prose.** A truncated JSON payload was
+   passed on as text; an over-bound payload now resolves `{}` so no half-parsed
+   object reaches the judge.
+5. **The judge quota contract.** A provider quota is now its own outcome
+   (`recordQuotaFailure`, `pausedReason: "judge-quota"`), never `recordFailure`:
+   - it pauses at once (not after three), and never records `impossible`;
+   - it names the provider (`Claude` / `DeepSeek`) and the reset when the
+     transport reported one, and says plainly when it did not rather than
+     inventing one; a `402` is reported as "no credit left", not a window;
+   - it does **not** spend the three-failures budget and resets the streak, so
+     the first real judge failure after the reset is failure 1;
+   - `status` heads it `Goal paused (judge provider out of quota)` so it is
+     distinguishable from a generic judge crash, which still reads `Goal paused:`;
+   - the follow-up tells the agent it is not their fault and to stop, and tells
+     the owner `/goal resume` or `goal-judge.mjs claude|deepseek` - switching
+     provider stays the owner's decision (proven: the stored judge config is not
+     read or written by a quota failure);
+   - `resume` clears the pause kind and re-arms the judge.
+6. **Two round-2 "fixes" re-measured, sound.** `delivery.meta` is not rewritten
+   once settled (0 writes over 200 events). The per-event `stat` that round 2's
+   comment called removed is real but costs 0.034 ms (~1% of the event); a margin
+   cache tried here broke `_proof_goal_gaps` X6 (a 1 MB external append must
+   rotate on the next event), so the stat stays and the numbers are recorded in
+   the code. Tombstones do not accumulate per clear (one per chat, spent by the
+   next `set`), a young/future-dated temp is not swept, and a NUL in
+   `generation_id` neither disables the claim nor crashes the hook (pinned).
+
 ## 2026-12-08 - 231: goal concurrency, crash safety and resource exhaustion (Round 2)
 
 Independent audit of the Stop-hook pipeline's failure modes that a single-threaded

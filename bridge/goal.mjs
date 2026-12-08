@@ -51,7 +51,11 @@ function human(goalOrSummary, now = Date.now()) {
     active: `Goal active: ${g.condition}`,
     completed: `Goal complete: ${g.condition}`,
     impossible: `Goal judged impossible: ${g.condition}`,
-    paused: `Goal paused: ${g.condition}`,
+    // A quota pause is the provider's, not a verdict on the goal: the head names
+    // it so nobody reads a spent weekly limit as "the goal cannot be done".
+    paused: g.pausedReason === "judge-quota"
+      ? `Goal paused (judge provider out of quota): ${g.condition}`
+      : `Goal paused: ${g.condition}`,
   }[g.status] || `Goal ${g.status}: ${g.condition}`;
   if (!g.condition) return head;
   const lines = [head, `  running for: ${mins} min`, `  checks: ${g.turnsEvaluated ?? 0}`];
@@ -294,8 +298,10 @@ function noteDelivery(type, now) {
   } catch { /* the log is still append-only; the proof file is best-effort */ }
 }
 
-/** Size of the live event log, tracked in memory so one event never stats it. */
+/** Size of the live event log after the last event this process wrote. */
 let EVENT_LOG_SIZE = -1;
+/** The live log's rotation threshold, and the name it rotates to. */
+const EVENT_LOG_LIMIT = 1024 * 1024;
 
 function event(type, detail) {
   try {
@@ -306,23 +312,25 @@ function event(type, detail) {
     // Bounded history: keep the live log under 1MB and ONE previous log. A second
     // rotation overwrote the .1 file before - now it only ever replaces a file
     // that has already served as the previous generation, so nothing recent is
-    // lost and the store's total event history stays under ~2MB. Track the size in
-    // memory so one event does not `stat` the file (8k events stat'ed it 8k times).
+    // lost and the store's total event history stays under ~2MB.
+    //
+    // The confirm below is a stat per event, and it is deliberate. Measured on
+    // this machine: 0.034 ms per stat, i.e. ~0.27 s across 8,000 events, against
+    // ~4 ms for the read-modify-write that emitted them - under 1% of the cost.
+    // It is also the only way to hold the bound: the size a foreign writer added
+    // (another CLI, a hook turn, a long-lived caller) cannot be known without one,
+    // and `_proof_goal_gaps` X6 requires that a 1 MB external append is rotated on
+    // the very NEXT event. Trusting a cached size for even one event let the live
+    // log sit over its bound. (Round 3 tried a margin+age window here to remove
+    // the stat; it broke X6 and saved a fraction of a millisecond. Reverted.)
     const lineBytes = Buffer.byteLength(line);
-    let size = Number.isFinite(EVENT_LOG_SIZE) ? EVENT_LOG_SIZE : -1;
-    if (size < 0) {
-      try { size = fs.statSync(file).size; } catch { size = 0; }
-    }
-    // The cached size is only a fast path, and it is only valid for THIS process.
-    // Something else can grow the log - another CLI invocation, a hook turn, a
-    // long-running caller that outlived the cache - so when the cache says "fits",
-    // confirm against the real file before trusting it. Otherwise the log grows
-    // past the bound and never rotates (observed: a 1 MB external append left the
-    // live log at 1 MB with no rotated file).
-    if (size + lineBytes <= 1024 * 1024) {
-      try { size = fs.statSync(file).size; } catch { size = 0; }
-    }
-    if (size + lineBytes > 1024 * 1024) {
+    // Confirm the real size, not the cached one: another writer (a CLI run, a hook
+    // turn, a long-lived caller) can grow this file between our events, and
+    // trusting the cache even once let a 1 MB external append sit past the bound
+    // (`_proof_goal_gaps` X6). The cache still avoids a second stat.
+    let size = 0;
+    try { size = fs.statSync(file).size; } catch { /* no file yet */ }
+    if (size + lineBytes > EVENT_LOG_LIMIT) {
       try { fs.rmSync(`${file}.1`, { force: true }); } catch { /* none */ }
       try { fs.renameSync(file, `${file}.1`); size = 0; } catch { /* no file yet */ }
     }
@@ -549,13 +557,36 @@ function sweepTemps(file) {
   }
 }
 
-function writeGoal(conversationId, goal) {
+/**
+ * Write a whole record under the goal's lock, refusing to recreate one a `clear`
+ * has already removed.
+ *
+ * `started` is when the caller decided to write. A tombstone at or after that
+ * moment means the owner's clear won the race, so this write must not recreate
+ * the record. This is the same rule `updateGoal` applies after its mutation, and
+ * it is why BOTH live on one gate: round 2 added the tombstone to `updateGoal`
+ * only, so `revertGoal` and `linkBoundGoal` - which write whole records through
+ * this function - still resurrected a just-cleared goal beside its own tombstone
+ * (measured 13/16 and 2/16 in a revert/adoption race).
+ *
+ * `fresh` is for the one write that IS the owner's new goal (`startGoal`): a
+ * `/goal` typed after a clear is a new objective, not a resurrection, so it is
+ * allowed to spend the tombstone instead of being refused by it.
+ */
+function writeGoal(conversationId, goal, { started = Date.now(), fresh = false } = {}) {
   ensureDir();
   const target = goalFile(conversationId);
-  return withLock(target, () => {
+  const written = withLock(target, () => {
+    if (!fresh && clearedAfter(target, started)) return null;
     writeJsonAtomic(target, goal);
+    // The record owns the file again: an older tombstone has been spent, and one
+    // left beside a live goal would block nothing but confuse the next reader.
+    if (!fresh) dropTombstone(target);
     return goal;
   }, { waitMs: 8000 });
+  // `withLock` answers undefined when it could not take the lock; both mean "not
+  // written", and no caller may report success for either.
+  return written || null;
 }
 
 /** Read-modify-write under the same lock as writeGoal. */
@@ -626,10 +657,21 @@ export function startGoal(conversationId, condition, { now = Date.now(), global 
   // a real chat. A placeholder (`pending`) is left unbound for the first stop to
   // claim. Binding at start means the hook judges this chat and no other from the
   // first stop after a reload or restart, with no adoption step to lose.
-  const owner = bound ? String(bound) : isChatId(conversationId) ? String(conversationId) : "";
+  //
+  // FOLDED, like every chat id: `goalStem` lower-cases the file name and
+  // `currentChatId` lower-cases the id Cursor exports, but this field stored the
+  // caller's spelling. A goal started as "ABCDEF00-..." was therefore bound to a
+  // chat id no stop could ever match, and `mayDrive` refused every judgement for
+  // it (measured: 0 checks, hook silent forever). No environment read here: a chat
+  // id has one normaliser, `currentChatId`, and a bound id is already one.
+  const owner = bound ? currentChatId({ CONVERSATION_ID: bound }) || String(bound).toLowerCase()
+    : isChatId(conversationId) ? String(conversationId).toLowerCase() : "";
   const goal = {
     version: 1,
-    conversationId: String(conversationId || "default"),
+    // Folded for the same reason as `boundConversationId` below: the file stem is
+    // case-folded, so a record whose own id keeps the caller's spelling would
+    // answer `resolveGoal` on a case-sensitive read of a different spelling.
+    conversationId: String(conversationId || "default").toLowerCase(),
     // The first real conversation whose stop judged this goal. With one chat open
     // that is this chat. A goal is then bound to it, so a second chat cannot be
     // driven by the same objective (Claude Code: one goal per session).
@@ -668,8 +710,10 @@ export function startGoal(conversationId, condition, { now = Date.now(), global 
   };
   // This write under the target's own name, so the same filename a clear leaves a
   // tombstone for is the one this fresh goal claims; the tombstone is then spent.
+  // `fresh` is why this write is allowed past a tombstone at all: an owner who
+  // clears a goal and then types a new one means the new one to exist.
   dropTombstone(goalFile(conversationId));
-  writeGoal(conversationId, goal);
+  writeGoal(conversationId, goal, { fresh: true });
   event("set", { conversationId: goal.conversationId, condition: goal.condition });
   return goal;
 }
@@ -731,6 +775,9 @@ export function resumeGoal(conversationId, { now = Date.now() } = {}) {
     changed = true;
     current.status = "active";
     current.pausedAt = null;
+    // The reason the pause existed is spent by the resume; leaving it behind made
+    // a resumed goal still read as "paused for quota" in `status`.
+    current.pausedReason = "";
     current.completedAt = null;
     current.completedReason = "";
     current.consecutiveFailures = 0;
@@ -814,6 +861,9 @@ function dropTombstone(file) {
  */
 export function revertGoal(conversationId) {
   const wanted = String(conversationId ?? "").trim();
+  // The instant this decision began. A `clear` that lands after it wins over this
+  // restore, and `writeGoal` enforces that with the tombstone.
+  const started = Date.now();
   const chat = currentChatId();
   // A placeholder or a typed label cannot be trusted to find a history: Cursor's
   // id must name it, or the caller must have passed the real chat id.
@@ -866,7 +916,13 @@ export function revertGoal(conversationId) {
     revertedAt: Date.now(),
     revertedFrom: live?.condition || "",
   };
-  writeGoal(target, restored);
+  const written = writeGoal(target, restored, { started });
+  // A clear landed while this restore was deciding. Report that instead of
+  // claiming a goal is back: the file does not exist, so "Restored ..." would be
+  // a lie the owner would only discover on the next stop.
+  if (!written) {
+    return { restored: null, superseded: live, says: "Nothing to revert: this chat's goal was cleared while the restore was running, so nothing was brought back." };
+  }
   dropArchived(target, last.name);
   event("revert", {
     conversationId: target,
@@ -990,6 +1046,50 @@ export function redactSecrets(text) {
   return s;
 }
 
+/**
+ * Record that the judge provider ran out of quota.
+ *
+ * Deliberately NOT `recordFailure`: a quota is not a broken judge. The three-
+ * failures-then-pause rule exists for a judge that cannot answer, and spending it
+ * on an account whose window is full would pause a goal for a reason the owner
+ * can neither see in the record nor act on. So this pauses at ONCE, with the
+ * reason kept separate from a stall/verdict, names the provider and its reset,
+ * and clears the failure streak so a healthy judge after the reset starts clean.
+ * The goal stays resumable forever: quota is the one pause the owner always fixes
+ * by waiting, and `impossible` must never describe it.
+ */
+export function recordQuotaFailure(conversationId, quota = {}, { now = Date.now() } = {}) {
+  const provider = String(quota.provider || "").slice(0, 40);
+  const kind = quota.unfunded ? "no credit left" : `${String(quota.window || "usage limit").slice(0, 40)}`;
+  const resetsAt = quota.unfunded ? "" : String(quota.resetAt?.at || "").slice(0, 40);
+  const within = quota.unfunded ? "" : String(quota.resetAt?.in || "").slice(0, 40);
+  let changed = false;
+  const goal = updateGoal(conversationId, (current) => {
+    if (!current || current.status !== "active") return current;
+    changed = true;
+    current.status = "paused";
+    current.pausedAt = now;
+    current.pausedReason = "judge-quota";
+    current.lastReason = `judge quota: the ${provider || "judge"} provider ${quota.unfunded ? "has no credit left" : `hit its ${kind}`}`
+      + (resetsAt ? `, resets ${resetsAt}${within ? ` (in ${within})` : ""}` : quota.unfunded ? "" : ", reset time not reported")
+      + "; not caused by the agent's work. The goal is paused, not failed, and resumes when the quota returns";
+    // A quota pause is not the judge failing three times: do not leave a streak
+    // that would make the first real failure after the reset pause immediately.
+    current.consecutiveFailures = 0;
+    current.skipReason = "";
+    return current;
+  });
+  if (!goal || !changed) return goal;
+  event("judge-quota", {
+    conversationId: goal.conversationId,
+    provider,
+    window: kind,
+    status: String(quota.status || ""),
+    resetsAt,
+  });
+  return goal;
+}
+
 export function recordFailure(conversationId, reason, { now = Date.now() } = {}) {
   let paused = false;
   let counted = false;
@@ -1035,7 +1135,22 @@ export function followupFor(goal) {
   }
   if (goal.status === "completed") return `Goal complete: ${goal.condition}\n\n${goal.completedReason || ""}`.trim();
   if (goal.status === "impossible") return `Goal judged impossible: ${goal.condition}\n\n${goal.completedReason || ""}`.trim();
-  if (goal.status === "paused") return `Goal paused: ${goal.condition}\n\n${goal.lastReason || ""}`.trim();
+  if (goal.status === "paused") {
+    // A quota pause is the provider's, never the agent's. Say what happened, that
+    // it is not the agent's fault and needs no action from it, and what the owner
+    // can do - so a chat that hits a weekly limit gets one plain sentence instead
+    // of an agent declaring it "not my problem".
+    if (goal.pausedReason === "judge-quota") {
+      return (
+        `Goal paused (judge provider out of quota): ${goal.condition}\n\n` +
+        `${goal.lastReason || ""}\n` +
+        `Nothing is wrong with the work or with you: the judge that verifies this goal is on a quota that is spent. ` +
+        `Stop working on this goal until the owner resumes it with /goal resume (after the quota resets) or switches the judge ` +
+        `(node bridge/goal-judge.mjs claude|deepseek). Do not retry the judge and do not change the goal.`
+      ).trim();
+    }
+    return `Goal paused: ${goal.condition}\n\n${goal.lastReason || ""}`.trim();
+  }
   return "";
 }
 
@@ -1413,6 +1528,9 @@ export function resolveGoalFor(conversationId) {
  */
 export function linkBoundGoal(conversationId, workspace = "") {
   if (!conversationId) return null;
+  // The instant this adoption began: a `clear` of this chat after it wins, so the
+  // adoption must not recreate the goal the owner just removed.
+  const started = Date.now();
   if (readGoal(conversationId)) return null; // that chat already has a goal
   let files = [];
   try { files = fs.readdirSync(goalDir()).filter((n) => n.endsWith(".json")); } catch { return null; }
@@ -1463,7 +1581,20 @@ export function linkBoundGoal(conversationId, workspace = "") {
       boundConversationId: String(conversationId),
       boundWorkspace: workspace ? normalizeWorkspace(workspace) : String(fresh.boundWorkspace || fresh.workspace || ""),
     };
-    writeGoal(conversationId, moved);
+    // No `fresh` here: an adoption is not the owner typing a new objective, so a
+    // clear that landed during it must win (measured 2/16 before this gate).
+    const adopted = writeGoal(conversationId, moved, { started });
+    if (!adopted) {
+      // Give the claim back so another chat (or the next stop here) can adopt the
+      // record instead of it staying bound to a chat that never received it.
+      try {
+        const held = JSON.parse(fs.readFileSync(from, "utf8"));
+        if (held && typeof held === "object" && String(held.boundConversationId || "") === String(conversationId)) {
+          writeJsonAtomic(from, { ...held, boundConversationId: "" });
+        }
+      } catch { /* the record may have been adopted or removed meanwhile */ }
+      continue;
+    }
     try { fs.rmSync(from, { force: true }); } catch { /* both may be the same path */ }
     // Any history the goal replaced before it was adopted belongs to this chat
     // now, so `revert` still finds it after the adoption renames the record.

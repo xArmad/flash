@@ -66,13 +66,27 @@ export function judgeEffort(value) {
  * response read and the exit, and applies once, across every surface.
  */
 export function judgeBudgetMs() {
-  const outer = Number(process.env.FLASH_GOAL_JUDGE_TIMEOUT_MS) || 120000;
-  const budget = Math.max(2000, outer - 2000);
-  // AbortSignal.timeout() and undici accept only an integer up to 2^31-1, so an
-  // inherited 1e400/Infinity/9-digit value threw a RangeError inside the loop
-  // and lost every row. Clamp to what both the API and the signal accept.
-  const row = Math.min(Number(process.env.FLASH_GOAL_ROW_TIMEOUT_MS) || 30000, budget);
-  return { budget: Math.min(budget, MAX_TIMER_MS), row: Math.max(1, Math.min(row, MAX_TIMER_MS)) };
+  const outer = timerMs(process.env.FLASH_GOAL_JUDGE_TIMEOUT_MS, 120000);
+  const budget = Math.min(Math.max(2000, outer - 2000), MAX_TIMER_MS);
+  const row = Math.min(timerMs(process.env.FLASH_GOAL_ROW_TIMEOUT_MS, 30000), budget);
+  return { budget, row: Math.max(1, row) };
+}
+
+/**
+ * A whole, positive millisecond count that AbortSignal.timeout() accepts.
+ *
+ * Two inherited values used to reach the signal and throw a RangeError inside
+ * the row loop, which lost every row and reported nothing: a fraction
+ * (FLASH_GOAL_JUDGE_TIMEOUT_MS=120000.5) because the timer requires an integer,
+ * and a value above 2^31-1. Infinity (what "1e400" becomes) means "no limit",
+ * so it takes the largest timer the API accepts; anything unparseable, zero or
+ * negative is the documented default.
+ */
+function timerMs(value, fallback) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return n === Infinity ? MAX_TIMER_MS : fallback;
+  if (n <= 0) return fallback;
+  return Math.min(Math.floor(n), MAX_TIMER_MS);
 }
 
 /**
@@ -89,6 +103,10 @@ export function safeError(error, secrets = []) {
   // the middle used to be joined back into one line here, so the contiguous-form
   // match missed it and both halves reached the goal's stored failure reason.
   text = text.replace(/[\r\n]+/g, " ");
+  // Invisible joiners (a soft wrap, a copy out of a padded field) sit between a
+  // key's characters without being whitespace, so the loose match below would
+  // step over them and reproduce the key only split by them. Drop them first.
+  text = text.replace(/[\u200b-\u200f\u2060\ufeff]/g, "");
   const forms = [];
   for (const secret of secrets) {
     const value = String(secret || "");
@@ -406,6 +424,10 @@ export function answerFromResponse(text) {
       if (Array.isArray(parsed.content)) {
         return messageText(parsed.content.filter((b) => b?.type === "text"));
       }
+      // A non-streaming body whose `content` is one plain string is still an
+      // answer; reading only blocks returned "" and the caller saw an empty
+      // answer from a healthy endpoint.
+      if (typeof parsed.content === "string") return parsed.content;
     } catch { /* an SSE stream that starts with '{'? fall through */ }
   }
   let out = "";

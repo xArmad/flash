@@ -13,6 +13,8 @@
  *   V5  the command says effort is DeepSeek-only and lists low/high/max
  *   V6  the front matter is one Cursor loads (name, description, argument-hint)
  *   V7  the workspace copy exists too, so this repo works without the user file
+ *   V8  no backtick is escaped with a backslash
+ *   V9  the fallback path uses single Windows separators
  *
  * Usage: node bridge/_proof_judge_command_install.mjs
  */
@@ -75,6 +77,19 @@ check("V6 the front matter is one Cursor loads", () => {
 
 check("V7 the workspace copy exists for this repo", () => {
   assert.ok(fs.existsSync(wsFile), `missing ${wsFile}`);
+});
+
+// The installer is a JS template literal; `\\\`` reached the agent as `\``.
+check("V8 no backtick is escaped with a backslash", () => {
+  const text = fs.readFileSync(userFile, "utf8");
+  const escaped = (text.match(/\\`/g) || []).length;
+  assert.equal(escaped, 0, `${escaped} escaped backtick(s) in the command text`);
+});
+
+check("V9 the fallback path uses single Windows separators", () => {
+  const text = fs.readFileSync(userFile, "utf8");
+  assert.ok(text.includes("%USERPROFILE%\\Documents\\reversecursor"), "the fallback path is not %USERPROFILE%\\Documents\\reversecursor");
+  assert.ok(!/%USERPROFILE%\\\\/.test(text), "a separator is doubled");
 });
 
 check("V3 --remove deletes only the user-level copy", () => {

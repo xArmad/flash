@@ -14,6 +14,9 @@
  *   C7  a failing probe reports the reason and does not claim success
  *   C8  the command NEVER throws at the owner, even if the picker blows up
  *   C9  the palette command is contributed and registered
+ *   C10 a Claude judge is offered no effort row (it has no reasoning level)
+ *   C11 a DeepSeek judge is offered all three efforts
+ *   C12 "Test the judge" runs goal-ask for the CHOSEN judge, with a prompt on stdin
  *
  * Usage: node bridge/_proof_judge_command.mjs
  */
@@ -150,6 +153,57 @@ check("C9 the command is contributed and registered", () => {
   assert.ok(ids.includes("flash.judge"), `not contributed: ${ids.join(",")}`);
   const ext = fs.readFileSync(path.join(HERE, "flash-switch", "extension.js"), "utf8");
   assert.ok(ext.includes('registerCommand("flash.judge"'), "not registered in extension.js");
+});
+
+await checkAsync("C10 a Claude judge is offered no effort row (it has no reasoning level)", async () => {
+  let seen = null;
+  const s = store({ judge: "claude", model: "claude-haiku-5-5", effort: "" });
+  await judge.pickJudge(s, { showQuickPick: async (items) => { seen = items; return null; } });
+  assert.ok(!seen.some((i) => i.action === "effort"), "effort rows are offered for a Claude judge");
+  assert.ok(seen.some((i) => /effort is DeepSeek only/.test(i.label)), "nothing says why effort is missing");
+});
+
+await checkAsync("C11 a DeepSeek judge is offered all three efforts", async () => {
+  let seen = null;
+  const s = store();
+  await judge.pickJudge(s, { showQuickPick: async (items) => { seen = items; return null; } });
+  const levels = seen.filter((i) => i.action === "effort").map((i) => i.value);
+  assert.deepEqual(levels, ["low", "high", "max"]);
+});
+
+// "Test the judge" must exercise the chosen judge. goal-ask has no --probe flag
+// and reads its prompt from stdin, so the old argv answered nobody.
+await checkAsync("C12 Test the judge runs goal-ask for the CHOSEN judge with a prompt on stdin", async () => {
+  const s = store({ judge: "deepseek", model: "deepseek-v4.1-flash", effort: "max" });
+  const calls = [];
+  const spawnFake = (exe, args, opts) => {
+    calls.push({ exe, args, env: opts.env });
+    const handlers = {};
+    const child = {
+      stdin: { end: (text) => { child.stdin.text = text; } },
+      stdout: { on: () => {} },
+      stderr: { on: () => {} },
+      on: (event, fn) => { handlers[event] = fn; setTimeout(fn, 0, 0); },
+      kill: () => {},
+    };
+    return child;
+  };
+  await judge.judgeCommand(
+    {
+      showQuickPick: async (items) => items.find((i) => /Test the judge/.test(i.label)),
+      readConfig: s.readConfig,
+      writeConfig: s.writeConfig,
+      showInformationMessage: async () => {},
+      showWarningMessage: async () => {},
+    },
+    { exec: spawnFake },
+  );
+  assert.equal(calls.length, 1, `expected one judge call, got ${calls.length}`);
+  const { args, env } = calls[0];
+  assert.ok(args.includes("--deepseek"), `the chosen judge is DeepSeek but argv is ${args.join(" ")}`);
+  assert.ok(args.includes("deepseek-v4.1-flash"), "the chosen model is not passed");
+  assert.ok(!args.includes("--probe"), "goal-ask has no --probe flag");
+  assert.equal(env.FLASH_GOAL_DS_EFFORT, "max", "the chosen effort is not passed to goal-ask");
 });
 
 console.log(`judge command: ${pass}/${pass + fail} passed`);

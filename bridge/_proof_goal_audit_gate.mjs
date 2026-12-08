@@ -101,6 +101,11 @@ check("Z5 a relative sandbox path writes nothing into the repository", () => {
   fs.rmSync(cwd, { recursive: true, force: true });
 });
 
+check("Z7 the open-findings ledger is empty", async () => {
+  const mod = await import("./_proof_goal_findings_open.mjs");
+  assert.deepEqual(mod.OPEN_FINDINGS, [], `${mod.OPEN_FINDINGS.length} finding(s) still open: ${mod.OPEN_FINDINGS.map((f) => f.id).join(", ")}`);
+});
+
 check("Z6 the undefined-name check is clean", () => {
   const res = run([path.join(HERE, "_check_undefined_names.mjs")], { timeout: 120000 });
   const out = `${res.stdout}\n${res.stderr}`;

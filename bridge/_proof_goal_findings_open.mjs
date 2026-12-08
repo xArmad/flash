@@ -22,35 +22,18 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
  * One entry per open finding. Remove an entry only when its proof passes for the
  * right reason (the defect is gone, not the assertion weakened).
  */
-export const OPEN_FINDINGS = [
-  {
-    id: "CMD-BACKTICK-ESCAPE",
-    where: "~/.cursor/commands/judge.md (and its workspace copy)",
-    what: "48 backticks are escaped with a backslash, so the text renders as \\` literally in the command.",
-    closes: "F8 in _proof_goal_command_portable.mjs",
-    owner: "commands/docs reviewer",
-  },
-  {
-    id: "CMD-HAND-NAMED-GOAL",
-    where: "~/.cursor/commands/goal.md",
-    what: "The command offers naming a goal by hand, but the hook only adopts `pending`; a hand-named goal never binds to a chat.",
-    closes: "F9 in _proof_goal_command_portable.mjs, or the command text is corrected",
-    owner: "commands/docs reviewer",
-  },
-  {
-    id: "CMD-DOUBLE-QUOTE-ARGS",
-    where: "~/.cursor/commands/goal.md",
-    what: "The argument rule forbids double quotes, which PowerShell strips, without telling the reader to quote with single quotes instead.",
-    closes: "F11 in _proof_goal_command_portable.mjs",
-    owner: "commands/docs reviewer",
-  },
-  {
-    id: "CMD-DOUBLED-SEPARATOR",
-    where: "~/.cursor/commands/goal.md",
-    what: "The fallback path uses a doubled Windows separator (%USERPROFILE%\\\\Documents).",
-    closes: "F8/F9 in the command proofs, and a manual read of the installed file",
-    owner: "commands/docs reviewer",
-  },
+export const OPEN_FINDINGS = [];
+
+/**
+ * Findings closed this session, kept so the record is auditable rather than just
+ * "it's fine now". Each one is verified by the proof named in `closes`, against the
+ * INSTALLED command text (what the agent actually reads).
+ */
+export const CLOSED_FINDINGS = [
+  { id: "CMD-BACKTICK-ESCAPE", what: "judge.md/goal.md had backticks escaped with a backslash and rendered as \\`", closes: "F8 (11/11): 0 escaped backticks in the installed files" },
+  { id: "CMD-DOUBLED-SEPARATOR", what: "the fallback path rendered as %USERPROFILE%\\\\Documents", closes: "F8: 0 doubled separators in the installed files" },
+  { id: "CMD-HAND-NAMED-GOAL", what: "the command offered naming a goal by hand, which the hook never adopts", closes: "F9: the installed text says 'Always use the name `pending`'" },
+  { id: "CMD-DOUBLE-QUOTE-ARGS", what: "no rule about PowerShell stripping inner double quotes", closes: "F11: the installed text says 'Quote the action or the condition with SINGLE quotes'" },
 ];
 
 /** A machine-readable copy, so the gate can refuse to pass while findings remain. */

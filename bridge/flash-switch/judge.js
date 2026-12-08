@@ -65,13 +65,25 @@ function summarize(cfg) {
 }
 
 /** Run the judge's own probe so the choice is proven, not assumed. */
-function probe({ flashRoot: root = flashRoot(), exec = spawn } = {}) {
+function probe({ flashRoot: root = flashRoot(), exec = spawn, config = null } = {}) {
   return new Promise((resolve) => {
     const script = path.join(root, "bridge", "goal-ask.mjs");
     if (!fs.existsSync(script)) return resolve({ ok: false, why: `goal-ask.mjs not found at ${script}` });
+    // Probe the judge that is CHOOSED, not a default: "Test the judge" must answer
+    // for the provider, model and effort the owner picked, or it proves nothing.
+    const chosen = config || readConfig();
+    const args = [script];
+    const env = { ...process.env };
+    if (chosen.judge === "deepseek") args.push("--deepseek");
+    if (chosen.model) args.push("--model", String(chosen.model));
+    // goal-ask reads effort from the environment (it has no --effort flag).
+    if (chosen.judge === "deepseek" && chosen.effort) env.FLASH_GOAL_DS_EFFORT = String(chosen.effort);
     let out = "";
     let err = "";
-    const child = exec(process.execPath, [script, "--probe"], { windowsHide: true });
+    const child = exec(process.execPath, args, { windowsHide: true, env });
+    // goal-ask reads its prompt from stdin and exits 2 on an empty one, so a probe
+    // with no input could never answer; that is what this used to do.
+    try { child.stdin.end("Reply with exactly: JUDGE-OK\n"); } catch { /* injected runner without stdin */ }
     const timer = setTimeout(() => {
       try { child.kill(); } catch { /* already gone */ }
       resolve({ ok: false, why: "the probe timed out" });
@@ -114,19 +126,23 @@ async function pickJudge(values = {}, options = {}) {
       detail: "Through Flash's transport. Fine when OpenCode rows are all busy.",
     },
     { action: "separator", label: "$(symbol-color) Reasoning effort", kind: -1 },
-    ...EFFORT_ORDER.map((level) => ({
-      action: "effort",
-      value: level,
-      label: `${cfg.effort === level ? "$(check)" : "$(circle-outline)"} effort ${level}`,
-      description: cfg.judge === "deepseek" && cfg.effort === level ? "active" : "",
-      detail: EFFORTS[level],
-    })),
+    // Effort is a DeepSeek-only setting: Claude accepts no reasoning level, so the
+    // picker must not offer three rows that a Claude judge would silently ignore.
+    ...(cfg.judge === "deepseek"
+      ? EFFORT_ORDER.map((level) => ({
+          action: "effort",
+          value: level,
+          label: `${cfg.effort === level ? "$(check)" : "$(circle-outline)"} effort ${level}`,
+          description: cfg.effort === level ? "active" : "",
+          detail: EFFORTS[level],
+        }))
+      : [{ action: "separator", label: "$(circle-slash) effort is DeepSeek only", description: "switch to DeepSeek to choose one", kind: -1 }]),
     { action: "separator", label: "$(symbol-color) More", kind: -1 },
     {
       action: "model",
       label: "$(symbol-method) Change model id…",
       description: cfg.model,
-      detail: "For a model the two above do not cover.",
+      detail: `For a model the provider rows do not cover (judge ${cfg.judge}).`,
     },
     { action: "probe", label: "$(beaker) Test the judge", detail: "Make one real call and report which row answered." },
     { action: "show", label: "$(info) Show current judge", description: summarize(cfg) },
@@ -190,7 +206,7 @@ async function judgeCommand(ui = {}, options = {}) {
     return { ok: true, changed: true, config: next };
   }
   if (choice.action === "probe") {
-    const result = await probe(options);
+    const result = await probe({ ...options, config: choice.config });
     if (result.ok) await showInformationMessage(`Judge answered: ${result.answer}`);
     else await showWarningMessage(`Judge did not answer: ${result.why}`);
     return { ok: result.ok, probe: result };

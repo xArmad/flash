@@ -98,5 +98,15 @@ check("O4 AGENTS.md forbids ending on open items", () => {
   assert.ok(text.includes("What's still open"), "the named failure is missing");
 });
 
+// O4 above pinned only the words, not the contradiction: the Goals bullet list
+// told the agent to "say what is left" at the end of a turn, which is exactly
+// what the rule below it forbids.
+check("O5 AGENTS.md does not tell the agent to end a turn saying what is left", () => {
+  const text = fs.readFileSync(path.join(HERE, "..", "AGENTS.md"), "utf8");
+  const goals = text.slice(text.indexOf("## Goals (`/goal`)"), text.indexOf("### While a goal is active"));
+  assert.ok(!/say what is\s+left/i.test(goals), "the Goals list still says to report what is left each turn");
+  assert.match(goals, /`\/goal status` is the place for the full picture/);
+});
+
 console.log(`goal open-items: ${pass}/${pass + fail} passed`);
 process.exitCode = fail ? 1 : 0;

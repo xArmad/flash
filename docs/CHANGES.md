@@ -1,5 +1,42 @@
 # Changes
 
+## 2026-12-07 - 219: `/goal` — widened scope is recorded, and the judge requires it
+
+The owner runs a goal, then sends ordinary messages that broaden it ("also explore X,
+don't assume Y"). Two questions, both answered from the code: (1) **an ordinary
+message does not update the goal's scope** — only `/goal` set/evidence/amend/pause/
+resume/revert/clear write the record; (2) **the widened scope is not properly judged**
+— the transcript path happens to show the sentence while it is one of the newest two
+turns, but the prompt's `CONDITION:` is still only the original and nothing says the
+sentence is required, so the judge may ignore it and loses sight of it after two turns;
+the no-transcript path (`evidenceText`) never sees the chat at all.
+
+**Fix.** Added scope is now written into the record and judged:
+`node bridge/goal.mjs amend <chat> "<scope>"` / `/goal amend <scope>` **appends** to
+`amendments: [{at, text}]` (newest `MAX_AMENDMENTS`=10 kept) and never rewrites
+`condition`. `evaluatorPrompt` lists them under an explicit `ADDITIONAL SCOPE ADDED
+LATER BY THE OWNER` section and instructs: met=true only when the ORIGINAL objective AND
+every item of the added scope hold, and never let an addition replace, narrow or excuse
+the original. `evidenceText` carries the same section for the no-transcript path.
+`followupFor` gives the worker the additions as `<additional_scope …>`, `goal.mjs
+status` shows the count and the newest, `parseGoalText` and the `set`/`set-any`
+dispatch route `amend` (a leading word) to the verb so an agent cannot replace the
+objective with the word "amend", and `resolveGoalFor` refuses any fallback that could
+reach another chat's goal (no goal = a clear no-op). Amendments belong to the
+objective: a revert restores them with it, a new `/goal` starts with none.
+
+**Proof.** New `_proof_goal_amend.mjs` **13/13**: appends and never replaces;
+appends in order; judge prompt carries original + every addition with the
+"ORIGINAL AND every item" instruction and the additions stay outside the CONDITION
+block; the no-transcript path carries them end to end; status shows count + newest;
+another chat can never be amended (explicit id and bare `pending`); no goal is a
+no-op that creates nothing; survive a reload; capped newest-kept; the command path
+amends instead of replacing; revert keeps them, a new goal starts clean, and the
+follow-up turn carries them; an ordinary broadening message does not amend by itself
+(A12) and after two turns its wording is gone from what the judge reads (A13). Red
+before green against `git show HEAD:bridge/goal.mjs` (**0/13**). `docs/GOAL-LIFECYCLE.md`
+section 6 answers both questions in plain language with a worked example.
+
 ## 2026-12-07 - 218: `/goal` — an older direction can be restored, evidence and all
 
 The owner re-aimed a goal in the same chat, changed their mind, and asked "use the

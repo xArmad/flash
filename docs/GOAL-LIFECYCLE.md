@@ -1,9 +1,10 @@
 # How `/goal` behaves across a chat, a reload and a restart
 
-This answers four questions in plain language. Each answer says what happens, why,
+This answers six questions in plain language. Each answer says what happens, why,
 and what is proven by a test versus what needs Cursor itself to observe. The tests
 live in `bridge/_proof_goal_lifecycle.mjs` (run it any time with
-`node bridge\_proof_goal_lifecycle.mjs`).
+`node bridge\_proof_goal_lifecycle.mjs`), except section 6, which is
+`bridge/_proof_goal_amend.mjs`.
 
 The short version:
 
@@ -239,12 +240,94 @@ through adoption, and each revert walks back one goal.
 
 ---
 
+## 6. "I sent ordinary messages that widen the goal — does the goal widen?"
+
+Two questions, and the two answers are not the same.
+
+**1. Does sending ordinary prompts after a goal update the goal's scope?** No. A
+message that is not `/goal …` never touches the goal record. The goal is one small
+JSON file per chat (`bridge/state/goals/<chat>.json`, read by `goal.mjs`), and only
+`/goal set`, `evidence`, `amend`, `pause`, `resume`, `revert` and `clear` write it. So
+"also explore X, don't assume Y" widens what is **said** in the chat, not what the goal
+is. Proven by `_proof_goal_amend.mjs` **A12** (an ordinary message leaves `condition`
+and `amendments` untouched) and **A13** (the goal record after the sentence is
+unchanged).
+
+**2. Is that widened scope accounted for when the judge evaluates?** Only by accident,
+and only for a turn or two. The judge is fed `evaluatorPrompt(goal, evidence)`, where
+`evidence` is:
+
+- the newest finished turn(s) from Cursor's transcript (`turnTextFrom` →
+  `transcriptTail`, the newest **2** turns that ended), or
+- when the stop payload has no text, `evidenceText(goal)` (objective + recorded
+  evidence + check history).
+
+So:
+
+- **Transcript path (the normal one).** The transcript window happens to contain the
+  user's broadening sentence while it is one of the newest two turns, so the judge can
+  see the words. But the prompt's `CONDITION:` is still only the original objective,
+  and nothing tells the judge the sentence is scope it must require. The judge is
+  free to ignore it, and it asks for nothing extra in the completeness test. After two
+  more turns the sentence has left the window and the judge no longer sees it at all.
+  Proven by **A13** (an older turn's wording is not in the prompt, and the plain
+  prompt has no added-scope section at all).
+- **No-transcript path.** The fallback carries the objective, the recorded evidence
+  and the check history, and **nothing from the chat**. A broadening sentence sent as
+  an ordinary message is completely invisible here. Proven before this change:
+  `evidenceText` contained no mention of it, and the prompt's added-scope section did
+  not exist.
+
+So the honest answer in both cases: **an ordinary message does not widen the judged
+scope.** At best the judge glimpses it for a turn or two and may or may not weigh it;
+at worst it never sees it. The objective the judge tests is the one `/goal` recorded.
+
+**How to widen it on purpose: `amend`.** Added scope has to be written into the record,
+because the record is the only thing the judge always reads.
+
+```
+node bridge/goal.mjs amend pending "also explore the exporter path; do not assume the parser is the only entry"
+# from inside Cursor this is what the agent runs; `pending` means THIS chat via the exported id
+```
+
+or, in the chat, `/goal amend <the extra scope>` (the command routes it to the same
+verb, and also routes a leading `amend` typed through `set-any`, so an agent can never
+accidentally replace the objective with the word "amend").
+
+- It **appends**: `amendments: [{ at, text }]`, oldest first, the newest 10 kept
+  (`MAX_AMENDMENTS`). `condition` is never rewritten, so the record still shows where
+  the goal started.
+- The judge prompt lists them under `ADDITIONAL SCOPE ADDED LATER BY THE OWNER` and
+  says, in as many words, **met=true only when the ORIGINAL objective AND every item of
+  the added scope hold**, and never to let an addition replace, narrow or excuse the
+  original. `evidenceText` carries the same section, so the no-transcript path
+  judges them too.
+- The goal's own next turn (`followupFor`) carries them as
+  `<additional_scope added="later by the user; still required">`, so the worker is told
+  what was added instead of finishing the original while the judge waits for more.
+- `goal.mjs status` shows `scope added later: N amendment(s)` and `newest: …`.
+- It only ever touches this chat's own goal: a bare `pending` needs Cursor's exported
+  id, and there is no "the machine's only goal" fallback on this verb, so a widening
+  sentence typed in a chat with no goal is a no-op that says so (**A6**, **A7**).
+- Amendments belong to the objective, so they **survive a revert** with it (**A11**)
+  and a brand-new `/goal` starts with none.
+
+Worked example: `/goal ship the parser with a green suite`, then later
+`/goal amend also explore the exporter path; do not assume the parser is the only entry`.
+The record keeps `condition = "ship the parser with a green suite"` and one amendment.
+The judge is told both are required, so "parser suite 20/20 green" alone is not a pass
+until the exporter path is explored too. Proven by `_proof_goal_amend.mjs` **13/13**
+(A1–A13).
+
+---
+
 ## Cheat sheet — what to do if…
 
 | You see | What it means | Do this |
 |---|---|---|
 | You typed `/goal …` and it says `Replacing this chat's goal: …` | You re-aimed the goal in the same chat; the old one was archived first. | Nothing, or `/goal revert` to bring the old one back. |
 | You changed your mind after re-aiming — "use the older goal directions" | The chat's transcript still has the old directions; the goal record now can too. | `/goal revert` restores this chat's previous objective **and** its recorded proof. Repeat to walk further back. |
+| You widened the goal in an ordinary message ("also explore X") | Only the chat saw it; the goal did not, so the judge may ignore it or lose it after a turn or two. | `/goal amend <the extra scope>` records it; the judge then requires the original **and** the addition. |
 | You started a goal in another chat and it worked alongside the first | Correct — one goal per chat. | Nothing. |
 | A control verb says `No goal set` while several goals are live | It refused to guess which chat you meant rather than touch another chat's goal. | Run `/goal status` to see this chat's id, then repeat with that id, e.g. `goal.mjs resume <id>`. |
 | The goal went quiet after you reloaded **mid-turn** | The interrupted turn looked like a stop. | `node bridge/goal.mjs resume <your chat id>` (or `/goal resume`). It will tell you why it stopped. |
@@ -294,7 +377,17 @@ through adoption, and each revert walks back one goal.
   the list). Red before green shown against `git show HEAD:bridge/goal.mjs` (1/9).
 - `.cursor/commands/goal.md` + `bridge/_install_goal_command.mjs` — the command text
   explains that a bare `pending` acts on this chat's goal via the exported id, and
-  documents `/goal revert`.
+  documents `/goal revert` and `/goal amend`.
+- **Section 6 (2026-12-07):** new `amendGoal` + `node bridge/goal.mjs amend
+  <chat> <scope>` and `/goal amend <scope>`. It appends to `amendments: [{at, text}]`
+  (newest `MAX_AMENDMENTS` kept) and never rewrites `condition`;
+  `evaluatorPrompt` and `evidenceText` list the additions and require the original
+  **and** all of them; `followupFor` carries them to the worker; `status` shows the
+  count and the newest; `parseGoalText` and the `set`/`set-any` dispatch route
+  `amend` to it; `resolveGoalFor` refuses any fallback that could reach another
+  chat's goal; `revertGoal` keeps a restored objective's amendments and `startGoal`
+  starts a new objective with none. The answer to "does an ordinary message widen
+  the judged scope?" is **no** (section 6, proven by A12/A13).
 
 Proof of the fixes (red before green): the probes are in the audit transcript; the
 green results are the new proof **9/9**, the offline suite **97/97**, and the

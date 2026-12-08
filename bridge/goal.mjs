@@ -66,6 +66,11 @@ function human(goalOrSummary, now = Date.now()) {
   if (Number(g.noProgressCount) > 1) lines.push(`  identical checks: ${g.noProgressCount} of ${STALL_LIMIT} before a pause`);
   if (g.boundConversationId) lines.push(`  bound to: ${g.boundConversationId}`);
   if (g.lastReason) lines.push(`  last check: ${g.lastReason}`);
+  // Why the last stop produced no prompt. Without it an active goal with a
+  // failing judge, a paused chat, or a foreign project reads as "stalled for no
+  // reason" - the one thing this status is for. Only when it is current: a
+  // judgement clears it, so a stale skip never outlives the situation.
+  if (g.skipReason && g.skipReason !== g.lastReason) lines.push(`  not judged last turn: ${g.skipReason}`);
   return lines.join("\n");
 }
 
@@ -84,6 +89,22 @@ export const MAX_AMENDMENTS = Number(process.env.FLASH_GOAL_MAX_AMENDMENTS ?? 10
 export const MAX_FAILED_EVALS = 3;
 /** Consecutive identical "not met" checks that pause a goal (0 disables). */
 export const STALL_LIMIT = Number(process.env.FLASH_GOAL_STALL_LIMIT ?? 3);
+
+/**
+ * The reasoning effort a stored judge config may actually put on the wire.
+ *
+ * Lives here, not in `goal-judge.mjs`, because `goal-hook.mjs` (Cursor's stop
+ * hook) imports it: importing goal-judge also ran its CLI body, which printed the
+ * whole judge-config JSON to stdout BEFORE the hook's one `{"followup_message"}`
+ * line - so Cursor could not parse the hook's answer and the goal silently never
+ * continued. Only low/high/max reach a DeepSeek request; a Claude judge gets no
+ * reasoning level and every other value means the provider default.
+ */
+export function usableEffort(value, judge) {
+  if (judge !== "deepseek") return "";
+  const level = String(value ?? "").trim().toLowerCase();
+  return ["low", "high", "max"].includes(level) ? level : "";
+}
 
 /** Every goal currently active, oldest first (for `list`, `status`, and warnings). */
 export function activeGoals() {
@@ -188,20 +209,35 @@ export function archiveDir() {
 /** How many replaced goals per chat stay recoverable (oldest pruned first). */
 export const ARCHIVE_LIMIT = Number(process.env.FLASH_GOAL_ARCHIVE_LIMIT ?? 5);
 
+/**
+ * The one file stem a conversation id maps to.
+ *
+ * A safe id keeps its literal name for a legible store (`pending`, a UUID), but
+ * only AFTER folding the case. NTFS is case-INsensitive: "ABC" and "abc" are two
+ * different strings that name the same file, so two chats that differ only by
+ * case silently shared one goal (one replaced the other's objective and history).
+ * Folding here gives every distinct id one stem and one file everywhere.
+ *
+ * Dot-only names, path separators, reserved device names ("CON"), trailing dots
+ * or spaces, and anything over 80 chars are hashed: those are path components or
+ * illegal file names, not ids. A reserved name is legal with the ".json" after
+ * it, so only the DOT-ONLY and escaping cases are forced; the rest keep a literal
+ * (lower-cased) stem so `goal.mjs list` stays readable.
+ */
+function goalStem(conversationId) {
+  const id = String(conversationId || "default");
+  if (/^[A-Za-z0-9._-]{1,80}$/.test(id) && !/^\.+$/.test(id)) return id.toLowerCase();
+  return createHash("sha256").update(id).digest("hex").slice(0, 32);
+}
+
 /** One goal per conversation; the conversation id keys the file. */
 export function goalFile(conversationId) {
-  const id = String(conversationId || "default");
-  // A name of only dots ("." or "..") passes the character class but is a path
-  // component, not a file stem: `${id}.json` for ".." becomes "...json", whose
-  // basename without ".json" is "..", so clear() would delete the whole goal
-  // store (and another chat's check folder). Hash those like any unsafe id.
-  const safe = /^[A-Za-z0-9._-]{1,80}$/.test(id) && !/^\.+$/.test(id) ? id : createHash("sha256").update(id).digest("hex").slice(0, 32);
-  return path.join(goalDir(), `${safe}.json`);
+  return path.join(goalDir(), `${goalStem(conversationId)}.json`);
 }
 
 /** The archive folder for one chat (no chat id is ever read from another). */
 function archiveChatDir(conversationId) {
-  return path.join(archiveDir(), path.basename(goalFile(conversationId), ".json"));
+  return path.join(archiveDir(), goalStem(conversationId));
 }
 
 function ensureDir() {
@@ -209,19 +245,100 @@ function ensureDir() {
   fs.mkdirSync(checkDir(), { recursive: true });
 }
 
+/**
+ * A compact, bounded record of the events `goal.mjs verify` and `status` read.
+ * The event log is append-only and grows with every turn; the audit created
+ * >1MB of it in minutes. It also used to rotate to a single `events.jsonl.1`,
+ * which was overwritten on the next rotation - so `deliveryProof` lost the first
+ * invocation it exists to prove (`proven` flipped true -> false after rotation).
+ *
+ * The fix keeps a separate small `delivery.json` that is overwritten (atomically)
+ * on every invocation/judgement with just the first and last timestamps. Bounded
+ * in size, never lost by rotation, and it is what `deliveryProof` reads.
+ */
+function deliveryFile() {
+  // NOT `.json`: every goal scan in this module and the proofs lists `*.json`, so
+  // a proof file with that suffix would be read as a goal record and counted as a
+  // second goal (which broke the single-goal resolve fallback).
+  return path.join(goalDir(), "delivery.meta");
+}
+
+function noteDelivery(type, now) {
+  try {
+    ensureDir();
+    const file = deliveryFile();
+    // `deliveryProof` only needs the FIRST invocation and the FIRST judgement after
+    // it, which never change. Once both are set, a later event does not need to
+    // rewrite the file - doing so on every one of a multi-thousand-event run was
+    // the bulk of its cost.
+    let doc = null;
+    try { doc = JSON.parse(fs.readFileSync(file, "utf8")); } catch { /* first event */ }
+    if (!doc || typeof doc !== "object") doc = {};
+    const at = new Date(now).toISOString();
+    if (type === "hook-invoked") {
+      doc.invoked = Number(doc.invoked || 0) + 1;
+      doc.firstInvocation = doc.firstInvocation || at;
+      doc.lastInvocation = at;
+    } else if (type === "judged" || type === "finished:completed" || type === "finished:impossible") {
+      doc.judged = Number(doc.judged || 0) + 1;
+      doc.firstJudgement = doc.firstJudgement || at;
+      doc.lastJudgement = at;
+    } else {
+      return;
+    }
+    // Both anchor timestamps are already on disk: the proof is settled, skip the
+    // write. (Counters are informational; `proven` does not read them once set.)
+    if (doc.firstInvocation && doc.firstJudgement && doc.firstJudgement >= doc.firstInvocation && doc.settled) return;
+    doc.settled = Boolean(doc.firstInvocation && doc.firstJudgement && doc.firstJudgement >= doc.firstInvocation);
+    writeJsonAtomic(file, doc);
+  } catch { /* the log is still append-only; the proof file is best-effort */ }
+}
+
+/** Size of the live event log, tracked in memory so one event never stats it. */
+let EVENT_LOG_SIZE = -1;
+
 function event(type, detail) {
   try {
     ensureDir();
+    const now = Date.now();
     const file = path.join(goalDir(), "events.jsonl");
-    try {
-      if (fs.statSync(file).size > 1024 * 1024) fs.renameSync(file, `${file}.1`);
-    } catch { /* no file yet */ }
-    fs.appendFileSync(file, `${JSON.stringify({ at: new Date().toISOString(), type, ...detail })}\n`, "utf8");
+    const line = `${JSON.stringify({ at: new Date(now).toISOString(), type, ...detail })}\n`;
+    // Bounded history: keep the live log under 1MB and ONE previous log. A second
+    // rotation overwrote the .1 file before - now it only ever replaces a file
+    // that has already served as the previous generation, so nothing recent is
+    // lost and the store's total event history stays under ~2MB. Track the size in
+    // memory so one event does not `stat` the file (8k events stat'ed it 8k times).
+    const lineBytes = Buffer.byteLength(line);
+    let size = Number.isFinite(EVENT_LOG_SIZE) ? EVENT_LOG_SIZE : -1;
+    if (size < 0) {
+      try { size = fs.statSync(file).size; } catch { size = 0; }
+    }
+    // The cached size is only a fast path, and it is only valid for THIS process.
+    // Something else can grow the log - another CLI invocation, a hook turn, a
+    // long-running caller that outlived the cache - so when the cache says "fits",
+    // confirm against the real file before trusting it. Otherwise the log grows
+    // past the bound and never rotates (observed: a 1 MB external append left the
+    // live log at 1 MB with no rotated file).
+    if (size + lineBytes <= 1024 * 1024) {
+      try { size = fs.statSync(file).size; } catch { size = 0; }
+    }
+    if (size + lineBytes > 1024 * 1024) {
+      try { fs.rmSync(`${file}.1`, { force: true }); } catch { /* none */ }
+      try { fs.renameSync(file, `${file}.1`); size = 0; } catch { /* no file yet */ }
+    }
+    fs.appendFileSync(file, line, "utf8");
+    EVENT_LOG_SIZE = size + lineBytes;
+    noteDelivery(type, now);
   } catch { /* a record never breaks the goal */ }
 }
 
 export function readGoal(conversationId) {
-  try { return JSON.parse(fs.readFileSync(goalFile(conversationId), "utf8")); } catch { return null; }
+  try {
+    const goal = JSON.parse(fs.readFileSync(goalFile(conversationId), "utf8"));
+    // A file holding `null`, a number or an array parses fine but is not a record.
+    // Returned as-is it made every caller read a field off null; treat it as absent.
+    return goal && typeof goal === "object" && !Array.isArray(goal) ? goal : null;
+  } catch { return null; }
 }
 
 /** The goal that /goal would replace right now: exactly this chat's live record. */
@@ -316,34 +433,119 @@ function moveArchive(fromId, toId) {
 /**
  * Serialize read-modify-write across processes. The agent's command and the
  * hook's judge can touch the same goal at once; without this, the later writer
- * silently drops the earlier one's fields. A lock file with `wx` is the portable
- * primitive: it either creates (acquired) or fails (someone holds it). Stale
- * locks (older than 5s, e.g. a crashed process) are broken.
+ * silently drops the earlier one's fields.
+ *
+ * The lock is a file created with `wx`: exactly one caller creates it, everyone
+ * else waits. Three defects in the old version were reproduced live:
+ *
+ *   1. **Two processes both broke one stale lock.** Both saw age > 5s, both
+ *      unlinked, both created again, and BOTH won, so their writes interleaved.
+ *      The break is now a rename that exactly one caller can win.
+ *   2. **The 1.5s deadline proceeded UNLOCKED**, so two waiting writers both
+ *      entered and one erased the other (the audit lost 1 of 4 updates).
+ *      `withLock` never writes without the lock; a bounded acquisition returns
+ *      `undefined` so the caller can record a skip instead.
+ *   3. **A future mtime never looked stale** (a crash at a skewed clock, a copied
+ *      file), so the lock was held forever. A future mtime is stale at once.
+ *
+ * The lock carries a unique token and only its owner removes it, so an expired
+ * owner that resumes after its lock was broken cannot delete the new owner's.
  */
-function withLock(file, fn) {
+export function acquireLock(file, { staleMs = 5000, waitMs = 1500, wait = true } = {}) {
   const lock = `${file}.lock`;
-  const deadline = Date.now() + 1500;
+  const token = `${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  const deadline = Date.now() + Math.max(0, waitMs);
   for (;;) {
+    let created = false;
+    let contended = false;
     try {
-      fs.writeFileSync(lock, String(process.pid), { flag: "wx" });
-      try {
-        return fn();
-      } finally {
-        try { fs.rmSync(lock, { force: true }); } catch { /* gone */ }
-      }
+      fs.writeFileSync(lock, token, { flag: "wx" });
+      created = true;
     } catch (e) {
-      if (e?.code !== "EEXIST") throw e;
-      try {
-        const age = Date.now() - fs.statSync(lock).mtimeMs;
-        if (age > 5000) { fs.rmSync(lock, { force: true }); continue; }
-      } catch { /* race: lock vanished, retry */ }
-      if (Date.now() > deadline) {
-        // Never hang a hook: proceed without the lock rather than fail the stop.
-        return fn();
-      }
-      const until = Date.now() + 25;
-      while (Date.now() < until) { /* tiny spin; hooks are short-lived */ }
+      const code = e?.code;
+      // Windows reports a file another process is renaming/removing as EPERM/
+      // EBUSY/EACCES; those are contention, not a broken store.
+      contended = Boolean(code) && ["EEXIST", "EPERM", "EBUSY", "EACCES"].includes(code);
+      if (!contended) return ""; // an unwritable lock must not wedge a short hook
     }
+    if (created) {
+      // Confirm it is still OURS: a stale-breaker may have renamed it away in the
+      // instant between our create and this read.
+      try { if (fs.readFileSync(lock, "utf8") === token) return token; } catch { /* reaped */ }
+      continue;
+    }
+    if (!contended) continue;
+    try {
+      const age = Date.now() - fs.statSync(lock).mtimeMs;
+      if (age > staleMs || age < -1000) {
+        // The break itself is the race winner: a rename succeeds for exactly one
+        // caller, so only that caller may keep going; losers just retry the create.
+        const aside = `${lock}.stale-${token}`;
+        fs.renameSync(lock, aside);
+        try { fs.rmSync(aside, { force: true }); } catch { /* swept later */ }
+      }
+    } catch { /* the lock vanished (someone else broke it): retry the create */ }
+    if (!wait) return "";
+    if (Date.now() > deadline) return ""; // caller decides; never proceed unlocked
+    const until = Date.now() + 15 + Math.floor(Math.random() * 25);
+    while (Date.now() < until) { /* tiny spin; hooks are short-lived */ }
+  }
+}
+
+/** Release the lock, only if this process still owns it. */
+export function releaseLock(file, token) {
+  if (!token) return;
+  const lock = `${file}.lock`;
+  try {
+    if (fs.readFileSync(lock, "utf8") === token) fs.rmSync(lock, { force: true });
+  } catch { /* already gone or stolen: leave it */ }
+}
+
+function withLock(file, fn, options = {}) {
+  const token = acquireLock(file, options);
+  if (!token) return undefined; // not acquired; the caller treats this as "skipped"
+  try {
+    return fn();
+  } finally {
+    releaseLock(file, token);
+  }
+}
+
+/**
+ * Write one JSON file atomically: a private temp file renamed over the target.
+ * A reader never sees a half-written record, and a kill between the write and the
+ * rename leaves the real file untouched (only a temp, swept later). The rename is
+ * atomic on NTFS; an fsync was tried and removed - it cost ~50 ms per write and
+ * made a multi-thousand-event proof take minutes, while power-loss reordering is
+ * not a failure this store is asked to survive.
+ */
+export function writeJsonAtomic(file, value) {
+  const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.new`;
+  const body = `${JSON.stringify(value, null, 2)}\n`;
+  try {
+    fs.writeFileSync(tmp, body, "utf8");
+    fs.renameSync(tmp, file);
+  } catch (error) {
+    try { fs.rmSync(tmp, { force: true }); } catch { /* nothing to clean */ }
+    throw error;
+  }
+}
+
+/**
+ * Remove orphaned temp files a killed writer left beside `file`
+ * (`<file>.<pid>.<rnd>.new`). Only files older than an hour are swept, so a
+ * writer running right now is never disturbed.
+ */
+function sweepTemps(file) {
+  const dir = path.dirname(file);
+  const base = path.basename(file);
+  let names = [];
+  try { names = fs.readdirSync(dir); } catch { return; }
+  const now = Date.now();
+  for (const name of names) {
+    if (!name.startsWith(`${base}.`) || !name.endsWith(".new")) continue;
+    const full = path.join(dir, name);
+    try { if (now - fs.statSync(full).mtimeMs > 3600 * 1000) fs.rmSync(full, { force: true }); } catch { /* in use */ }
   }
 }
 
@@ -351,27 +553,31 @@ function writeGoal(conversationId, goal) {
   ensureDir();
   const target = goalFile(conversationId);
   return withLock(target, () => {
-    const tmp = `${target}.${process.pid}.new`;
-    fs.writeFileSync(tmp, `${JSON.stringify(goal, null, 2)}\n`, "utf8");
-    fs.renameSync(tmp, target);
+    writeJsonAtomic(target, goal);
     return goal;
-  });
+  }, { waitMs: 8000 });
 }
 
 /** Read-modify-write under the same lock as writeGoal. */
 function updateGoal(conversationId, mutate) {
   const file = goalFile(conversationId);
+  const started = Date.now();
   return withLock(file, () => {
     let goal;
     try { goal = JSON.parse(fs.readFileSync(file, "utf8")); } catch { return null; }
+    // A `null` / array record is not a goal: a mutation on it would either throw
+    // or write the junk straight back over the owner's file.
+    if (!goal || typeof goal !== "object" || Array.isArray(goal)) return null;
     const next = mutate(goal) ?? goal;
+    // A clear that landed after this write began wins: recreating the goal here is
+    // exactly the resurrection the audit reproduced. Report the skip instead.
+    if (clearedAfter(file, started)) return null;
     try {
-      const tmp = `${file}.${process.pid}.new`;
-      fs.writeFileSync(tmp, `${JSON.stringify(next, null, 2)}\n`, "utf8");
-      fs.renameSync(tmp, file);
+      writeJsonAtomic(file, next);
+      sweepTemps(file);
     } catch { /* the caller's in-memory copy is still returned */ }
     return next;
-  });
+  }, { waitMs: 8000 });
 }
 
 export function parseGoalText(text) {
@@ -460,6 +666,9 @@ export function startGoal(conversationId, condition, { now = Date.now(), global 
     completedAt: null,
     completedReason: "",
   };
+  // This write under the target's own name, so the same filename a clear leaves a
+  // tombstone for is the one this fresh goal claims; the tombstone is then spent.
+  dropTombstone(goalFile(conversationId));
   writeGoal(conversationId, goal);
   event("set", { conversationId: goal.conversationId, condition: goal.condition });
   return goal;
@@ -549,8 +758,17 @@ export function clearGoal(conversationId) {
   if (!resolved) return null;
   const goal = resolved.goal;
   const file = goalFile(resolved.id);
+  // Take the goal's lock for the deletion, and leave a short-lived tombstone.
+  // Without either, a writer that was already waiting on the lock (the hook's
+  // judge) renamed its temp file over the path AFTER clear removed it, and the
+  // cleared goal reappeared with its old condition - reproduced 18/20 times in
+  // the audit. The tombstone is checked under the same lock: a write that starts
+  // after a clear - even before the delete landed - refuses to recreate it.
+  try { fs.writeFileSync(goalTombstone(file), String(Date.now()), "utf8"); } catch { /* best-effort */ }
+  try {
+    withLock(file, () => { fs.rmSync(file, { force: true }); }, { waitMs: 8000 });
+  } catch { /* already gone */ }
   event("clear", { conversationId: goal.conversationId, condition: goal.condition });
-  try { fs.rmSync(file, { force: true }); } catch { /* already gone */ }
   try {
     fs.rmSync(path.join(checkDir(), path.basename(file).replace(/\.json$/, "")), { recursive: true, force: true });
   } catch { /* history is optional */ }
@@ -558,6 +776,26 @@ export function clearGoal(conversationId) {
   // back after the owner has said clear.
   try { fs.rmSync(archiveChatDir(resolved.id), { recursive: true, force: true }); } catch { /* nothing archived */ }
   return goal;
+}
+
+/** The tombstone a clear leaves so a late write cannot recreate the goal. */
+function goalTombstone(file) {
+  return `${file}.cleared`;
+}
+
+/** True when a clear happened after this write's mutation began. */
+function clearedAfter(file, since) {
+  try {
+    const at = Number(fs.readFileSync(goalTombstone(file), "utf8"));
+    return Number.isFinite(at) && at >= since;
+  } catch {
+    return false;
+  }
+}
+
+/** Drop a now-spent tombstone, once a fresh goal owns the file again. */
+function dropTombstone(file) {
+  try { fs.rmSync(goalTombstone(file), { force: true }); } catch { /* none */ }
 }
 
 /**
@@ -721,11 +959,11 @@ function applyVerdict(goal, verdict, now, turnKey = "") {
     conversationId: goal.conversationId, turns: goal.turnsEvaluated, reason: goal.lastReason,
   });
   try {
-    ensureDir();
     const dir = path.join(checkDir(), path.basename(goalFile(goal.conversationId)).replace(/\.json$/, ""));
     fs.mkdirSync(dir, { recursive: true });
-    // Name by time + count + pid so concurrent writers never collide.
-    fs.writeFileSync(path.join(dir, `${now}-${goal.checks.length}-${process.pid}.json`), `${JSON.stringify(record)}\n`, "utf8");
+    // Name by time + count + pid so concurrent writers never collide; write
+    // atomically so a killed process cannot leave a half-written check behind.
+    writeJsonAtomic(path.join(dir, `${now}-${goal.checks.length}-${process.pid}.json`), record);
   } catch { /* best-effort */ }
   return goal;
 }
@@ -949,7 +1187,14 @@ export function resolveGoal(conversationId) {
   try { files = fs.readdirSync(goalDir()).filter((n) => n.endsWith(".json")); } catch { return null; }
   const rows = [];
   for (const file of files) {
-    try { rows.push({ id: path.basename(file, ".json"), goal: JSON.parse(fs.readFileSync(path.join(goalDir(), file), "utf8")) }); } catch { /* skip */ }
+    let goal;
+    // `null`, `[]`, a bare number: JSON that parses but is not a record. Every
+    // branch below reads a field off this goal, so a file that parses into
+    // something without one crashed `status`, `list`, and every control verb
+    // with a TypeError (seen live when a stray `null` landed in the store).
+    try { goal = JSON.parse(fs.readFileSync(path.join(goalDir(), file), "utf8")); } catch { continue; }
+    if (!goal || typeof goal !== "object" || Array.isArray(goal)) continue;
+    rows.push({ id: path.basename(file, ".json"), goal });
   }
   if (isPlaceholderId(wanted)) {
     // Unclaimed placeholder records, oldest first: the normal `/goal` path before
@@ -1006,20 +1251,43 @@ export function hookDeliveries(limit = 5) {
  * Whether hook delivery is proven: the hook has run AND at least one of those
  * runs was followed by a judgement. Run-alone only proves Cursor called the
  * script; a judgement proves the script reached a goal and the judge answered.
+ *
+ * Read from the bounded `delivery.json` proof first: it is overwritten on every
+ * invocation and survives any amount of event-log rotation. The append-only log
+ * is the fallback for a store written before this file existed.
  */
 export function deliveryProof(limit = 200) {
-  const file = path.join(goalDir(), "events.jsonl");
-  let invoked = [];
-  let judged = [];
   try {
-    for (const line of fs.readFileSync(file, "utf8").trim().split(/\r?\n/)) {
-      try {
-        const e = JSON.parse(line);
-        if (e.type === "hook-invoked") invoked.push(e);
-        if (e.type === "judged" || e.type === "finished:completed" || e.type === "finished:impossible") judged.push(e);
-      } catch { /* skip */ }
+    const doc = JSON.parse(fs.readFileSync(deliveryFile(), "utf8"));
+    if (doc && typeof doc === "object" && Number(doc.invoked || 0) > 0) {
+      const firstInvocation = String(doc.firstInvocation || "");
+      const firstJudgement = String(doc.firstJudgement || "");
+      return {
+        invoked: Number(doc.invoked || 0),
+        judged: Number(doc.judged || 0),
+        proven: Boolean(firstInvocation && firstJudgement && firstJudgement >= firstInvocation),
+        firstInvocation,
+        firstJudgementAfterFirstInvocation: firstJudgement,
+        last: [],
+      };
     }
-  } catch { /* no log */ }
+  } catch { /* fall back to the log */ }
+  // Fallback: the whole event history, newest rotation and live log together,
+  // so a rotation cannot hide the first invocation.
+  const files = [path.join(goalDir(), "events.jsonl.1"), path.join(goalDir(), "events.jsonl")];
+  const invoked = [];
+  const judged = [];
+  for (const file of files) {
+    try {
+      for (const line of fs.readFileSync(file, "utf8").trim().split(/\r?\n/)) {
+        try {
+          const e = JSON.parse(line);
+          if (e.type === "hook-invoked") invoked.push(e);
+          if (e.type === "judged" || e.type === "finished:completed" || e.type === "finished:impossible") judged.push(e);
+        } catch { /* skip */ }
+      }
+    } catch { /* no log */ }
+  }
   const firstInvocation = invoked[0]?.at || "";
   const firstJudgementAfterFirstInvocation = judged.find((j) => j.at >= firstInvocation)?.at || "";
   return {
@@ -1156,7 +1424,11 @@ export function linkBoundGoal(conversationId, workspace = "") {
   const unclaimed = [];
   for (const file of files) {
     let g;
+    // A record that parsed into `null` or an array is not a goal. Reading a field
+    // off it threw here, which the entry point swallowed into "{}": a chat with
+    // one stray file then silently stopped adopting its pending goal.
     try { g = JSON.parse(fs.readFileSync(path.join(goalDir(), file), "utf8")); } catch { continue; }
+    if (!g || typeof g !== "object" || Array.isArray(g)) continue;
     if (g.status !== "active" || !g.global || g.boundConversationId) continue;
     // A goal that knows its project may only be adopted in the same project.
     const home = g.boundWorkspace || g.workspace || "";
@@ -1177,21 +1449,56 @@ export function linkBoundGoal(conversationId, workspace = "") {
   ];
   for (const { file, goal: g } of candidates) {
     const from = path.join(goalDir(), file);
+    // Claim atomically across processes. Two chats that stop at the same moment
+    // both listed this goal as unclaimed above; without this, each wrote its own
+    // copy under its own id and each judged the same objective, so one `/goal`
+    // drove N chats at once (reproduced: 8 of 8 workers adopted "objective 1").
+    // The lock is on the GOAL's file, not the chat's, so both adopters contend
+    // for the same slot; whoever loses re-reads and finds it bound.
+    if (!claimUnclaimed(from, String(conversationId))) continue;
+    const fresh = readGoal(path.basename(file, ".json")) || g;
     const moved = {
-      ...g,
+      ...fresh,
       conversationId: String(conversationId),
       boundConversationId: String(conversationId),
-      boundWorkspace: workspace ? normalizeWorkspace(workspace) : String(g.boundWorkspace || g.workspace || ""),
+      boundWorkspace: workspace ? normalizeWorkspace(workspace) : String(fresh.boundWorkspace || fresh.workspace || ""),
     };
     writeGoal(conversationId, moved);
     try { fs.rmSync(from, { force: true }); } catch { /* both may be the same path */ }
     // Any history the goal replaced before it was adopted belongs to this chat
     // now, so `revert` still finds it after the adoption renames the record.
-    moveArchive(String(g.conversationId || ""), String(conversationId));
-    event("bind", { conversationId: moved.conversationId, from: g.conversationId });
+    moveArchive(String(fresh.conversationId || ""), String(conversationId));
+    event("bind", { conversationId: moved.conversationId, from: fresh.conversationId });
     return moved;
   }
   return null;
+}
+
+/**
+ * Bind one unclaimed goal record to `chat`, or report that somebody else already
+ * took it. Runs under the record's own lock, so the check and the write cannot
+ * be split by a second process: a `wx`-style create of a marker beside the goal
+ * decides the winner without leaving a lock behind if the process dies.
+ */
+function claimUnclaimed(file, chat) {
+  // `withLock` returns undefined when it could not take the lock within its wait.
+  // That is "someone else is adopting right now", i.e. not ours: answer false, so
+  // the caller moves to the next candidate instead of treating undefined as a win.
+  return withLock(file, () => {
+    let goal;
+    try { goal = JSON.parse(fs.readFileSync(file, "utf8")); } catch { return false; }
+    if (!goal || typeof goal !== "object" || Array.isArray(goal)) return false;
+    if (goal.status !== "active" || goal.boundConversationId) return false;
+    // Write the binding in place, still under the lock and through the store's own
+    // atomic writer, so the winner is visible to every other adopter before this
+    // returns and a kill mid-write leaves the record intact.
+    try {
+      writeJsonAtomic(file, { ...goal, boundConversationId: chat });
+      return true;
+    } catch {
+      return false;
+    }
+  }) === true;
 }
 
 /** Start a goal whose owner is not yet known (the command path). */
@@ -1210,22 +1517,23 @@ export function stallSignature(goal, verdict) {
 
 /** Record one check's verdict on the goal (kept for evidence and for status). */
 export function rememberCheck(conversationId, verdict, { now = Date.now() } = {}) {
-  const goal = readGoal(conversationId);
-  if (!goal) return null;
-  const record = { at: new Date(now).toISOString(), met: Boolean(verdict?.met), impossible: Boolean(verdict?.impossible), reason: String(verdict?.reason ?? "").slice(0, 500) };
-  goal.checks = Array.isArray(goal.checks) ? goal.checks : [];
-  goal.checks.push(record);
-  if (goal.checks.length > 50) goal.checks = goal.checks.slice(-50);
-  // The folder holds every check even after the goal file trims to 50, so a
-  // multi-day goal keeps its full history.
-  try {
-    ensureDir();
-    const dir = path.join(checkDir(), path.basename(goalFile(conversationId)).replace(/\.json$/, ""));
-    fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(path.join(dir, `${now}-${goal.checks.length}.json`), `${JSON.stringify(record)}\n`, "utf8");
-  } catch { /* history is best-effort; the goal file always has the last 50 */ }
-  writeGoal(conversationId, goal);
-  return goal;
+  // Under the lock, through updateGoal: the old version read unlocked, wrote a
+  // per-check file, then writeGoal'd, so the hook's verdict landing in between was
+  // erased. One read-modify-write now keeps both.
+  return updateGoal(conversationId, (goal) => {
+    const record = { at: new Date(now).toISOString(), met: Boolean(verdict?.met), impossible: Boolean(verdict?.impossible), reason: String(verdict?.reason ?? "").slice(0, 500) };
+    goal.checks = Array.isArray(goal.checks) ? goal.checks : [];
+    goal.checks.push(record);
+    if (goal.checks.length > 50) goal.checks = goal.checks.slice(-50);
+    // The folder holds every check even after the goal file trims to 50, so a
+    // multi-day goal keeps its full history.
+    try {
+      const dir = path.join(checkDir(), path.basename(goalFile(conversationId)).replace(/\.json$/, ""));
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, `${now}-${goal.checks.length}-${process.pid}.json`), `${JSON.stringify(record)}\n`, "utf8");
+    } catch { /* history is best-effort; the goal file always has the last 50 */ }
+    return goal;
+  });
 }
 
 /** The agent's claim of done-ness, recorded through `goal.mjs evidence`. */
@@ -1347,11 +1655,13 @@ async function main(argv) {
     let files = [];
     try { files = fs.readdirSync(dir).filter((n) => n.endsWith(".json")); } catch { /* none */ }
     // One unreadable file (a half-written record, a stray fixture) must not make
-    // `list` crash: the other goals are still worth showing.
+    // `list` crash: the other goals are still worth showing. A file whose JSON is
+    // `null` or an array parses but is not a record, so it is skipped too.
     const rows = [];
     for (const n of files) {
       try {
         const g = JSON.parse(fs.readFileSync(path.join(dir, n), "utf8"));
+        if (!g || typeof g !== "object" || Array.isArray(g)) continue;
         rows.push({ conversation: g.conversationId, status: g.status, condition: g.condition, checks: g.turnsEvaluated, reason: g.lastReason });
       } catch { /* skip an unreadable record */ }
     }
@@ -1492,7 +1802,11 @@ async function main(argv) {
     // Skip an unreadable record instead of crashing the whole verb on it.
     const goals = [];
     for (const n of files) {
-      try { goals.push(JSON.parse(fs.readFileSync(path.join(dir, n), "utf8"))); } catch { /* skip */ }
+      try {
+        const g = JSON.parse(fs.readFileSync(path.join(dir, n), "utf8"));
+        if (!g || typeof g !== "object" || Array.isArray(g)) continue;
+        goals.push(g);
+      } catch { /* skip */ }
     }
     const g = goals.find((x) => x.conversationId === conversationId) || goals.find((x) => x.global && x.status === "active");
     out(g ? followupFor(g) : "", g ? followupFor(g) : "No goal set.");

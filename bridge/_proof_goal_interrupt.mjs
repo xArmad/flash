@@ -130,10 +130,19 @@ check("P3 a turn waiting on subagents or background work is never followed up", 
 });
 
 check("P4 the same generation is answered once, not twice", () => {
-  const payload = { status: "success", transcript: "normal work, no waiting", generation_id: "gen-42", workspace_roots: ["C:\\Users\\armad\\Documents\\Secondman"] };
-  const first = run("chat-secondman", payload);
-  assert.match(first.followup_message, /Continue working/, "the first stop should have answered");
-  const second = run("chat-secondman", payload);
+  // Earlier checks in this file leave `chat-secondman` bound to another project and
+  // possibly mid-turn. Give P4 its own chat and workspace so it tests duplicate
+  // suppression, not the state a neighbour check left behind.
+  const fresh = fs.mkdtempSync(path.join(box, "p4-"));
+  process.env.FLASH_GOAL_DIR = path.join(fresh, "goals");
+  process.env.FLASH_GOAL_CHECKS_DIR = path.join(fresh, "checks");
+  const chat = "chat-dup";
+  g.startGoal(chat, "a real objective", { global: true, workspace: "C:\\proj\\dup" });
+  g.bindGoal(chat);
+  const payload = { status: "success", transcript: "normal work, no waiting", generation_id: "gen-42", workspace_roots: ["C:\\proj\\dup"] };
+  const first = run(chat, payload);
+  assert.match(first.followup_message, /Continue working/, `the first stop should have answered (skip: ${g.readGoal(chat).skipReason || "none"})`);
+  const second = run(chat, payload);
   assert.equal(second.followup_message, "", "the same generation was answered twice");
 });
 

@@ -40,6 +40,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as goal from "./goal.mjs";
+import { usableEffort } from "./goal.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -138,6 +139,12 @@ function rowsOf(file, bytes) {
  */
 export function turnsFromTranscript(file, { bytes = 400000, turns = 2 } = {}) {
   try {
+    // The file may be a directory or a dangling link the payload pointed at; a
+    // transcript that is not a readable regular file has no turns, and must fail
+    // open rather than throw inside Cursor's stop.
+    let st;
+    try { st = fs.statSync(file); } catch { return ""; }
+    if (!st.isFile()) return "";
     const groups = [];
     let current = [];
     for (const o of rowsOf(file, bytes)) {
@@ -160,10 +167,14 @@ export function turnsFromTranscript(file, { bytes = 400000, turns = 2 } = {}) {
     const picked = withWork.length
       ? withWork.slice(-Math.max(1, turns))
       : complete.length ? complete.slice(-Math.max(1, turns)) : groups.filter(hasWork).slice(-1);
-    return picked.map((g) => {
+    const joined = picked.map((g) => {
       const body = g.rows.map(recordText).filter(Boolean).join("\n");
       return `=== turn (${g.status}) ===\n${body}`;
-    }).join("\n\n").slice(0, 200000);
+    }).join("\n\n");
+    // Keep the NEWEST text when a turn is larger than the budget. Truncating the
+    // start kept the oldest 200 KB of a huge turn and dropped the assistant's
+    // final words - the exact evidence the judge exists to read.
+    return joined.length > 200000 ? joined.slice(-200000) : joined;
   } catch {
     return "";
   }
@@ -257,7 +268,12 @@ export function askJudge(prompt, judgeCmd) {
       if (cfg?.judge === "deepseek") {
         const args = [path.join(HERE, "goal-ask.mjs"), "--deepseek"];
         if (cfg.model) args.push("--model", String(cfg.model));
-        if (cfg.effort) args.push("--effort", String(cfg.effort));
+        // Sanitise here: the hook reads the file itself rather than running the
+        // CLI, so an effort written by hand or by an older version ("medium")
+        // reached goal-ask, which refused it, and EVERY judged turn failed with
+        // "judge exited 2" until the file was fixed. Unknown means the default.
+        const effort = usableEffort(cfg.effort, "deepseek");
+        if (effort) args.push("--effort", effort);
         const res = spawnSync(process.execPath, args, opts);
         if (res.error) throw new Error(`judge failed to start: ${res.error.message}`);
         if (res.status !== 0) throw new Error(`judge exited ${res.status}: ${(res.stderr || "").slice(0, 300)}`);
@@ -322,9 +338,14 @@ function hookStateDir() {
   return path.join(goal.goalDir(), ".hook");
 }
 
-/** Stable, file-name-safe key for one turn. */
-function turnClaimName(turnKey) {
-  const hash = createHash("sha256").update(String(turnKey)).digest("hex").slice(0, 24);
+/**
+ * Stable, file-name-safe key for one turn. Keyed on the CHAT as well as the turn
+ * id: Cursor can repeat a generation id across chats (a copied chat, a client
+ * that numbers generations per session), and keyed on the turn alone one chat's
+ * claim silently skipped the other chat's turn.
+ */
+function turnClaimName(conversationId, turnKey) {
+  const hash = createHash("sha256").update(`${conversationId}\u0000${turnKey}`).digest("hex").slice(0, 24);
   return `${hash}.turn`;
 }
 
@@ -340,13 +361,13 @@ function turnClaimName(turnKey) {
  * retry of the same stop must not queue a second prompt. Markers older than the
  * jwt-shaped life of a chat are pruned so the folder stays small.
  */
-function claimTurn(turnKey) {
+function claimTurn(conversationId, turnKey) {
   if (!turnKey) return true; // no identity: the client sent no turn id, so there is nothing to dedupe
   const dir = hookStateDir();
   try { fs.mkdirSync(dir, { recursive: true }); } catch { return true; }
-  const file = path.join(dir, turnClaimName(turnKey));
+  const file = path.join(dir, turnClaimName(conversationId, turnKey));
   try {
-    fs.writeFileSync(file, String(turnKey), { flag: "wx" });
+    fs.writeFileSync(file, `${conversationId}\t${turnKey}`, { flag: "wx" });
     pruneClaims(dir);
     return true;
   } catch (error) {
@@ -361,10 +382,24 @@ function pruneClaims(dir) {
   try { names = fs.readdirSync(dir).filter((n) => n.endsWith(".turn")); } catch { return; }
   if (names.length < 200) return;
   const now = Date.now();
+  let dropped = 0;
   for (const name of names) {
     try {
-      if (now - fs.statSync(path.join(dir, name)).mtimeMs > 6 * 3600 * 1000) fs.rmSync(path.join(dir, name), { force: true });
+      if (now - fs.statSync(path.join(dir, name)).mtimeMs > 6 * 3600 * 1000) { fs.rmSync(path.join(dir, name), { force: true }); dropped += 1; }
     } catch { /* another process pruned it */ }
+  }
+  // A hard ceiling as well as an age: a long-lived chat can mint more than one
+  // claim a second, and if the clock never advances past the age rule (or a
+  // proof writes old-mtime markers) the folder must still not grow without bound.
+  // Drop the oldest beyond a generous cap; a turn old enough to fall out is far
+  // past any retry Cursor would send.
+  if (names.length - dropped >= 2000) {
+    let remaining = [];
+    try { remaining = fs.readdirSync(dir).filter((n) => n.endsWith(".turn")); } catch { return; }
+    const byAge = remaining.map((n) => ({ n, m: (() => { try { return fs.statSync(path.join(dir, n)).mtimeMs; } catch { return 0; } })() })).sort((a, b) => a.m - b.m);
+    for (const { n } of byAge.slice(0, byAge.length - 2000)) {
+      try { fs.rmSync(path.join(dir, n), { force: true }); } catch { /* gone */ }
+    }
   }
 }
 
@@ -415,20 +450,26 @@ export function runOnce({ conversationId, payload, judgeCmd } = {}) {
     goal.recordSkip(chat, "another project");
     return { followup_message: "" };
   }
-  // Only inject after a turn that actually finished. An aborted, cancelled or
-  // errored turn is not a place to start the next one: injecting there is what
-  // cut a generation off mid-sentence.
-  const turnState = turnStateOf(payload);
-  if (turnState !== "ok") {
-    goal.recordSkip(chat, `turn ${turnState}`);
-    return { followup_message: "" };
-  }
   // The owner stopping the generation is an instruction: go quiet now, and stay
   // quiet until they resume. Saying "not met, continue" after a manual stop is
   // exactly the loop the owner had to fight with STOP.
+  //
+  // This must run BEFORE the unfinished-turn guard below. An aborted turn is the
+  // commonest shape a manual stop takes, and the guard used to swallow it as a
+  // mere "skip" - leaving the goal active, so the next clean turn injected again.
+  // An ERROR is different: it was not the owner's decision, so it only skips and
+  // the goal keeps going. `detectUserStop` draws that line.
   const stopped = detectUserStop(payload);
   if (stopped) {
     goal.noteUserStop(chat, stopped);
+    return { followup_message: "" };
+  }
+  // An errored turn is not a place to start the next one - injecting there is what
+  // cut a generation off mid-sentence - but it is not a stop either, so the goal
+  // stays active and the next clean turn drives it.
+  const turnState = turnStateOf(payload);
+  if (turnState !== "ok") {
+    goal.recordSkip(chat, `turn ${turnState}`);
     return { followup_message: "" };
   }
   const turn = turnTextFrom(payload);
@@ -469,7 +510,7 @@ export function runOnce({ conversationId, payload, judgeCmd } = {}) {
   }
   // Claim the turn BEFORE the judge: a second process handed the same stop must
   // lose here, not after both have judged and both have injected.
-  if (!claimTurn(generation)) {
+  if (!claimTurn(chat, generation)) {
     goal.recordSkip(chat, "same turn already answered");
     return { followup_message: "" };
   }
@@ -552,10 +593,36 @@ export function waitingForBackground(turnText) {
 export function detectUserStop(payload) {
   const p = payload && typeof payload === "object" ? payload : {};
   const state = turnStateOf(p);
-  if (state === "aborted" || state === "error") return `turn ${state}`;
+  // A STOP is the owner's instruction and pauses the goal. An ERROR is not: the
+  // turn failed on its own, so the goal only skips and stays active.
+  //
+  // Cursor reports a manual stop as `status: "error"` with a reason such as
+  // `user_stopped_generation`, so the status alone cannot decide: the reason must
+  // be read too. Treating every `error` as a stop killed goals nobody stopped;
+  // treating none as a stop brought back the "I paused and it kept going" loop.
+  if (state === "aborted") return `turn ${state}`;
   const record = transcriptTurnStatus(p);
-  if (record === "aborted" || record === "error") return `transcript turn ${record}`;
+  if (record === "aborted") return `transcript turn ${record}`;
+  if (record === "error" && transcriptSaysStopped(p)) return "transcript turn stopped by the user";
   return "";
+}
+
+/**
+ * Does the newest end-of-turn record describe a user stop in its reason, even
+ * though its status says "error"? Cursor writes `user_stopped_generation`.
+ */
+export function transcriptSaysStopped(payload) {
+  const p = payload && typeof payload === "object" ? payload : {};
+  const target = String(p.transcript_path || "");
+  if (!target) return false;
+  const file = transcriptFileFrom(target, p);
+  if (!file) return false;
+  for (const o of rowsOf(file, 200000).slice().reverse()) {
+    if (!o || o.type !== "turn_ended") continue;
+    const reason = String(o.error || o.reason || o.message || "").toLowerCase();
+    return /(user.?stopp?ed|stopped.?by.?user|user.?cancel|interrupted.?by.?user)/.test(reason);
+  }
+  return false;
 }
 
 /**

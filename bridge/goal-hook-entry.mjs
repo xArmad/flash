@@ -21,16 +21,48 @@
  */
 import { runOnce } from "./goal-hook.mjs";
 
+/**
+ * How long the hook will wait for the stop payload before it gives up and runs
+ * with `{}`. A real payload is milliseconds; this exists only so a client that
+ * opens the pipe and never closes it cannot wedge Cursor's stop.
+ */
+const STDIN_BUDGET_MS = 5000;
+/** A stop payload is tiny; anything past this is not the payload we want. */
+const STDIN_MAX_BYTES = 1 << 20;
+
 let payload = {};
 try {
-  // Cursor normally writes the payload to a pipe. If stdin is an unopened TTY
-  // instead, `for await` never finishes and the hook holds the turn forever with
-  // no output; read a pipe only, and fail open (silent) otherwise.
-  const chunks = [];
-  if (!process.stdin.isTTY) for await (const chunk of process.stdin) chunks.push(chunk);
-  const raw = Buffer.concat(chunks).toString("utf8").trim();
-  if (raw) {
-    try { payload = JSON.parse(raw); } catch { payload = raw; }
+  // Cursor normally writes the payload to a pipe. Three ways that can go wrong:
+  //   * stdin is an unopened TTY, so `for await` never finishes;
+  //   * the pipe is opened but the writer never closes it (a broken client),
+  //     which the audit reproduced: the hook sat forever with no output;
+  //   * the payload is larger than any real stop JSON.
+  // Read a pipe only, abandon the read after a short, hard bound, and fail open
+  // (silent) with exactly one `{}` line, so the hook can never outlast Cursor's
+  // stop timeout. A real payload arrives in milliseconds.
+  if (!process.stdin.isTTY) {
+    payload = await new Promise((resolve) => {
+      const chunks = [];
+      let total = 0;
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        try { process.stdin.pause(); process.stdin.destroy(); } catch { /* already closed */ }
+        const raw = Buffer.concat(chunks).toString("utf8").trim();
+        if (!raw) return resolve({});
+        try { resolve(JSON.parse(raw)); } catch { resolve(raw); }
+      };
+      const timer = setTimeout(finish, STDIN_BUDGET_MS);
+      process.stdin.on("data", (chunk) => {
+        chunks.push(chunk);
+        total += chunk.length;
+        if (total >= STDIN_MAX_BYTES) finish();
+      });
+      process.stdin.on("end", finish);
+      process.stdin.on("error", finish);
+    });
   }
 } catch { payload = {}; }
 

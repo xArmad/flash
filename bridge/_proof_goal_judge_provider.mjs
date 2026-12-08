@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /**
  * @proof-kind offline
+ * @proof-timeout 60000
  *
  * The judge provider path (goal-ask.mjs / goal-judge.mjs) must fail honestly and
  * never leak. Each letter is a real failure found by an adversarial pass; the

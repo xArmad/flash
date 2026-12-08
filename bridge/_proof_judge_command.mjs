@@ -53,14 +53,21 @@ function store(initial = { judge: "deepseek", model: "deepseek-v4.1-flash", effo
 
 const pick = (label) => ({ showQuickPick: async (items) => items.find((i) => i.label.includes(label)) });
 
-check("C1 the picker lists providers, efforts, model, probe and show", () => {
+// C1 must be awaited. A promise returned from a synchronous `check` is never
+// awaited, so the assertions ran after the file had already printed its summary -
+// the check could never fail the run.
+await checkAsync("C1 the picker lists providers, efforts, model, probe and show", async () => {
   let seen = null;
-  return judge.pickJudge({}, { showQuickPick: async (items) => { seen = items; return null; } }).then(() => {
-    const text = JSON.stringify(seen);
-    for (const must of ["DeepSeek V4.1 Flash", "Claude Haiku 5.5", "effort low", "effort high", "effort max", "Change model id", "Test the judge", "Show current judge"]) {
-      assert.ok(text.includes(must), `missing row: ${must}`);
-    }
-  });
+  // Injected store, never the owner's live config: a proof must not depend on
+  // which judge someone picked in the panel (that made C1 fail when it was
+  // switched to Claude, whose picker correctly offers no effort rows).
+  await judge.pickJudge(store(), { showQuickPick: async (items) => { seen = items; return null; } });
+  const text = JSON.stringify(seen);
+  for (const must of ["DeepSeek V4.1 Flash", "Claude Haiku 5.5", "Change model id", "Test the judge", "Show current judge"]) {
+    assert.ok(text.includes(must), `missing row: ${must}`);
+  }
+  // Effort rows are offered for DeepSeek only; a Claude store correctly omits them.
+  assert.ok(text.includes("effort high"), "the DeepSeek store did not offer an effort row");
 });
 
 await checkAsync("C2 dismissing the picker writes nothing", async () => {

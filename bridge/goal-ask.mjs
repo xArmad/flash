@@ -44,6 +44,8 @@ function arg(name, fallback = "") {
  * refuse before spending one. Empty means "the provider's default".
  */
 export const EFFORTS = ["low", "high", "max"];
+/** The largest delay AbortSignal.timeout() and undici accept (2^31-1 ms). */
+const MAX_TIMER_MS = 2147483647;
 export function judgeEffort(value) {
   const level = String(value ?? "").trim().toLowerCase();
   if (!level) return "";
@@ -66,8 +68,11 @@ export function judgeEffort(value) {
 export function judgeBudgetMs() {
   const outer = Number(process.env.FLASH_GOAL_JUDGE_TIMEOUT_MS) || 120000;
   const budget = Math.max(2000, outer - 2000);
+  // AbortSignal.timeout() and undici accept only an integer up to 2^31-1, so an
+  // inherited 1e400/Infinity/9-digit value threw a RangeError inside the loop
+  // and lost every row. Clamp to what both the API and the signal accept.
   const row = Math.min(Number(process.env.FLASH_GOAL_ROW_TIMEOUT_MS) || 30000, budget);
-  return { budget, row };
+  return { budget: Math.min(budget, MAX_TIMER_MS), row: Math.max(1, Math.min(row, MAX_TIMER_MS)) };
 }
 
 /**
@@ -80,6 +85,10 @@ export function judgeBudgetMs() {
  */
 export function safeError(error, secrets = []) {
   let text = String(error?.cause?.code || error?.message || error || "unknown error");
+  // Collapse line breaks BEFORE matching. A key echoed back with a line break in
+  // the middle used to be joined back into one line here, so the contiguous-form
+  // match missed it and both halves reached the goal's stored failure reason.
+  text = text.replace(/[\r\n]+/g, " ");
   const forms = [];
   for (const secret of secrets) {
     const value = String(secret || "");
@@ -87,9 +96,24 @@ export function safeError(error, secrets = []) {
     forms.push(value, `Bearer ${value}`, encodeURIComponent(value));
   }
   forms.sort((a, b) => b.length - a.length);
-  for (const form of forms) if (form) text = text.split(form).join("[redacted]");
+  for (const form of forms) {
+    if (!form) continue;
+    text = text.split(form).join("[redacted]");
+    // A provider (or a logging wrapper) may wrap the key at any point, with a
+    // space or a line break. Match it with any whitespace between its characters
+    // so no fragment of a stored key can survive; short forms are left to the
+    // exact pass only, to keep the pattern small.
+    if (form.length >= 16) text = text.replace(loosePattern(form), "[redacted]");
+  }
   text = text.replace(/[A-Za-z0-9_\-+/=]{24,}/g, (token) => (/^[0-9a-f]{24,}$/i.test(token) ? token : "[redacted]"));
-  return text.replace(/[\r\n]+/g, " ").trim().slice(0, 300);
+  return text.replace(/\s+/g, " ").trim().slice(0, 300);
+}
+
+/** A regex that matches `form` with any amount of whitespace between characters. */
+function loosePattern(form) {
+  const atoms = [];
+  for (const char of form) atoms.push(/[\\^$.*+?()[\]{}|/]/.test(char) ? `\\${char}` : char);
+  return new RegExp(atoms.join("\\s*"), "g");
 }
 
 /** The row's own OpenAI Chat endpoint: <base_url without trailing slash>/chat/completions. */
@@ -316,7 +340,7 @@ export async function engineExternalKey() {
   }
 }
 
-export async function ask({ prompt, model = DEFAULT_MODEL, url = "" } = {}) {
+export async function ask({ prompt, model = DEFAULT_MODEL, url = "", targets: injected = null } = {}) {
   const token = claudeOAuthToken();
   const headers = { "content-type": "application/json", "anthropic-version": "2023-06-01" };
   if (token) headers.authorization = `Bearer ${token}`;
@@ -328,15 +352,23 @@ export async function ask({ prompt, model = DEFAULT_MODEL, url = "" } = {}) {
     // the model's default anyway.
     messages: [{ role: "user", content: prompt }],
   });
-  const targets = url ? [url] : candidates();
-  const { budget } = judgeBudgetMs();
+  // `targets` is injectable so a proof can drive this loop against local stubs
+  // without naming the live transport ports; production never passes it.
+  const targets = Array.isArray(injected) && injected.length ? injected : url ? [url] : candidates();
+  const { budget, row: rowCap } = judgeBudgetMs();
   const deadline = Date.now() + budget;
   const errors = [];
-  for (const target of targets) {
+  for (const [index, target] of targets.entries()) {
     const left = deadline - Date.now();
     if (left <= 0) break;
+    // The DeepSeek path has always shared what is left across its rows; this
+    // path did not, so a hanging first target (a stale FLASH_GOAL_API_URL, an
+    // unresponsive host) spent the whole budget and the healthy transport was
+    // never tried. Give each target its fair share, capped per target.
+    const share = Math.max(1000, Math.floor(left / (targets.length - index)));
+    const targetMs = Math.max(250, Math.min(rowCap, share, left));
     try {
-      const r = await fetch(target, { method: "POST", headers, body, signal: AbortSignal.timeout(Math.max(250, left)) });
+      const r = await fetch(target, { method: "POST", headers, body, signal: AbortSignal.timeout(targetMs) });
       const text = await r.text();
       if (!r.ok) { errors.push(`${target}: HTTP ${r.status} ${safeError(new Error(text.slice(0, 160)), [token])}`); continue; }
       const answer = answerFromResponse(text);

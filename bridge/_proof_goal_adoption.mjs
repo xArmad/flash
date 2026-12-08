@@ -20,7 +20,12 @@ import os from "node:os";
 import path from "node:path";
 
 const box = fs.mkdtempSync(path.join(os.tmpdir(), "goal-adopt-proof-"));
-process.env.FLASH_GOAL_DIR = path.join(box, "goals");
+const goals = path.join(box, "goals");
+fs.mkdirSync(goals, { recursive: true });
+const checks = path.join(box, "goal-checks");
+fs.mkdirSync(checks, { recursive: true });
+process.env.FLASH_GOAL_DIR = goals;
+process.env.FLASH_GOAL_CHECKS_DIR = checks;
 const g = await import("./goal.mjs");
 
 let pass = 0;

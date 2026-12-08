@@ -1,5 +1,115 @@
 # Changes
 
+## 2026-12-08 - 231: goal concurrency, crash safety and resource exhaustion (Round 2)
+
+Independent audit of the Stop-hook pipeline's failure modes that a single-threaded
+proof cannot see: many real processes writing one goal, a writer killed mid-write,
+clock-skewed locks, one file growing without bound, and a transcript large enough
+to stall the hook. Proof: `bridge/_proof_goal_chaos2.mjs` (9/9 here, **0/9 against
+`git show HEAD`** of the three owned files). Every probe ran in a temp
+`FLASH_GOAL_DIR`/`FLASH_GOAL_CHECKS_DIR`; the two live goals were only hashed.
+
+1. **A lock held past 1.5 s let two writers proceed unlocked.** `withLock`'s
+   deadline called `fn()` WITHOUT the lock "rather than fail the stop", so two
+   waiters both wrote and one erased the other (measured: 2–3 of 4 updates lost).
+   A lock with a future mtime (skew / copied file) also never looked stale and
+   wedged the chat. Replaced with `acquireLock`/`releaseLock`: a token-owned `wx`
+   file, a stale break via a `rename` exactly one process can win, future mtime
+   treated as stale, and a bounded wait that returns "not acquired" instead of
+   ever writing unlocked.
+2. **`clear` racing a verdict resurrected the goal** (10–18 of 20). `clearGoal`
+   unlinked the file while a writer held its temp; the rename then recreated it.
+   Clear now takes the goal's lock and leaves a tombstone; `updateGoal` refuses a
+   write whose start predates the tombstone.
+3. **One `pending` goal was adopted by BOTH chats** (15/15 in a stale-lock
+   double-adopt). `claimUnclaimed` rode the broken lock above; with the token lock
+   only one chat wins.
+4. **Event-log rotation erased `goal verify`'s proof.** A second rotation
+   overwrote `events.jsonl.1`, so `deliveryProof` flipped `true → false`. A small
+   bounded `delivery.meta` is overwritten atomically per invocation and is what the
+   proof reads; history now caps at live + one previous file (~2 MB).
+5. **The per-turn claim was keyed on the generation only**, so two chats sharing a
+   generation id collided and one chat's turn was silently skipped. Keyed on
+   `chat \0 turn`; a true duplicate is still suppressed.
+6. **A huge turn kept its OLDEST 200 KB and dropped the newest work.**
+   `turnsFromTranscript` sliced the joined tail from the front, so an 80 MB
+   transcript lost the final assistant message the judge exists to read. It keeps
+   the newest 200 KB.
+7. **A killed writer left an orphan `.new` temp forever.** `writeJsonAtomic` is
+   fsync+rename; `sweepTemps` removes a temp older than an hour, so a live writer
+   is never disturbed.
+8. **The hook printed its status MORE THAN ONCE.** `goal-hook.mjs` imported
+   `usableEffort` from `goal-judge.mjs`, whose CLI body runs at import and printed
+   the whole judge-config JSON before the hook's single `{"followup_message"}` line
+   — Cursor cannot parse that, so a goal silently never continued. The sanitiser
+   moved to `goal.mjs` (no import side effects); the hook writes nothing on import.
+9. **A never-closed stdin hung the hook.** `for await (process.stdin)` waits for
+   `end`, so a client that opens the pipe and stalls froze the stop forever. The
+   read is bounded (5 s / 1 MiB) and always prints exactly one line and exits 0.
+
+Also atomic now: `writeGoal`, every check-history file, and `rememberCheck`
+(which also stopped doing an unlocked read-modify-write). Ids differing only by
+case fold to one stem, so `ABC`/`abc` can never be two chats sharing one file on
+a case-insensitive volume.
+
+Measured worst case: hook wall time tracks the judge cap exactly (20 s cap →
+20.1 s, 120 s default → bounded), never unbounded; a simulated week (5,040 turns,
+one every 2 minutes) is **2.0 MB total on disk (407 B/turn)**, event log capped at
+1.34 MB, goal file trimmed to 50 checks.
+
+Live goals `f796d3b9`, `f04b0c7a` byte-identical before and after; the only live
+store change was removing a stray `delivery.json` an intermediate build of this
+patch wrote (it is not a goal).
+
+## 2026-12-08 - 230: goal system END TO END (Round 2 chaos audit) - three bugs only a long session shows
+
+New harness `bridge/_proof_goal_chaos.mjs` (+ `bridge/chaos/support.mjs`,
+`bridge/chaos/red-green.mjs`). It drives the whole system the way Cursor does:
+`set-any pending` through the command, real stop payloads (every key the live
+hook has recorded) as processes, a transcript growing on disk, a local stub
+judge. **33/33 cells**, 500-turn soak. No network, no live store: every path is
+`FLASH_GOAL_DIR`/`FLASH_GOAL_CHECKS_DIR` in a temp dir.
+
+Found and fixed (red on `git show HEAD`, green on this tree, 3 checks each):
+
+1. **A `null` (or `[]`, a bare number) record file crashed every verb.**
+   `readGoal`, `resolveGoal`, `activeGoals`, `linkBoundGoal`, `list`, `followup`
+   and `updateGoal` all read a field off the parsed value. `status` exited 1 with
+   `Cannot read properties of null`; a stop swallowed the throw into `{}`, so a
+   chat with one stray file silently stopped adopting its `pending` goal. Each
+   reader now treats a non-record as absent.
+2. **Concurrent adoption gave ONE `pending` goal to MANY chats.** The unclaimed
+   check and the rename were not atomic: 8 simultaneous stops adopted
+   `objective 1` seven times (one chat adopted nothing). `linkBoundGoal` now
+   claims the record under its own lock (`claimUnclaimed`) and writes the binding
+   through `writeJsonAtomic`, so the loser re-reads and finds it taken. This
+   needed the new `acquireLock`/`writeJsonAtomic` these hunks were rebased onto.
+3. **`status` hid why an active goal had gone quiet.** A skip reason (hourly cap,
+   foreign project, aborted turn) appeared nowhere, so a live goal looked stuck
+   for no reason. The recap now prints `not judged last turn: <reason>`, and a
+   judgement clears it.
+
+Smaller: `_proof_goal_adoption.mjs` set only `FLASH_GOAL_DIR`, never
+`FLASH_GOAL_CHECKS_DIR`, so its A4 failed whenever that variable leaked in from
+the environment; it now sandboxes both.
+
+Measured: soak state growth 158 KB / 500 turns = **31.6 KB per 100 turns**
+(98 KB of it the rotated event log, 465 check files); hook bookkeeping **0.05 KB
+per 100 turns**, 87 ms per stop. Ten simultaneous goal chats: **0.6 s** worst
+case against Cursor's 300 s hook timeout.
+
+**Reported, not fixed** (owned elsewhere, and a proof in the tree pins it):
+`status: "aborted"` with a clean transcript is skipped as `turn aborted`. The
+goal stays `active` and is driven by its next turn, which is the contract
+`_proof_goal_hook_order.mjs` documents ("an unfinished turn (aborted, error) ->
+silent") and `_proof_goal_interrupt.mjs` P4 pins. So `detectUserStop` never sees
+that payload, and a hard stop by the owner reads as one skipped turn rather than
+a pause. The chaos proof asserts the stop the tree DOES promise (a transcript
+`turn_ended: aborted` pauses the goal) and reports this one as an owner decision.
+
+Live goals `f796d3b9`, `f04b0c7a` untouched; no sandbox event reached the live
+`events.jsonl`.
+
 ## 2026-12-07 - 222: goal lifecycle/storage — the state machine could destroy, revive and lie
 
 Adversarial review of `bridge/goal.mjs` only (the lifecycle and storage layer).

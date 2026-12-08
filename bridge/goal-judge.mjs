@@ -27,6 +27,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { usableEffort } from "./goal.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 // FLASH_GOAL_JUDGE_STATE lets a proof drive the real CLI without rewriting the
@@ -84,7 +85,7 @@ function current() {
   // efforts fall back to the provider default and say so; `at` and any other
   // field keep flowing through save().
   const raw = value.effort === undefined ? d.effort : String(value.effort ?? "");
-  const effort = VALID_EFFORT.includes(raw) || raw === "" ? raw : "";
+  const effort = usableEffort(raw, judge);
   return {
     judge,
     model: String(value.model || d.model),
@@ -106,8 +107,34 @@ function save(next) {
   // (or an empty one) and silently fell back to Claude. rename is atomic.
   const tmp = `${CONFIG}.${process.pid}.${Date.now()}.tmp`;
   fs.writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, "utf8");
-  fs.renameSync(tmp, CONFIG);
+  // The rename is atomic, but on Windows it can fail with EPERM/EBUSY while
+  // another process has the target open for a moment (a hook reading it, an
+  // antivirus scanner). That used to throw with the change lost and the temp
+  // file left behind; retry briefly, and never leave the temp behind.
+  try {
+    renameWithRetry(tmp, CONFIG);
+  } catch (error) {
+    try { fs.rmSync(tmp, { force: true }); } catch { /* already gone */ }
+    throw error;
+  }
   return value;
+}
+
+/** renameSync, retried over a short window for Windows sharing violations. */
+function renameWithRetry(from, to, attempts = 12) {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      fs.renameSync(from, to);
+      return;
+    } catch (error) {
+      const transient = ["EPERM", "EACCES", "EBUSY", "EEXIST"].includes(error?.code);
+      if (!transient || attempt >= attempts) throw error;
+      // A hook reading this 100-byte file, or a scanner, holds it for
+      // milliseconds to a couple of seconds; wait that out rather than lose the
+      // change or fall back to a truncating write.
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 40 * attempt);
+    }
+  }
 }
 
 async function probe(cfg) {

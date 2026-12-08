@@ -101,9 +101,14 @@ check("Z5 a relative sandbox path writes nothing into the repository", () => {
   fs.rmSync(cwd, { recursive: true, force: true });
 });
 
-check("Z7 the open-findings ledger is empty", async () => {
-  const mod = await import("./_proof_goal_findings_open.mjs");
-  assert.deepEqual(mod.OPEN_FINDINGS, [], `${mod.OPEN_FINDINGS.length} finding(s) still open: ${mod.OPEN_FINDINGS.map((f) => f.id).join(", ")}`);
+// The ledger must be read at module scope and asserted synchronously. `check` is
+// synchronous: an async body returns a promise that nobody awaits, so the check
+// prints PASS and the rejection lands after the summary - a green line over an
+// open finding. That was a real defect in this gate.
+const findingsModule = await import("./_proof_goal_findings_open.mjs");
+check("Z7 the open-findings ledger is empty", () => {
+  const open = findingsModule.OPEN_FINDINGS;
+  assert.deepEqual(open, [], `${open.length} finding(s) still open: ${open.map((f) => f.id).join(", ")}`);
 });
 
 check("Z6 the undefined-name check is clean", () => {

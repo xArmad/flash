@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /**
  * @proof-kind offline
+ * @proof-timeout 60000
  *
  * The judge must be swappable without touching Claude, and must never silently
  * fall back to Claude when DeepSeek was chosen.

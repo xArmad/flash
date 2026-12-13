@@ -69,17 +69,38 @@ pub const CLAUDE_EFFORT_TOOLTIP: &str =
 pub const CONTEXT_TOOLTIP: &str =
     "When byok starts compacting this chat. Flash is a real 1M window; keep 1M for same-job cache. New unrelated work → new chat.";
 
-/// `hy4-flash-free` as OpenCode publishes it (2026-11-19): reasoning
-/// none|high; context 1,048,576 total = 983,040 input + 65,536 output. The
-/// picker's context parameter budgets the prompt, so this row offers the real
-/// input window rather than a 200k..1M menu the model cannot honour.
-pub const HY4_MODEL_ID: &str = "hy4-flash-free";
-const HY4_EFFORTS: &[(&str, &str)] = &[("off", "Off"), ("high", "High")];
-pub const HY4_CONTEXT_TOKENS: u64 = 983_040;
-const HY4_EFFORT_TOOLTIP: &str =
-    "Hy4 flash reasons at none or high only. Off sends none; High is its only reasoning level.";
-const HY4_CONTEXT_TOOLTIP: &str =
-    "Hy4 flash's published window: 1,048,576 tokens total (983,040 input + 65,536 output). Only its real input budget is offered.";
+/// `subq-savant-1.4-free` exactly as OpenCode publishes it. Source of truth is
+/// the provider card (`GET https://opencode.ai/inference/v1/models`,
+/// read 2026-12-08): `capabilities.reasoning.effort = ["low","high","max"]`,
+/// default `high`; `capabilities.temperature = false`;
+/// `limit.context = limit.output = 4,194,304`.
+///
+/// Measured against the Go gateway the same day, with a Go key:
+/// - `low`, `high` and `max` answer 200; `none` is refused ("Thinking cannot be
+///   disabled for this model") and `off` is refused as an invalid value. So
+///   there is no Off level to offer, and a reasoning level is always sent.
+/// - `temperature` is accepted at any value but the card marks it unsupported,
+///   so the row sends none.
+/// - `top_k` is refused outright.
+/// - The published 4,194,304 output limit is real: a 3.9M-token prompt plus
+///   1,024 requested output tokens were accepted in one request, so input and
+///   output are not a shared budget and the window is not the smaller number.
+/// - Streamed text and streamed tool calls both work with no output cap.
+///
+/// The row therefore offers exactly `Low / High / Max`, starts at the card's
+/// default `High`, and offers its real 4,194,304-token window as its single
+/// context. The output limit stops at the engine: a `max_completion_tokens`
+/// of 4,194,304 would leave the history budget at 1 token (see
+/// `context_budget`), so the row sends no cap and the provider's own published
+/// limit applies.
+pub const SUBQ_MODEL_ID: &str = "subq-savant-1.4-free";
+const SUBQ_EFFORTS: &[(&str, &str)] = &[("low", "Low"), ("high", "High"), ("max", "Max")];
+pub const SUBQ_CONTEXT_TOKENS: u64 = 4_194_304;
+const SUBQ_DEFAULT_EFFORT: &str = "high";
+const SUBQ_EFFORT_TOOLTIP: &str =
+    "SubQ Savant 1.4's own levels: Low, High (its default) and Max. It cannot turn thinking off: Off and none are refused by the provider, so none is offered.";
+const SUBQ_CONTEXT_TOOLTIP: &str =
+    "SubQ Savant 1.4's published window: 4,194,304 tokens in, 4,194,304 out. The provider accepts both in one request; this row offers the real window and sends no output cap.";
 
 /// What one row may offer in the picker and the Task menu.
 pub struct ModelTuning {
@@ -92,11 +113,12 @@ pub struct ModelTuning {
 }
 
 /// A free model is served without spending the account's paid allowance, so
-/// the paid Go meter is not evidence about it. The provider still serves
-/// `hy4-flash-free` on a key whose monthly window reads 100% (verified
-/// 2026-11-19: direct 200 while the same key's meter said rate-limited), so a
-/// meter cooldown on a free row would refuse turns the provider would answer.
-/// A paid variant must not use the `-free` suffix; free-ness is identity.
+/// the paid Go meter is not evidence about it. A provider still serves a
+/// `-free` model on a key whose monthly window reads 100% (measured on this
+/// gateway for a `-free` row: direct 200 while the same key's meter said
+/// rate-limited), so a meter cooldown on a free row would refuse turns the
+/// provider would answer. Free-ness is identity: a paid model must not use the
+/// `-free` suffix, and the suffix alone turns every such row free of the meter.
 pub fn is_free_model(model_id: &str) -> bool {
     model_id.trim().to_ascii_lowercase().ends_with("-free")
 }
@@ -119,14 +141,14 @@ pub fn context_options(context_window_tokens: Option<u64>) -> Vec<(String, Strin
 }
 
 pub fn for_model(model: &ModelConfig) -> ModelTuning {
-    if model.model_id.eq_ignore_ascii_case(HY4_MODEL_ID) {
+    if model.model_id.eq_ignore_ascii_case(SUBQ_MODEL_ID) {
         return ModelTuning {
-            efforts: HY4_EFFORTS.to_vec(),
-            default_effort: "off".into(),
-            contexts: vec![(HY4_CONTEXT_TOKENS.to_string(), "983K".into())],
-            default_context: HY4_CONTEXT_TOKENS.to_string(),
-            effort_tooltip: HY4_EFFORT_TOOLTIP.into(),
-            context_tooltip: HY4_CONTEXT_TOOLTIP.into(),
+            efforts: SUBQ_EFFORTS.to_vec(),
+            default_effort: SUBQ_DEFAULT_EFFORT.into(),
+            contexts: vec![(SUBQ_CONTEXT_TOKENS.to_string(), "4.2M".into())],
+            default_context: SUBQ_CONTEXT_TOKENS.to_string(),
+            effort_tooltip: SUBQ_EFFORT_TOOLTIP.into(),
+            context_tooltip: SUBQ_CONTEXT_TOOLTIP.into(),
         };
     }
     // The picker has always chosen Claude's effort ids by the id prefix, even
@@ -173,7 +195,7 @@ pub fn for_model(model: &ModelConfig) -> ModelTuning {
 
 #[cfg(test)]
 mod tests {
-    use super::{for_model, is_free_model};
+    use super::{for_model, is_free_model, SUBQ_CONTEXT_TOKENS, SUBQ_MODEL_ID};
     use crate::model::{ModelConfig, ModelType};
     use serde_json::json;
 
@@ -244,11 +266,40 @@ mod tests {
         }
     }
 
+    /// The live SubQ row, exactly as OpenCode's card publishes it (read
+    /// 2026-12-08): efforts low|high|max, default high, temperature off, and a
+    /// 4,194,304-token context with the same output limit. Measured against the
+    /// Go gateway: `none` and `off` are refused, so neither may be offered.
     #[test]
-    fn free_is_the_model_identity_the_paid_meter_must_skip() {
-        assert!(is_free_model("hy4-flash-free"));
-        assert!(is_free_model("  HY4-FLASH-FREE  "));
-        assert!(!is_free_model("hy4"));
+    fn subq_offers_only_the_levels_its_card_publishes() {
+        let mut subq = google_row(SUBQ_MODEL_ID);
+        subq.base_url = "https://opencode.ai/inference/go/openai/v1".into();
+        subq.group_name = Some("OpenCode".into());
+        subq.context_window_tokens = Some(SUBQ_CONTEXT_TOKENS);
+        let tuning = for_model(&subq);
+        let ids = tuning
+            .efforts
+            .iter()
+            .map(|(id, _)| id.to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["low", "high", "max"]);
+        assert!(!tuning.efforts.iter().any(|(id, _)| *id == "off"), "SubQ cannot turn thinking off");
+        assert_eq!(tuning.default_effort, "high");
+        assert_eq!(
+            tuning.contexts,
+            vec![("4194304".to_string(), "4.2M".to_string())],
+            "the row offers exactly the window its card publishes, not a menu it cannot honour"
+        );
+        assert_eq!(tuning.default_context, "4194304");
+    }
+
+    /// Two rows may share a model family and still be told apart: the free row
+    /// is free because of this suffix, and a paid id must not carry it.
+    #[test]
+    fn free_is_the_identity_the_paid_meter_skips() {
+        assert!(is_free_model("subq-savant-1.4-free"));
+        assert!(is_free_model("  SUBQ-SAVANT-1.4-FREE  "));
+        assert!(!is_free_model("subq-savant-1.4"));
         assert!(!is_free_model("deepseek-v4.1-flash"));
         assert!(!is_free_model("free-tier"));
     }

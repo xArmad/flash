@@ -827,7 +827,7 @@ mod tests {
         assert!(store.model_rescues().await.unwrap().is_empty());
 
         let mut rescues = BTreeMap::new();
-        rescues.insert("go-row".into(), "hy4-row".into());
+        rescues.insert("go-row".into(), "subq-row".into());
         store.set_model_rescues(rescues.clone()).await.unwrap();
         assert_eq!(store.model_rescues().await.unwrap(), rescues);
 

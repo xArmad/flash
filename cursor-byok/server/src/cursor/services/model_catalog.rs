@@ -1048,55 +1048,44 @@ mod tests {
     }
 
     #[test]
-    fn hy4_offers_only_the_efforts_and_context_it_really_has() {
-        // OpenCode's /models card for hy4-flash-free: reasoning none|high,
-        // context 1,048,576 total (983,040 input + 65,536 output). The picker
-        // must not offer Low/Max, or a 200k..1M menu, for this row.
-        let mut hy4 = model();
-        hy4.model_hash = "daf07bee4fcc6c4b".into();
-        hy4.model_id = "hy4-flash-free".into();
-        hy4.display_name = "Hy4 Flash Free".into();
-        hy4.context_window_tokens = Some(983_040);
-        let card = available_model(&hy4);
-        assert_eq!(reasoning_values(&card), ["off", "high"]);
-        assert_eq!(context_values(&card), ["983040"]);
+    fn subq_picker_offers_exactly_the_levels_and_window_its_card_publishes() {
+        // OpenCode's /models card for subq-savant-1.4-free (2026-12-08):
+        // reasoning low|high|max with high as its default, and a 4,194,304
+        // token context with a 4,194,304 token output limit. The picker must
+        // not offer Off (the provider refuses it) and must not invent a context
+        // menu the model cannot honour.
+        let mut subq = model();
+        subq.model_hash = "50c3a7ec6f19bdaa".into();
+        subq.model_id = "subq-savant-1.4-free".into();
+        subq.display_name = "SubQ Savant 1.4 Free".into();
+        subq.base_url = "https://opencode.ai/inference/go/openai/v1".into();
+        subq.context_window_tokens = Some(4_194_304);
+        let card = available_model(&subq);
+        assert_eq!(reasoning_values(&card), ["low", "high", "max"]);
+        assert_eq!(context_values(&card), ["4194304"]);
         let default = card
             .variants
             .iter()
             .find(|variant| variant.is_default_non_max_config == Some(true))
-            .expect("hy4 default");
-        assert_eq!(
-            default
+            .expect("subq default");
+        let reasoning = |variant: &ModelVariant| {
+            variant
                 .parameter_values
                 .iter()
                 .find(|value| value.id == "reasoning")
-                .map(|value| value.value.as_str()),
-            Some("off")
-        );
-        assert_eq!(
-            default
-                .parameter_values
-                .iter()
-                .find(|value| value.id == "context")
-                .map(|value| value.value.as_str()),
-            Some("983040")
-        );
+                .map(|value| value.value.clone())
+        };
+        assert_eq!(reasoning(default).as_deref(), Some("high"));
         // The Task menu publishes this same string (TaskModel::slug), and the
-        // Task card resolves the child's model back through it. A mismatch
-        // leaves the card showing the raw hash instead of the row name.
+        // Task card resolves the child's model back through it.
         let high = card
             .variants
             .iter()
-            .find(|variant| {
-                variant
-                    .parameter_values
-                    .iter()
-                    .any(|value| value.id == "reasoning" && value.value == "high")
-            })
-            .expect("hy4 high variant");
+            .find(|variant| reasoning(variant).as_deref() == Some("high"))
+            .expect("subq high variant");
         assert_eq!(
             high.legacy_slug.as_deref(),
-            Some("daf07bee4fcc6c4b-983040-high")
+            Some("50c3a7ec6f19bdaa-4194304-high")
         );
     }
 

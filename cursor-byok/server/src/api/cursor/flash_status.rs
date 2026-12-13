@@ -713,7 +713,7 @@ mod tests {
             "Desk-top tool",
             "sk-top of the hour",
             "DeepSeek V4.1 Flash (Go 2) back at 11/22 03:25 UTC",
-            "Hy4 Flash Free",
+            "SubQ Savant 1.4 Free",
         ] {
             assert_eq!(redact_label(text), text, "{text} is not a credential");
         }

@@ -6,8 +6,8 @@
 //! the effort is carried in the model string Cursor hands to the child:
 //! `<hash>[context=1m,reasoning=<effort>]` for Claude rows and the comma-free
 //! `<hash>-<context>-<effort>` slug for OpenCode rows (the form the Task card
-//! matches). The context segment is the row's own default context, so Hy4's
-//! slug says 983040, not a context the row cannot offer.
+//! matches). The context segment is the row's own default context, so a row
+//! whose real window is 4,194,304 says 4194304, not a context it cannot offer.
 //!
 //! The parent prepares the call in `tools::runtime::ExecContext::prepare_call`;
 //! the child parser in `cursor::compile::run` reads the same string back. Keep
@@ -92,8 +92,8 @@ impl TaskModel {
     /// The context segment is the row's real default context, because the
     /// picker catalogue lists this exact string as the variant's legacy slug.
     /// Cursor resolves the child's model through those slugs to show the row's
-    /// display name; a hardcoded `1m` matched no Hy4 variant, so the Task card
-    /// printed the raw `<hash>-1m-high` instead.
+    /// display name; a hardcoded `1m` matched no 4M-window variant, so the Task
+    /// card printed the raw `<hash>-1m-high` instead.
     pub fn slug(&self, effort: &str) -> String {
         format!("{}-{}-{effort}", self.hash, self.context)
     }
@@ -301,39 +301,41 @@ mod tests {
     }
 
     #[test]
-    fn hy4_task_slug_names_the_context_its_catalogue_variant_has() {
+    fn subq_task_slug_names_the_context_its_catalogue_variant_has() {
         // The Task card resolves a child's model string against the picker
-        // catalogue's variant legacy slugs. Hy4's one context is 983040, not
-        // the old hardcoded 1m, so a -1m- slug matches no variant and Cursor
+        // catalogue's variant legacy slugs. SubQ's one context is its real
+        // 4,194,304-token window, so a -1m- slug matches no variant and Cursor
         // falls back to printing the raw hash.
-        let hy4 = TaskModel::from_config(&model(
-            "daf07bee4fcc6c4b",
-            "hy4-flash-free",
-            "Hy4 Flash Free",
+        let subq = TaskModel::from_config(&model(
+            "50c3a7ec6f19bdaa",
+            "subq-savant-1.4-free",
+            "SubQ Savant 1.4 Free",
             ModelType::OpenAi,
         ))
         .unwrap();
-        assert_eq!(hy4.variant("high"), "daf07bee4fcc6c4b-983040-high");
-        assert_eq!(hy4.variant("off"), "daf07bee4fcc6c4b-983040-off");
+        assert_eq!(subq.variant("high"), "50c3a7ec6f19bdaa-4194304-high");
+        assert_eq!(subq.variant("max"), "50c3a7ec6f19bdaa-4194304-max");
     }
 
     #[test]
-    fn hy4_task_slugs_offer_only_its_real_efforts() {
-        // The same capability source as the picker: Hy4 flash reasons at
-        // none|high, so it must not publish -1m-low or -1m-max slugs either.
-        let hy4 = TaskModel::from_config(&model(
-            "daf07bee4fcc6c4b",
-            "hy4-flash-free",
-            "Hy4 Flash Free",
+    fn subq_task_slugs_offer_only_its_real_efforts() {
+        // The same capability source as the picker: SubQ Savant 1.4 reasons at
+        // low|high|max only. It cannot turn thinking off, so the menu must not
+        // publish an -off- slug and must start at its card default, high.
+        let subq = TaskModel::from_config(&model(
+            "50c3a7ec6f19bdaa",
+            "subq-savant-1.4-free",
+            "SubQ Savant 1.4 Free",
             ModelType::OpenAi,
         ))
         .unwrap();
-        assert_eq!(hy4.efforts, ["off", "high"]);
-        assert_eq!(hy4.default_effort, "off");
-        let text = menu(&[hy4]);
-        assert!(text.contains("daf07bee4fcc6c4b-983040-high"));
-        assert!(!text.contains("-max"));
-        assert!(!text.contains("-low"));
+        assert_eq!(subq.efforts, ["low", "high", "max"]);
+        assert_eq!(subq.default_effort, "high");
+        let text = menu(&[subq]);
+        assert!(text.contains("50c3a7ec6f19bdaa-4194304-high` (default)"));
+        assert!(text.contains("50c3a7ec6f19bdaa-4194304-low"));
+        assert!(text.contains("50c3a7ec6f19bdaa-4194304-max"));
+        assert!(!text.contains("-off"));
     }
 
     #[test]

@@ -1,5 +1,20 @@
 # Changes
 
+## 2026-12-12 - 238: releases build again; nothing had shipped since 2026-11-30
+
+**Why.** Two blocks in a row. The secret gate refused every push since
+2026-12-08 over a made-up key in `_proof_go_naming`. Behind it, the release
+build was red: five proofs needed the owner's machine (an installed Cursor, the
+checkout path, the installed launcher, the engine database, private git history),
+and 235's engine half was live but never committed.
+
+**What changed.** The made-up key says `fake`; both gates are unchanged. The five
+proofs check the same things where the subject exists, and the launcher proof
+brings its own sidecar. 235's engine files are committed.
+
+**Proof.** Offline proofs in a clean clone with an empty home: 134/135, the one
+being `_proof_api_body_depth`, which hangs on this PC and passes on GitHub.
+
 ## 2026-12-12 - 237: a nameless tool call no longer kills a chat; DeepSeek never falls back to a row without a key
 
 **The owner's report.** Claude and DeepSeek chats both ended in "The server

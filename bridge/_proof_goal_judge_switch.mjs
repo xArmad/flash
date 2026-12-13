@@ -98,6 +98,13 @@ check("J4 the CLI routes --deepseek to the OpenCode rows, never to Claude", () =
     console.log("       (live CLI call skipped: the suite's network guard is active)");
     return;
   }
+  // A machine with no engine database has no rows to route to. The claim left
+  // is the important half: it refuses, and does not turn to Claude instead.
+  if (!fs.existsSync(path.join(os.homedir(), ".cursor-byok-v3", "cursor-byok.db"))) {
+    assert.notEqual(res.status, 0, "with no DeepSeek row the CLI must refuse");
+    assert.ok(!/:8771/.test(res.stderr), "the Claude transport was used");
+    return;
+  }
   // A live model may add a classifier preamble or a safety wrapper, so asserting the
   // exact string made this proof flaky: one run answered "CLI-D<ds_safety>...". The
   // routing claim is what matters - a real answer came back from DeepSeek, and the

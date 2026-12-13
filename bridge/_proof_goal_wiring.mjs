@@ -81,9 +81,12 @@ check("E2 the configured hook script exists, is the goal hook, and parses", () =
   const command = cfg.hooks.stop[0].command;
   const m = command.match(/node "([^"]+)"/) || command.match(/node (\S+)/);
   assert.ok(m, `no node script in ${command}`);
-  const script = m[1];
+  assert.ok(/goal-hook-entry\.mjs$/.test(m[1]), "the stop hook is not the goal hook");
+  // The config names the owner's checkout by absolute path. On a machine that
+  // does not have that checkout, the same script in this clone is the subject.
+  const configuredHere = fs.existsSync(path.dirname(m[1]));
+  const script = configuredHere ? m[1] : path.join(HERE, "goal-hook-entry.mjs");
   assert.ok(fs.existsSync(script), `missing ${script}`);
-  assert.ok(/goal-hook-entry\.mjs$/.test(script), "the stop hook is not the goal hook");
   const check = spawnSync(process.execPath, ["--check", script], { encoding: "utf8" });
   assert.equal(check.status, 0, check.stderr);
 });

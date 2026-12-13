@@ -52,8 +52,16 @@ check("S2 the command carries the condition, stores it, and does not rely on the
   if (/^\/goal \$ARGUMENTS$/m.test(body.trim())) throw new Error("a bare /goal passthrough would be refused by the server");
 });
 
-check("S3 the local agent recognises /goal and its control words", () => {
-  const p = path.join(process.env.LOCALAPPDATA, "Programs", "Cursor", "resources", "app", "extensions", "cursor-agent-exec", "dist", "main.js");
+// S3 and S5 read the installed Cursor. A build machine has none; where Cursor
+// is installed, a missing bundle is still a failure.
+const CURSOR_APP = path.join(process.env.LOCALAPPDATA, "Programs", "Cursor", "resources", "app");
+const checkInCursor = (name, fn) => {
+  if (fs.existsSync(CURSOR_APP)) check(name, fn);
+  else console.log(`(not run: Cursor is not installed here) ${name}`);
+};
+
+checkInCursor("S3 the local agent recognises /goal and its control words", () => {
+  const p = path.join(CURSOR_APP, "extensions", "cursor-agent-exec", "dist", "main.js");
   const src = fs.readFileSync(p, "utf8");
   const grammar = src.match(/\/\^\\?\/goal\(\?:\\s\+\(\?:[^)]*\)\)\?\)\?\$\/i/);
   const hasPause = /resume\|pause\|status\|clear/.test(src);
@@ -74,8 +82,8 @@ check("S4 always-on goal rules are in AGENTS.md (Flash reads them in every chat)
 // command whose normalized name is already present is skipped
 // (`for(const u of this._globalCommands){ ... a.has(h) || ... }`). Read from the
 // running build's workbench, so this is a statement about 3.33.23, not intent.
-check("S5 a local goal command wins over the server's goal when the rollout reaches this account", () => {
-  const wb = fs.readFileSync(path.join(process.env.LOCALAPPDATA, "Programs", "Cursor", "resources", "app", "out", "vs", "workbench", "workbench.desktop.main.js"), "utf8");
+checkInCursor("S5 a local goal command wins over the server's goal when the rollout reaches this account", () => {
+  const wb = fs.readFileSync(path.join(CURSOR_APP, "out", "vs", "workbench", "workbench.desktop.main.js"), "utf8");
   const body = wb.slice(wb.indexOf("_rebuildMergedSlashMenu(){"), wb.indexOf("_rebuildMergedSlashMenu(){") + 2600);
   if (!/for\(const u of this\._globalCommands\)/.test(body)) throw new Error("global merge loop not found");
   if (!/a\.has\(h\)/.test(body)) throw new Error("duplicate-name skip not found");

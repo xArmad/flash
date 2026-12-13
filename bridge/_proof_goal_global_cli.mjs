@@ -84,7 +84,13 @@ check("G3 the launcher works from ANOTHER directory with FLASH_ROOT cleared", ()
     FLASH_GOAL_DIR: path.join(sandbox, "goals"),
     FLASH_GOAL_CHECKS_DIR: sandbox,
     FLASH_GOAL_ROOT: sandbox,
+    // Its own sidecar naming this checkout, so the proof tests the launcher here
+    // and not whatever this machine has (or has not) installed.
+    LOCALAPPDATA: sandbox,
+    USERPROFILE: sandbox,
   };
+  fs.mkdirSync(path.join(sandbox, "Flash"), { recursive: true });
+  fs.writeFileSync(path.join(sandbox, "Flash", "flash-root.txt"), ROOT);
   delete env.FLASH_ROOT;
   fs.mkdirSync(path.join(sandbox, "goals"), { recursive: true });
   const r = spawnSync("cmd", ["/c", LAUNCHER, "status"], { cwd: elsewhere, env, encoding: "utf8", timeout: 30000 });

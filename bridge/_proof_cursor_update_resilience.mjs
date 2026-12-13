@@ -101,6 +101,11 @@ const readRow = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
 // is committed, which would otherwise make this check compare new to new).
 const PRE_SHAPE_REF = process.env.FLASH_PRE_SHAPE_REF || "d4f24bd~1";
 await run("U0 the patcher before the shape rewrite cannot patch a renamed helper (red before green)", async () => {
+  // The public mirror has its own history, so the old patcher is not in it.
+  if (spawnSync("git", ["cat-file", "-e", `${PRE_SHAPE_REF}^{commit}`], { cwd: REPO }).status !== 0) {
+    console.log(`       (not run: ${PRE_SHAPE_REF} is not in this clone's history)`);
+    return;
+  }
   const tree = cursorTree({ agent: "var x=1;function Qz(t){return(0,Ab.Cd)(t,1536)}var y=2;" });
   const wt = path.join(box, "head-worktree");
   execFileSync("git", ["worktree", "add", "--detach", wt, PRE_SHAPE_REF], { cwd: REPO, encoding: "utf8", stdio: "pipe" });

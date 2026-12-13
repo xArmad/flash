@@ -103,8 +103,14 @@ impl CooldownClass {
             // A Go quota window is five hours, but the provider normally
             // states the remainder; fifteen minutes is the floor.
             Self::Quota => Duration::from_secs(15 * 60),
-            // The region setting changes only in the owner's console.
-            Self::Region => Duration::from_secs(60 * 60),
+            // A region block is an OWNER SETTING, not a capacity problem: it clears
+            // the moment they save the console page, and nothing about the route
+            // changes until then. An hour (the old value) meant a chat sat in
+            // "Planning next moves" for up to 60 minutes AFTER the setting was
+            // fixed - the owner's own words: "that's too fucking long, unstuck it
+            // now". A short probe interval costs one refused request; a long one
+            // costs the owner an hour of a dead product.
+            Self::Region => Duration::from_secs(30),
             Self::RateLimit => Duration::from_secs(60),
         }
     }
@@ -452,12 +458,14 @@ impl RouteHealth {
             return crate::provider::failure::RouteAvailability {
                 cooling_until_ms: Some(cooldown.until_ms),
                 probe_reserved_until_ms: None,
+                metered: cooldown.source == CooldownSource::Meter,
             };
         }
         let reserved = state.probe_until_ms.filter(|until| now_ms < *until);
         crate::provider::failure::RouteAvailability {
             cooling_until_ms: None,
             probe_reserved_until_ms: reserved,
+            metered: false,
         }
     }
 
@@ -790,7 +798,13 @@ mod tests {
             panic!("region block must cool");
         };
         assert_eq!(region.class, CooldownClass::Region);
-        assert_eq!(region.until_ms, 1_000_000 + 60 * MINUTE);
+        // A region block is an OWNER SETTING, not capacity. It used to cool for a full
+        // hour, so a chat stayed in "Planning next moves" for up to 60 minutes after
+        // the owner had already saved the setting - a real report: "that's too fucking
+        // long, unstuck it now". A short probe costs one refused request; the hour
+        // cost the owner an hour of a dead product.
+        assert_eq!(region.until_ms, 1_000_000 + 30_000);
+        assert!(region.until_ms < 1_000_000 + MINUTE, "a region block must be re-probed within a minute, not parked");
     }
 
     #[test]

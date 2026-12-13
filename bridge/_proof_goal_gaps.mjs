@@ -46,9 +46,17 @@ check("X1 a completed goal keeps its status and its check", () => {
 });
 
 check("X2 the check folder keeps one file per check", () => {
-  const dir = path.join(g.checkDir(), path.basename(g.goalFile("x1")).replace(/\.json$/, ""));
+  // A UNIQUE goal per run. Earlier versions reused a fixed name, so the folder already
+  // held files from a previous execution (or from X1's completed goal) and this saw 2,
+  // 3, 4 files - a false failure about accumulation, not about the behaviour under test
+  // (one file per check). A fresh id makes the assertion independent of any prior run.
+  const id = `x2-folder-${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
+  g.startGoal(id, "cond");
+  const dir = path.join(g.checkDir(), path.basename(g.goalFile(id)).replace(/\.json$/, ""));
+  g.recordVerdict(id, { met: false, reason: "a" });
   const files = fs.readdirSync(dir);
   assert.equal(files.length, 1, files.join(","));
+  // A verdict for a goal that does not exist writes no record at all.
   g.recordVerdict("x2", { met: false, reason: "a" });
   assert.equal(g.readGoal("x2"), null, "no goal, no record");
 });

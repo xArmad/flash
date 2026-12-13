@@ -1,5 +1,6 @@
 /**
  * @proof-kind offline
+ * @proof-timeout 45000
  * §77b 2026-11-08 — `flash.ps1 restart-slot` refuses to cut a chat mid-turn.
  *
  * Offline: flash.ps1 is pointed at a FAKE slot on a free port

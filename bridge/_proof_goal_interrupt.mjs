@@ -41,27 +41,36 @@ const judge = (met = false) => {
 const run = (conversationId, payload) => runOnce({ conversationId, payload, judgeCmd: judge() });
 
 check("P0 the owner stopping the generation is detected and respected", () => {
-  // 0a: the payload says so.
-  assert.equal(detectUserStop({ status: "aborted" }), "turn aborted");
-  // 0b: the payload is silent but the transcript recorded the abort.
-  const dir = fs.mkdtempSync(path.join(box, "tr-"));
-  const file = path.join(dir, "conv-x.jsonl");
-  fs.writeFileSync(file, [
-    JSON.stringify({ role: "assistant", message: { content: [{ type: "text", text: "half a sentence" }] } }),
-    JSON.stringify({ type: "turn_ended", status: "aborted" }),
-  ].join("\n"), "utf8");
-  assert.equal(transcriptTurnStatus({ transcript_path: dir }), "aborted");
-  assert.equal(detectUserStop({ transcript_path: dir }), "transcript turn aborted");
+  // The phrasings Cursor actually writes when the owner stops a turn, measured
+  // from 440 real `turn_ended` rows: "User aborted request" (most common),
+  // "user_stopped_generation", "User aborted/interrupted manually."
+  for (const reason of ["User aborted request", "user_stopped_generation", "User aborted/interrupted manually."]) {
+    const dir = fs.mkdtempSync(path.join(box, "tr-stop-"));
+    fs.writeFileSync(path.join(dir, "c.jsonl"), `${JSON.stringify({ type: "turn_ended", status: "error", error: reason })}\n`, "utf8");
+    assert.ok(detectUserStop({ transcript_path: dir }), `not recognised as a stop: ${reason}`);
+  }
+  // A bare abort with no reason is an interruption, not an instruction. Cursor
+  // records both a Stop and an interruption this way, so only the reason decides.
+  const bare = fs.mkdtempSync(path.join(box, "tr-bare-"));
+  fs.writeFileSync(path.join(bare, "c.jsonl"), `${JSON.stringify({ type: "turn_ended", status: "aborted" })}\n`, "utf8");
+  assert.equal(detectUserStop({ transcript_path: bare }), "", "a bare abort was treated as an owner stop");
+  // A usage limit or a provider error is not a stop either.
+  const quota = fs.mkdtempSync(path.join(box, "tr-quota-"));
+  fs.writeFileSync(path.join(quota, "c.jsonl"), `${JSON.stringify({ type: "turn_ended", status: "error", error: "You've hit your usage limit" })}\n`, "utf8");
+  assert.equal(detectUserStop({ transcript_path: quota }), "", "a usage limit was treated as an owner stop");
   // A clean transcript is not a stop.
-  fs.writeFileSync(file, `${JSON.stringify({ type: "turn_ended", status: "success" })}\n`, "utf8");
-  assert.equal(detectUserStop({ transcript_path: dir }), "");
+  const clean = fs.mkdtempSync(path.join(box, "tr-clean-"));
+  fs.writeFileSync(path.join(clean, "c.jsonl"), `${JSON.stringify({ type: "turn_ended", status: "success" })}\n`, "utf8");
+  assert.equal(detectUserStop({ transcript_path: clean }), "");
 });
 
 check("P0b a stopped goal goes quiet AND stays quiet on later clean turns", () => {
   g.startGoal("chat-stop", "an objective", { global: true, workspace: "C:\\Users\\armad\\Documents\\Secondman" });
   g.bindGoal("chat-stop");
   const dir = fs.mkdtempSync(path.join(box, "tr2-"));
-  fs.writeFileSync(path.join(dir, "c.jsonl"), `${JSON.stringify({ type: "turn_ended", status: "aborted" })}\n`, "utf8");
+  // A stop the owner actually pressed, in the phrasing Cursor really writes. A bare
+  // `aborted` row is what an INTERRUPTION looks like, so it is not a stop.
+  fs.writeFileSync(path.join(dir, "c.jsonl"), `${JSON.stringify({ type: "turn_ended", status: "error", error: "User aborted request" })}\n`, "utf8");
   const stopped = run("chat-stop", { transcript_path: dir, conversation_id: "chat-stop", workspace_roots: ["C:\\Users\\armad\\Documents\\Secondman"] });
   assert.equal(stopped.followup_message, "", "it prompted after a manual stop");
   const goal = g.readGoal("chat-stop");

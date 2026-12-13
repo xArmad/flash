@@ -24,7 +24,7 @@
  * Run: node bridge/_proof_swap_engine_idle.mjs --sandbox
  */
 import { spawnSync } from "node:child_process";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -497,7 +497,15 @@ check(
 );
 
 // -------------------------------- C. the Rust side the gate depends on is present
-const handlers = readFileSync(path.join(HERE, "..", "cursor-byok", "server", "src", "api", "cursor", "handlers.rs"), "utf8");
+// The engine is the RUST sibling project (`cursor-byok`), gitignored, so a clean
+// checkout of this repository has no copy of it. Its absence means there is nothing
+// here to compare against - not that the swap is broken.
+const HANDLERS = path.join(HERE, "..", "cursor-byok", "server", "src", "api", "cursor", "handlers.rs");
+if (!existsSync(HANDLERS)) {
+  console.log(`SKIP ${path.basename(fileURLToPath(import.meta.url))}: no Rust engine at ${HANDLERS} (the cursor-byok project is not part of this checkout)`);
+  process.exit(0);
+}
+const handlers = readFileSync(HANDLERS, "utf8");
 check(
   "the engine-state route is registered",
   handlers.includes('"/__byok-api__/api/engine-state"'),

@@ -1473,10 +1473,15 @@ export function apiRequestBody(anthropicBody, { apiKey = false, effective = effe
   //     avoids surprise bills on a chatty turn.
   //   - A20's exclude_tools already lists "web_search" so a context-edit
   //     will not drop these results, which is where cross-citation lives.
+  //   - Cursor's native tools are spelled `WebSearch` / `WebFetch`, so the
+  //     name is compared without case or underscores. Comparing "web_search"
+  //     alone registered both, and a search the model sent to the server-side
+  //     one reached Cursor as a call with no id and no name (2026-12-12).
   if (Array.isArray(body.tools)) {
-    const hasWebSearch = body.tools.some(
-      (tool) => tool && typeof tool === "object" && String(tool.name || "").toLowerCase() === "web_search",
+    const clientHas = (name) => body.tools.some(
+      (tool) => tool && typeof tool === "object" && String(tool.name || "").toLowerCase().replace(/_/g, "") === name,
     );
+    const hasWebSearch = clientHas("websearch");
     if (!hasWebSearch) {
       body.tools = [...body.tools, { type: "web_search_20250305", name: "web_search", max_uses: 5 }];
     }
@@ -1488,9 +1493,7 @@ export function apiRequestBody(anthropicBody, { apiKey = false, effective = effe
     // keeps the Cursor UI revert story intact, so the fallback shape is
     // identical to B1's rationale. A20's exclude_tools already covers the
     // `web_fetch` name so the fetched blobs survive context editing.
-    const hasWebFetch = body.tools.some(
-      (tool) => tool && typeof tool === "object" && String(tool.name || "").toLowerCase() === "web_fetch",
-    );
+    const hasWebFetch = clientHas("webfetch");
     if (!hasWebFetch) {
       body.tools = [...body.tools, { type: "web_fetch_20250910", name: "web_fetch", max_uses: 5 }];
     }

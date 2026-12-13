@@ -180,6 +180,23 @@ impl Store {
             .expect("updated model must exist"))
     }
 
+    /// Retire a hidden row whose OpenCode key is gone: the row keeps its hash,
+    /// name and every other field (an open chat may still name it), but loses
+    /// its key so `is_retired_row` keeps it out of every failover chain. The
+    /// bridge does this in SQL; this is the same write behind one method so a
+    /// proof can drive it.
+    pub async fn retire_model_key(&self, hash: &str) -> Result<()> {
+        let mut write = self.writes.lock().await;
+        let mut transaction = write.transaction().await?;
+        sqlx::query("UPDATE model_configs SET api_key = '', updated_at_ms = ? WHERE model_hash = ?")
+            .bind(now_ms())
+            .bind(hash)
+            .execute(&mut *transaction)
+            .await?;
+        transaction.commit().await?;
+        Ok(())
+    }
+
     pub async fn delete_model(&self, hash: &str) -> Result<()> {
         let mut write = self.writes.lock().await;
         let mut transaction = write.transaction().await?;

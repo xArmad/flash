@@ -236,12 +236,17 @@ export function transcriptFor(sb, chat) {
   let turn = 0;
   return {
     file,
-    appendTurn(text, status = "success") {
+    appendTurn(text, status = "success", reason = "") {
       turn += 1;
+      const ended = { type: "turn_ended", status };
+      // Cursor records an owner Stop as `status: "error"` plus a reason such as
+      // "User aborted request". Without the reason an abort is indistinguishable
+      // from an interruption, so the fixture must be able to say which it is.
+      if (reason) ended.error = reason;
       const rows = [
         { role: "user", message: { content: [{ type: "text", text: `do step ${turn}` }] } },
         { role: "assistant", message: { content: [{ type: "text", text }] } },
-        { type: "turn_ended", status },
+        ended,
       ];
       fs.appendFileSync(file, `${rows.map((r) => JSON.stringify(r)).join("\n")}\n`, "utf8");
       return turn;

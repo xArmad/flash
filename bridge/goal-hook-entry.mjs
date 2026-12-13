@@ -105,6 +105,19 @@ async function pickGoal(ids) {
 
 let out = { followup_message: "" };
 try {
+  // Self-repair the registration BEFORE anything else. Cursor's stop response has
+  // one `followup_message` slot, so if another tool's hook is first in
+  // ~/.cursor/hooks.json our answer is discarded. Tools rewrite that file when they
+  // install, update, disable or re-enable themselves, so the position cannot be
+  // assumed - it is re-asserted on every stop, cheaply and only when it is wrong.
+  try {
+    const { ensureGoalHookFirst } = await import("./ensure-goal-hook-first.mjs");
+    const fixed = ensureGoalHookFirst({});
+    if (fixed.changed) {
+      const { recordHookInvocation } = await import("./goal.mjs");
+      recordHookInvocation("", { repairedHookOrder: true, why: "another tool moved the goal hook from first" });
+    }
+  } catch { /* a repair must never break a stop */ }
   // Delivery proof: log this invocation before anything can fail. Keys AND the
   // few values that decide behaviour are recorded, so "what does a manual stop
   // actually send?" is answered by evidence, not a guess. Transcripts and ids are
@@ -142,5 +155,16 @@ try {
 
   const picked = await pickGoal(conversationId ? [conversationId] : []);
   if (picked) out = runOnce({ conversationId: picked.id, payload });
+  // An answer that Cursor does not take is indistinguishable from no answer, and
+  // another stop hook registered before this one (Orca writes `{}`) can win the
+  // single `followup_message` slot. Record whether we produced a prompt, so a lost
+  // answer is visible in the log instead of looking like a quiet turn.
+  try {
+    const { recordHookOutcome } = await import("./goal.mjs");
+    recordHookOutcome(conversationId, {
+      answered: Boolean(out && out.followup_message),
+      chars: out && out.followup_message ? String(out.followup_message).length : 0,
+    });
+  } catch { /* a log cannot break a stop */ }
 } catch { out = { followup_message: "" }; }
 process.stdout.write(`${JSON.stringify(out)}\n`);

@@ -46,6 +46,13 @@ function arg(name, fallback = "") {
 export const EFFORTS = ["low", "high", "max"];
 /** The largest delay AbortSignal.timeout() and undici accept (2^31-1 ms). */
 const MAX_TIMER_MS = 2147483647;
+
+/**
+ * Rows that answered 402/429 recently are demoted so a row we just watched fail is
+ * not tried before a row we have not. The memory is PERSISTED (see
+ * `loadRecentQuotaFailures`): an in-process map was always empty because every judge
+ * call is a fresh node, so the dead accounts were tried first on every single attempt.
+ */
 export function judgeEffort(value) {
   const level = String(value ?? "").trim().toLowerCase();
   if (!level) return "";
@@ -214,7 +221,21 @@ export async function askDeepSeek({ prompt, model = process.env.FLASH_GOAL_DS_MO
   const { budget, row: rowCap } = judgeBudgetMs();
   const deadline = Date.now() + budget;
   const tried = [];
-  for (const [index, row] of rows.entries()) {
+  // Per-row outcome, so a caller can tell "one account is out of quota" from "the
+  // whole provider is". A live pause reported the DeepSeek PROVIDER exhausted after
+  // 43 s while two other accounts were healthy and had simply not been reached yet;
+  // the owner was told nothing could work when most of it could.
+  const outcomes = [];
+  // Order the rows so recently-exhausted accounts are tried LAST.
+  //
+  // This must survive the process boundary. Every judge call is a fresh `node`, so an
+  // in-memory Map started empty on every attempt and the four dead accounts were tried
+  // first every single time - the live log showed exactly that: "tried hJYj=402,
+  // KOzG=429, iIlY=429, Ay6O=429 of 5 accounts", with the one working account (rank 5)
+  // never reached. The memory is therefore written to a small file beside the judge
+  // config and read back on the next call.
+  const ordered = orderRowsByHealth(rows, loadRecentQuotaFailures());
+  for (const [index, row] of ordered.entries()) {
     const left = deadline - Date.now();
     if (left <= 0) break; // the whole judge is out of time; the last row owns the report
     // A fair share of what is left, so one dead row cannot spend the budget and
@@ -246,8 +267,22 @@ export async function askDeepSeek({ prompt, model = process.env.FLASH_GOAL_DS_MO
       const text = await r.text();
       if (!r.ok) {
         tried.push(`${row.label}: ${r.status}${errorText(text, secrets) ? ` ${errorText(text, secrets)}` : ""}`);
+        // Classify this row's failure so the caller can tell a single dead account
+        // from a genuinely exhausted provider.
+        outcomes.push({ tail: String(row.apiKey).slice(-4), status: r.status, quota: r.status === 402 || r.status === 429 });
+        // Remember a quota refusal across CALLS, not just within this process. Every
+        // judge call is a fresh node, so an in-memory map was always empty and the four
+        // dead accounts were tried first on every attempt - the working account at rank
+        // 5 was consistently never reached. Persisted to a tiny file beside the judge
+        // config, with a short window so a recovered account returns quickly.
+        if (r.status === 402 || r.status === 429) noteQuotaFailure(String(row.apiKey));
         // 401/403 means that key is unusable; 402/429 means it is out of quota.
         // Either way the next row may answer, so keep going.
+        //
+        // The judge uses ONLY the configured model. There is deliberately no model
+        // fallback: the owner restricted opencode to deepseek-v4.1-flash (and, while
+        // it is free, subq-savant-1.4), and switching to another model spends a
+        // budget they did not choose. A refused model is a failure to report.
         continue;
       }
       let parsed;
@@ -262,7 +297,102 @@ export async function askDeepSeek({ prompt, model = process.env.FLASH_GOAL_DS_MO
       tried.push(`${row.label}: ${safeError(error, secrets)}`);
     }
   }
-  return { ok: false, error: `no OpenCode row answered (${tried.join(", ") || "out of time"})` };
+  // Every attempted row's outcome, plus the totals the hook needs to tell
+  // "every account is out" (pause, truthfully) from "some are out and the budget
+  // ran out before the rest" (not a quota event - the judge simply ran out of time).
+  return {
+    ok: false,
+    error: `no OpenCode row answered (${tried.join(", ") || "out of time"})`,
+    outcomes,
+    rows: rows.length,
+    allQuota: rows.length > 0 && outcomes.length === rows.length && outcomes.every((o) => o.quota),
+  };
+}
+
+/**
+ * Order rows so a row with KNOWN headroom is tried first.
+ *
+ * The engine publishes per-route meters, but a meter carries only a ROUTE HASH
+ * and a row carries only an account key - there is no shared identifier, so a
+ * row cannot be matched to its meter. Reordering on the dead-route COUNT would
+ * rotate rows blindly, which is a guess, and a guess here can put a working
+ * account behind a dead one.
+ *
+ * What we CAN do without a guess: learn from this process's own recent calls.
+ * A row that just answered 402/429 is demoted behind every row that has not
+ * failed recently. That is evidence we produced ourselves, not a cross-
+ * reference we invented. Within a tier the configured order is kept.
+ *
+ * `recentQuota` maps apiKey -> timestamp of the last quota failure. Process
+ * local and best-effort: an empty map is exactly the configured order.
+ */
+/**
+ * Where the "recently out of quota" memory lives.
+ *
+ * It MUST be the same directory the goal records use, or the memory is written
+ * somewhere the judge never reads. Live failure: it resolved to `~/.flash` while the
+ * state lived in `bridge/state`, so the ordering it recorded was never consulted.
+ */
+function quotaMemoryPath() {
+  const goalDir = process.env.FLASH_GOAL_DIR || path.join(path.dirname(fileURLToPath(import.meta.url)), "state", "goals");
+  return path.join(path.dirname(goalDir), "goal-quota-memory.json");
+}
+
+/**
+ * How long a quota refusal keeps an account demoted. Long enough to survive the gap
+ * between turns (a real chat resumed 15 minutes after its accounts failed and the
+ * 10-minute window had already expired, so the dead accounts led the queue again).
+ * Still short enough that a top-up or a reset puts the account straight back.
+ */
+const QUOTA_MEMORY_MS = 60 * 60 * 1000;
+
+/** The remembered failures, apiKey -> timestamp. Never throws. */
+export function loadRecentQuotaFailures() {
+  const map = new Map();
+  try {
+    const raw = JSON.parse(fs.readFileSync(quotaMemoryPath(), "utf8"));
+    const stale = Date.now() - QUOTA_MEMORY_MS;
+    for (const [key, at] of Object.entries(raw || {})) {
+      const n = Number(at);
+      if (Number.isFinite(n) && n > stale) map.set(key, n);
+    }
+  } catch { /* no memory yet, or unreadable: the configured order is correct */ }
+  return map;
+}
+
+/** Remember one account's quota refusal, across processes. Best-effort by design. */
+export function noteQuotaFailure(apiKey) {
+  if (!apiKey) return;
+  try {
+    const file = quotaMemoryPath();
+    const now = Date.now();
+    const stale = now - QUOTA_MEMORY_MS;
+    let current = {};
+    try { current = JSON.parse(fs.readFileSync(file, "utf8")) || {}; } catch { /* start fresh */ }
+    const next = {};
+    // Drop entries outside the window so the file cannot grow and a recovered account
+    // stops being demoted.
+    for (const [key, at] of Object.entries(current)) {
+      const n = Number(at);
+      if (Number.isFinite(n) && n > stale) next[key] = n;
+    }
+    next[String(apiKey)] = now;
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(next), "utf8");
+  } catch { /* a memory that cannot be written must not break a judge call */ }
+}
+
+function orderRowsByHealth(rows, recentQuota = null) {
+  if (!recentQuota || recentQuota.size === 0) return rows;
+  const stale = Date.now() - QUOTA_MEMORY_MS;
+  const hot = (row) => {
+    const at = recentQuota.get(String(row.apiKey));
+    return typeof at === "number" && at > stale;
+  };
+  // Accounts we have never seen fail go FIRST, in their configured order; accounts we
+  // just watched fail go last. That is the whole rule, and it is what stops the four
+  // dead accounts from being tried ahead of the one with headroom on every call.
+  return [...rows.filter((r) => !hot(r)), ...rows.filter((r) => hot(r))];
 }
 
 /** A provider's own error sentence, when it sent one, with keys removed. */
@@ -474,7 +604,23 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToP
       effort: arg("--effort", ""),
     })
     : await ask({ prompt, model: arg("--model", DEFAULT_MODEL), url: arg("--url", "") });
-  if (!result.ok) { process.stderr.write(`goal-ask: ${result.error}\n`); process.exit(2); }
+  if (!result.ok) {
+    // Carry the structured verdict about WHY it failed across the process boundary.
+    // The hook cannot inspect our objects, so it needs a machine-readable line: a
+    // thrown error whose message merely mentions a 402 cannot distinguish "one
+    // account is out" from "every account is out", and that distinction is what
+    // decides whether a goal is paused as quota-exhausted or simply retried.
+    try {
+      process.stderr.write(`goal-ask verdict: ${JSON.stringify({
+        ok: false,
+        allQuota: result.allQuota === true,
+        rows: Number(result.rows) || 0,
+        outcomes: Array.isArray(result.outcomes) ? result.outcomes : [],
+      })}\n`);
+    } catch { /* optional */ }
+    process.stderr.write(`goal-ask: ${result.error}\n`);
+    process.exit(2);
+  }
   try { process.stderr.write(`goal-ask usage: ${JSON.stringify({ tokens: result.tokens || 0 })}\n`); } catch { /* optional */ }
   process.stdout.write(`${result.answer}\n`);
 }

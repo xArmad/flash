@@ -208,7 +208,7 @@ function armed(name) {
 await cell("X1 a manual stop pauses the goal, and a resume drives it again", async () => {
   const a = armed("x1aa");
   const before = injections(a.sb, a.chat);
-  const res = await deliver(stopPayload({ chat: a.chat, generation: "gen-x1-1", status: "aborted", roots: [WS], transcript: a.tx.file }), { env: a.sb.env, judge: a.judge });
+  const res = await deliver(stopPayload({ chat: a.chat, generation: "gen-x1-1", status: "error", extra: { error: "User aborted request" }, roots: [WS], transcript: a.tx.file }), { env: a.sb.env, judge: a.judge });
   assert.equal(res.code, 0, res.stderr);
   assert.equal(res.json?.followup_message, "", "it prompted after a manual stop");
   let goal = g.readGoal(a.chat);
@@ -235,7 +235,7 @@ await cell("X1b a stop recorded in the transcript pauses the goal and is never j
   // stay quiet, so the goal pauses and only an explicit resume revives it.
   const a = armed("x1bb");
   const before = injections(a.sb, a.chat);
-  a.tx.appendTurn("Half an answer, then the owner stopped.", "aborted");
+  a.tx.appendTurn("Half an answer, then the owner stopped.", "error", "User aborted request");
   const res = await deliver(stopPayload({ chat: a.chat, generation: "gen-x1b-1", roots: [WS], transcript: a.tx.file }), { env: a.sb.env, judge: a.judge });
   assert.equal(res.json?.followup_message, "", "it prompted after a stop in the transcript");
   const goal = g.readGoal(a.chat);
@@ -525,7 +525,7 @@ await cell(`S1 a ${TURNS}-turn soak: bounded, valid, terminal exactly once`, asy
       }
       if (step.kind === "stop") {
         // The owner presses STOP: the transcript records `turn_ended: aborted`.
-        tx.appendTurn("Half an answer, then the owner stopped.", "aborted");
+        tx.appendTurn("Half an answer, then the owner stopped.", "error", "User aborted request");
         const out = h.runOnce({
           conversationId: SOAK_CHAT,
           payload: { status: "success", transcript_path: tx.file, loop_count: n % 25 },

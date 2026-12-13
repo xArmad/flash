@@ -1,5 +1,224 @@
 # Changes
 
+## 2026-12-12 - 237: a nameless tool call no longer kills a chat; DeepSeek never falls back to a row without a key
+
+**The owner's report.** Claude and DeepSeek chats both ended in "The server
+failed 4 times". Two separate faults.
+
+**Claude: one bad round in the stored history.** `claude-desktop.mjs` adds
+Anthropic's server-side `web_search` / `web_fetch` when the client has none, but
+compared the name with `web_search` only. Cursor's tools are `WebSearch` /
+`WebFetch`, so both were offered. When Claude picked the server one, the engine
+skipped the `server_tool_use` start and still forwarded its arguments, so Cursor
+got calls with no id and no name, stored one result for four of them, and
+Anthropic refused every later turn: `tool_use` ids without `tool_result` (24
+refusals in one chat).
+
+- `claude-desktop.mjs`: the client's tool is matched without case or underscores.
+- `provider/anthropic.rs`: arguments are forwarded only for a started client call.
+- `inference.rs` `repair_tool_rounds` (every provider): a nameless call is
+  dropped with its result, and a named call with no recorded result is answered
+  as interrupted. This is what brings an already broken chat back.
+
+**DeepSeek: out of quota, then sent to dead rows.** All five Go accounts were at
+their limit and the direct account had no balance, which is real and ends at the
+named resets. The engine then called a signed-out row through `model_fallbacks`
+and diverted to Hy4, which 235 retired without repointing `model_rescues`. Both
+have an empty key, so both answered 401. Override hops and rescues now skip a row
+without a key, and the live `model_rescues` names the SubQ Savant 1.4 Free row
+(checked against the gateway: 200).
+
+**Proof.** Four new engine tests, red on the old code: nameless calls, unanswered
+call, server-side search over a real socket, row without a key. Engine lib suite
+green (two of its tests wait out the real 15-minute hold). `_proof_b1_web_search`
+8/8 with the new Cursor-spelling case; offline proofs 134/135:
+`_proof_api_body_depth` never exits, and does the same on the parent commit.
+
+## 2026-12-08 - 236: one picker row per model; extra accounts are hidden carriers
+
+**The owner's complaint.** "they shouldnt exist bro, we have automatic routing
+between accounts, is it going to add an account specific model for every account
+we add? i dont want that shit." He was looking at three rows reading
+`DeepSeek V4.1 Flash 1017 (Go 2|3|4)` beside the real one, and he was right: the
+picker was growing one entry per saved OpenCode key.
+
+**Why the extra rows were never needed for routing.** Read from the engine, not
+assumed: `resolve_chain` builds the failover chain from `store.models()`, which
+returns every row **including hidden ones**; `store.model(&hash)` has no hidden
+filter either. Only the picker and the Task menu read `visible_models()`. So a
+hidden row still serves its account, still joins failover, and still resolves for
+an open chat that names it; it just does not clutter the list.
+
+**What changed.** `desiredGoRows` now emits **one visible row per model** (the
+first account by saved rank) and a **hidden carrier** for every other account,
+all with the same name. No `(Go N)` suffix remains. The reconciler applies the
+wanted `hidden` flag on insert and update, so adding an account adds a carrier
+and never a picker entry.
+
+**A defect this uncovered, and the fix.** A carrier whose key was later removed
+stayed hidden but **still occupied a failover slot**: `resolve_chain` has no key
+check, so the engine would spend a hop on a row that can only answer "no key".
+The bridge now blanks the key of any row it does not want (forgotten, signed out,
+or surplus). The engine's `resolve_chain` skips a row with an empty key
+(`is_retired_row`) while `store.model` still resolves it, so a chat already
+naming that row keeps its row. Re-adding the key reuses the row rather than
+inserting a duplicate.
+
+**Proof.** Engine: new `hidden_carrier_rows_still_serve_and_still_fail_over` —
+a hidden carrier **is** in the chain, the picker shows exactly one row, a chat
+naming a hidden row still resolves it, and a retired (empty-key) row is
+resolvable but **not** in the chain. `cargo test -p cursor-server --lib
+api::cursor::inference` **90/90**. Bridge: `_proof_go_naming` **8/8** (new C7: at
+1, 2, 3, 4, 6 and 10 accounts the picker still shows one Flash row; dropping back
+retires the surplus) and `_proof_new_machine` **6/6** (N1 one visible row per
+model, not per key; N2 a removed key hides and blanks its row and re-adding
+reuses it). `_proof_s232_subq_free_row` **10/10** untouched.
+`_check_undefined_names` 0 problems. Dry run against a copy of the live store:
+**hide 3, rename 3, add 0**, leaving exactly one Flash row and the SubQ row.
+
+**Not mine, and left alone.** `_proof_goal_chaos` reports 29/33 (X1, X1b, S1,
+R1). Those live in `goal.mjs` / `goal-hook.mjs`, which another chat is editing in
+this working tree right now. Proven unrelated: stashing those three files gives
+the same 29/33.
+
+## 2026-12-08 - 235: SubQ Savant 1.4 Free, with its real levels and window; Hy4 retired
+
+**The owner's ask.** "OpenCode has a model called Subq-savant1.4 and it's free
+right now, add it to my models." Then, on effort and context: "never fake
+context window or effort level, give me the exact settings that the model
+offers and show that/wire that." And later: "hy4 is not free anymore so don't
+compare to it at all and you can even remove it from our models list."
+
+**What OpenCode publishes** (`GET https://opencode.ai/inference/v1/models`,
+read 2026-12-08): `subq-savant-1.4-free`, reasoning efforts `low | high | max`
+with **high** as its default, `temperature: false`, `limit.context =
+limit.output = 4,194,304`, tools on, input text + PNG/JPEG/WebP + PDF.
+
+**Measured against the Go gateway** with the saved rank-1 key (never printed):
+
+| request | result |
+|---|---|
+| `reasoning_effort: low` / `high` / `max` | 200 |
+| `reasoning_effort: none` | **400** "Thinking cannot be disabled for this model" |
+| `reasoning_effort: off` | **400** invalid value |
+| `top_k` | **400** |
+| streamed text, streamed tool call | 200, real `tool_calls` delta |
+| no `max_completion_tokens` | 200 (the provider's own limit applies) |
+| ~888,990-token prompt, `max_completion_tokens: 4194304` | 200 |
+| ~2,666,770- and ~3,911,220-token prompts, small output | 200 |
+
+Every saved Go key answers the free id **200** on the Go gateway; the plain
+`/inference/openai/v1` endpoint answers **429 FreeUsageLimitError**, so the row
+uses the Go gateway.
+
+**Why there is no Off level and no output cap.** The picker offers exactly
+`Low / High / Max` and starts at **High**, the card's own default: Off and none
+are refused, so offering them would be fake levels. The window offered is the
+real **4,194,304**; the output limit is left unset because the engine budgets
+history as `window - window/10 - output` (`context_budget`), so storing
+4,194,304 as the cap on a 4,194,304 window would leave a 1-token budget. With no
+cap, the provider's own published 4,194,304 output limit applies, and the
+measurements above show input and output are not a shared budget.
+
+**Wiring.** `cursor-byok/server/src/model/tuning.rs` pins
+`SUBQ_MODEL_ID` / `SUBQ_CONTEXT_TOKENS` / `SUBQ_EFFORTS` / default `high` and
+the tooltips (the picker and the native Task menu read this one source, so the
+Task slugs are `<hash>-4194304-low|high|max` with no `-off`).
+`bridge/go-model-rows.mjs` `FREE_ROWS` carries the same levels, window and "no
+temperature"; the running provider-host's once-a-minute sync already keeps the
+row (`58138a85dda2378e`, visible, sort 16, OpenCode group). Hy4's tuning block
+and every Hy4 fixture in the engine are gone, and its live row
+`daf07bee4fcc6c4b` is hidden (`hidden=1`, not deleted, so an open chat naming
+it can finish). The picker shows a new model list on the next Cursor window
+reload.
+
+**Proof.** `bridge/_proof_s232_subq_free_row.mjs` **10/10** (drives the real
+insert/update SQL in a temp DB; pins the bridge table to `tuning.rs`; asserts
+no Hy4 reference remains in either module) and is **red on the parent commit**
+(no free row exists there). Engine: `cargo test -p cursor-server --lib subq`
+**4/4** (`subq_offers_only_the_levels_its_card_publishes`,
+`subq_picker_offers_exactly_the_levels_and_window_its_card_publishes`,
+`subq_task_slug_names_the_context_its_catalogue_variant_has`,
+`subq_task_slugs_offer_only_its_real_efforts`). Full engine lib suite **505
+passed, 1 failed**: `blame_runs_git_and_returns_that_text`, which needs git
+blame to work on an uncommitted `local.rs`; proved unrelated by appending one
+uncommitted line to that untouched file (still fails, file then restored to its
+exact hash). `_proof_run_proofs --offline` **115/115**; `_check_undefined_names`
+0 problems; `_reload_slot_now --preflight-only` exit 0.
+
+**Not done here, on purpose.** This chat is served by the local engine
+(`:55613`, pid 38736) and was mid-turn (`provider_calls_in_flight: 6`), so no
+engine swap or host reload was launched from it; another agent was editing these
+same files concurrently, so no commit was made from this chat either.
+
+## 2026-12-08 - 234: model names come from the provider; Pro is not offered, by measurement
+
+**The owner's rule.** "Update the naming and never make any models naming or
+stuff like that stale." The picker row for the Go model carried a hand-typed
+name (`DeepSeek V4.1 Flash`), and the Task menu carried a second copy of it.
+Both drift the moment the provider renames anything, which is exactly what the
+opencode.ai comparison pages showed: the plan already publishes
+`deepseek-v4.1-flash` as **"DeepSeek V4.1 Flash 1017"**.
+
+**New module, one source.** `bridge/go-catalog.mjs` reads
+`GET /go/openai/v1/models` with a saved key (a free GET, never printed) and
+returns the provider's own `name`, `limit`, `cost`, `efforts` and `release`
+per id, cached 6 h. `nameFromId()` derives a readable name from the id, so the
+fallback is a function of the id and cannot go stale either. `go-model-rows.mjs`
+now takes the row's `display_name`, `tooltip_data` and context from that
+catalogue; `claude-models.mjs` takes `GO_DISPLAY_NAME` from `nameFromId`, and
+`taskModelMenu` prefers the picker row's own label (`snapshot.labels`) so the
+menu and the picker cannot disagree.
+
+**A rename updates in place.** A row is matched by `(model_id, api_key)`, not
+by `model_hash`, because `configuration.rs model_hash` covers the display name:
+a rename would otherwise be a new row. Now the name, tooltip and limits change
+on the existing row and its **hash does not change**, so a chat already naming
+that row keeps resolving it. A sync that cannot read the catalogue renames
+nothing (it would otherwise flip a good name back to the guess and churn on the
+next good read).
+
+**Pro is deliberately absent.** The owner, 2026-12-08: "You better not add the
+pro model ... pro is on 0813 and 1017 is better according to comparisons and
+rankings." Verified:
+
+| | `deepseek-flash` | `deepseek-v4-pro` |
+|---|---|---|
+| checkpoint (DeepSeek's own pricing table) | **V4.1-Flash-1017** | **V4-Pro-0813** |
+| Artificial Analysis Intelligence Index (max) | **32** | 23 |
+| Terminal-Bench 4.1 | **38.5%** | 6.7% |
+| DeepSWE v1.1 | **77.0** | 62.7 |
+| input / output per 1M | **$0.15 / $0.60** | $0.66 / $1.98 |
+
+Flash leads 21 of 25 counted shared benchmarks. Pro wins only narrow knowledge
+probes (CritPt v2 hard, SimpleQA Verified, Tax Agent Bench). The one live
+measurement that could be misread the other way — Pro charged 24x the plan's
+allowance and reasoned ~150x longer on an identical prompt — is Pro being slow
+and expensive. `GO_MODELS` holds Flash alone and the comment there carries
+these facts so the next agent cannot re-add Pro on a hunch about the name.
+
+**Bug found and fixed while proving it.** The live store holds three keys with
+one visible row and one *hidden twin* for the same model. Matching by
+`(model_id, api_key)` built its map with `new Map(...)`, which kept the **last**
+row — the hidden twin — so the sync would have hidden the row a chat is using
+and shown the twin instead: same model, different hash, a silent change
+mid-chat. It now keeps the **visible** row (and updates it in place). Caught by
+a dry run against a copy of the live store, then pinned by proof C4b and
+red-green verified: breaking the preference makes C4b fail.
+
+**Proof.** `node bridge/_proof_go_naming.mjs` - **7/7** (C1 catalogue name wins
+and the derived name tracks the id; C2 a rename lands in place with the hash
+unchanged; C3 no catalogue renames nothing; C4/C4b a served model is never
+removed and a hidden twin never wins; C5 Pro absent with the evidence in the
+comment; C6 the Task menu label comes from the row). C4b is **red** on the
+pre-fix code and green after. `_proof_new_machine` **6/6** (N1 now scopes its
+count to Flash rows, since #232's free row is a legitimate second row).
+`_proof_s232_subq_free_row` **10/10** (the other chat's proof, unchanged and
+still green). `_run_proofs.mjs --offline` **115/115**; `_check_undefined_names`
+0 problems. A dry run against a copy of the live store adds only SubQ's free
+row (#232), renames the four Flash rows to "DeepSeek V4.1 Flash 1017", hides
+nothing, and produces no Pro row. **Live store not touched.**
+
 ## 2026-12-08 - 233: every goal-ask export and every goal-judge command form proven (Round 3)
 
 `goal-ask.mjs` had 15 exports and only two were exercised, and only through the

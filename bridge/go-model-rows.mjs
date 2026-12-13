@@ -1,35 +1,141 @@
 /**
- * The engine's DeepSeek picker rows, derived from the saved OpenCode keys.
+ * The engine's OpenCode picker rows, derived from the saved OpenCode keys and
+ * named from the provider's own catalogue.
  *
  * Owner 2026-11-29: on a new laptop four OpenCode keys were added and "the
  * opencode deepseek model was never added at all". Nothing in Flash wrote a
  * picker row; the rows on the first machine had been inserted by hand long
  * ago. Now the saved keys are the one source: every enabled key becomes one
- * row (model `deepseek-v4.1-flash` on OpenCode Go, the key in the row), in
- * rank order, and the first is the plain "DeepSeek V4.1 Flash" row the
- * picker shows. The engine already treats every opencode.ai row with the
- * same model id as one family and fails over across them by headroom
- * (inference.rs resolve_chain / same_go_family), so this is all it needs.
+ * row per served model, on OpenCode Go, in rank order.
  *
- * A row whose key was forgotten or disabled is hidden (hidden=1), not
- * deleted, so an open chat that names it can finish. A row is matched to its
- * account by the engine's own model hash (configuration.rs model_hash), which
- * covers url, model, key, display name and endpoint: re-running with nothing
- * changed writes nothing.
+ * Owner 2026-12-08: "update the naming and never make any models naming or
+ * stuff like that stale". A row's display name, tooltip and context now come
+ * from the provider's `/models` list (go-catalog.mjs), so a provider rename
+ * lands here instead of in a hand-typed string. Only when the catalogue is
+ * unreachable does a name get derived from the id, which cannot go stale
+ * because it is a function of the id.
+ *
+ * The engine treats every opencode.ai row with the same model id as one
+ * family and fails over inside that family by headroom (inference.rs
+ * resolve_chain / same_go_family). Two model ids are two families, so one Go
+ * model is never served by another; adding a second model would be a separate
+ * family, never a replacement for Flash.
+ *
+ * A row is matched by (model_id, api_key), NOT by its hash, for two reasons.
+ * configuration.rs model_hash covers the display name, so a rename would
+ * otherwise be a new row; and this store already holds rows whose hash was
+ * not produced here. Matching by model and key means a rename updates the
+ * name in place, the hash never changes, and an open chat that names the row
+ * keeps working. A row whose key was forgotten or disabled is hidden, never
+ * deleted.
  */
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { GO_BASE_URL, GO_ENDPOINT, goCatalog, goLabel, nameFromId } from "./go-catalog.mjs";
 
-export const GO_BASE_URL = "https://opencode.ai/inference/go/openai/v1";
-export const GO_ENDPOINT = "/v1/chat/completions";
+export { GO_BASE_URL, GO_ENDPOINT };
 export const GO_MODEL_ID = "deepseek-v4.1-flash";
-export const GO_DISPLAY = "DeepSeek V4.1 Flash";
+/**
+ * The name the row carries when the catalogue cannot be read. Derived from the
+ * id, so it tracks the id every time; the catalogue's own name wins when it is
+ * available (`deepseek-v4.1-flash` is published as "DeepSeek V4.1 Flash 1017").
+ */
+export const GO_DISPLAY = nameFromId(GO_MODEL_ID);
 export const GO_GROUP = "OpenCode";
-const GO_TOOLTIP = "DeepSeek V4.1 Flash on OpenCode Go · thinking off";
+/**
+ * The one model id the Task tool advertises as its cheap child. An id, never a
+ * name: the name is looked up, so a rename cannot make the menu lie.
+ */
+export const GO_TASK_MODEL = GO_MODEL_ID;
+
+/**
+ * The models that get a picker row: one per saved key for each entry, in tier
+ * order. Stable ids only; the label is looked up in the catalogue.
+ *
+ * Flash is the only paid model offered, and that is a measured decision, not a
+ * default. Owner, 2026-12-08: "You better not add the pro model ... pro is on
+ * 0813 and 1017 is better according to comparisons and rankings." Verified
+ * against DeepSeek's own model table: `deepseek-flash` is
+ * DeepSeek-V4.1-Flash-1017, `deepseek-v4-pro` is DeepSeek-V4-Pro-0813, so the
+ * "bigger" model is two months older. And the head-to-head puts Flash ahead:
+ * Artificial Analysis Intelligence Index 32 (max) vs 23, Terminal-Bench 4.1
+ * 38.5% vs 6.7%, DeepSWE 77.0 vs 62.7, and Flash costs 5.7x less per output
+ * token. Pro wins only narrow knowledge probes (CritPt v2 hard, SimpleQA
+ * Verified, Tax Agent Bench).
+ *
+ * The one live measurement that pointed the other way also pointed at cost:
+ * on an identical prompt Pro charged 24x the plan's allowance and reasoned
+ * ~150x longer. That is Pro being slow and expensive, not better.
+ *
+ * Do not add a model here because its name sounds larger. Add it when the
+ * provider's current checkpoint is newer AND the published comparison says it
+ * wins, and record both facts in this comment.
+ */
+export const GO_MODELS = [
+  { id: GO_MODEL_ID, tier: 0 },
+];
+
+/**
+ * What a paid Go row reserves for output. Not the catalogue's published limit:
+ * the engine's history budget is `window - window/10 - output`, so storing
+ * 384,000 against a 1M window would take 318K tokens of history away. The live
+ * primary row has always reserved 65,536 and that is what this keeps.
+ */
+const GO_MAX_OUT = 65_536;
 const GO_CONTEXT = 1_000_000;
-const GO_MAX_OUT = 384_000;
+
+/**
+ * The one place a row's tooltip is worded. It takes the catalogue's own name
+ * and its own facts, so a tooltip cannot claim something the provider stopped
+ * offering. "text only" is stated only for a model whose card omits image
+ * input, which is the difference a chat notices first.
+ */
+export function goTooltip(label, entry = null) {
+  if (!entry) return `${label} on OpenCode Go`;
+  const textOnly = entry.input?.length && !entry.input.some((m) => /^image\//.test(m)) ? " · text only" : "";
+  const efforts = entry.efforts?.length ? ` · effort ${entry.efforts.join("|")}` : "";
+  const released = entry.release ? ` · ${entry.release} checkpoint` : "";
+  return `${label} on OpenCode Go${textOnly}${efforts}${released}`;
+}
+
+/**
+ * Free OpenCode models this bridge keeps in the picker beside DeepSeek. The
+ * display name is no longer typed here: it is looked up in the provider's
+ * catalogue at reconcile time, so a provider rename lands in the picker. What
+ * stays in the table is what the catalogue cannot express: the effort levels
+ * its card publishes, that it cannot disable thinking, and the row order.
+ *
+ * `outputTokens: null` means the row sends no output cap, which is the only
+ * way to offer a model whose published output limit equals its input window:
+ * the engine's budget is `window - window/10 - output`, so storing 4,194,304
+ * as the cap would leave a 1-token history budget. Measured against the Go
+ * gateway on 2026-12-08: a 3.9M-token prompt plus 1,024 output tokens was
+ * accepted in one request, so the two limits are not a shared budget; text and
+ * tool calls stream with no cap at all.
+ *
+ * The row is keyed to one account and matched by (model_id, key), never by a
+ * recomputed hash: an existing row for the same model and key is reused
+ * whatever its hash, and one key gets one row. `efforts`, `defaultEffort`,
+ * `temperature` and both token limits are what the engine's `tuning.rs` pins
+ * for this model; a proof keeps the two copies equal.
+ */
+export const FREE_ROWS = [
+  {
+    modelId: "subq-savant-1.4-free",
+    // The catalogue's own name for the id; the tooltip is completed from it.
+    display: nameFromId("subq-savant-1.4-free"),
+    tooltipSuffix:
+      "4.2M in / 4.2M out · Low/High/Max (default High) · no Off · images + PDF · free for a limited time, own daily request limit; requests are retained for misuse review",
+    contextTokens: 4_194_304,
+    outputTokens: null,
+    efforts: ["low", "high", "max"],
+    defaultEffort: "high",
+    temperature: false,
+    order: 16,
+  },
+];
 
 export const ENGINE_DB = process.env.FLASH_BYOK_DB || path.join(os.homedir(), ".cursor-byok-v3", "cursor-byok.db");
 
@@ -43,72 +149,277 @@ export function requestUrl(baseUrl = GO_BASE_URL, endpoint = GO_ENDPOINT) {
 }
 
 /** configuration.rs model_hash for an OpenAI row: sha256 of url/model/key/name/endpoint, first 8 bytes. */
-export function goRowHash(key, displayName) {
-  const parts = [requestUrl(), GO_MODEL_ID, key, displayName, GO_ENDPOINT];
+export function goRowHash(key, displayName, modelId = GO_MODEL_ID) {
+  return rowHash(modelId, key, displayName);
+}
+
+/** The same hash for any model id: what a new row for it is keyed by. */
+export function rowHash(modelId, key, displayName) {
+  const parts = [requestUrl(), modelId, key, displayName, GO_ENDPOINT];
   return createHash("sha256").update(parts.join("\n")).digest().subarray(0, 8).toString("hex");
 }
 
-/** The rows the saved keys call for, in order. Pure. */
-export function desiredGoRows(keys) {
+/** The row a new free model gets: its own model id, display name and hash. */
+export function freeRowHash(modelId, key, displayName) {
+  return rowHash(modelId, key, displayName);
+}
+
+/**
+ * True when `id` is a model this bridge owns and hides itself when the key
+ * goes away. The free rows have their own lifecycle and are left alone.
+ */
+export function isBridgeModelId(id, models = GO_MODELS) {
+  return models.some((m) => m.id === id);
+}
+
+/**
+ * Every row the saved keys call for, in picker order.
+ *
+ * ONE visible row per model, however many accounts are saved. The owner,
+ * 2026-12-08: "they shouldnt exist bro, we have automatic routing between
+ * accounts, is it going to add an account specific model for every account we
+ * add? i dont want that shit." He is right, and the extra rows were never
+ * needed for routing:
+ *
+ *   - `resolve_chain` (inference.rs) builds the failover chain from
+ *     `store.models()`, which returns EVERY row, hidden included. A hidden row
+ *     still serves its account and still takes part in failover.
+ *   - `store.model(&hash)` has no hidden filter, so a chat that already names
+ *     any row keeps resolving it.
+ *   - Only the picker and the Task menu read `visible_models()`, so hiding a
+ *     row removes it from the list the owner sees and changes nothing else.
+ *
+ * So the first account (by saved rank) owns the one visible row, and every
+ * other account gets a hidden row with the SAME name. A chat picked from the
+ * one visible row fails over across all of them by headroom, and the picker
+ * shows one entry per model no matter how many accounts are added later. No
+ * "(Go N)" suffix exists any more: there is nothing to disambiguate.
+ */
+export function desiredGoRows(keys, { catalog = null, models = GO_MODELS } = {}) {
   const live = (keys || []).filter((k) => k && k.enabled !== false && !k.signedOut && String(k.key || "").length >= 8);
-  return live.map((k, index) => {
-    const displayName = index === 0 ? GO_DISPLAY : `${GO_DISPLAY} (Go ${index + 1})`;
-    return { hash: goRowHash(k.key, displayName), displayName, key: k.key, accountId: k.id, order: index === 0 ? 0 : 100 + index };
+  const rows = [];
+  const ordered = [...models].sort((a, b) => a.tier - b.tier);
+  for (const model of ordered) {
+    if (catalog && catalog.ok && !catalog.models.has(model.id)) continue; // the plan dropped it
+    const entry = catalog?.models?.get?.(model.id) || null;
+    const label = goLabel(model.id, catalog);
+    live.forEach((k, index) => {
+      const visible = index === 0;
+      rows.push({
+        hash: goRowHash(k.key, label, model.id),
+        displayName: label,
+        key: k.key,
+        modelId: model.id,
+        // The first account's row is the model the owner picks; the rest are
+        // failover carriers that are never listed. They sort far below every
+        // visible row so they can never lead the chain order.
+        hidden: !visible,
+        group: model.tier === 0 ? GO_GROUP : `${GO_GROUP} · ${label}`,
+        tooltip: goTooltip(label, entry),
+        context: GO_CONTEXT,
+        output: GO_MAX_OUT,
+        order: visible ? model.tier : 1000 + model.tier + index,
+      });
+    });
+  }
+  return rows;
+}
+
+/**
+ * One row per free model, on the first enabled key: the provider serves a free
+ * model on the subscription key itself, and one key is enough for it. The
+ * engine treats every OpenCode row with the same model id as one family, so a
+ * second account's copy would be a duplicate the picker does not need.
+ *
+ * The name comes from the catalogue, so a provider rename reaches the picker
+ * here too; a `-free` id is its own catalogue entry, and a name derived from
+ * the id is the fallback.
+ */
+export function freeRowsForKeys(keys, { catalog = null } = {}) {
+  const live = (keys || []).filter((k) => k && k.enabled !== false && !k.signedOut && String(k.key || "").length >= 8);
+  if (!live.length) return [];
+  return FREE_ROWS.map((row) => {
+    const display = goLabel(row.modelId, catalog);
+    return {
+      ...row,
+      display,
+      tooltip: `${display} on OpenCode Go · ${row.tooltipSuffix}`,
+      key: live[0].key,
+      accountId: live[0].id,
+    };
   });
 }
 
 /**
- * Make the engine's OpenCode DeepSeek rows equal `keys`. `db` is an open
- * node:sqlite DatabaseSync (read-write). Returns {added, shown, hidden, kept}.
+ * Make the engine's OpenCode rows equal the saved keys: the per-key paid rows
+ * plus one row per free model, on the first enabled key. `db` is an open
+ * node:sqlite DatabaseSync (read-write).
+ *
+ * Paid rows are matched by (model_id, api_key), so the three things that can
+ * change without the row changing — a provider rename, a new tooltip, a new
+ * context limit — update the existing row in place and its hash stays put. The
+ * live store also holds rows whose hash was not produced by `goRowHash`;
+ * matching by model and key reuses them instead of creating duplicates.
+ *
+ * Returns {added, shown, hidden, renamed, kept}.
  */
-export function reconcileGoRows(db, keys, { now = Date.now() } = {}) {
-  const want = desiredGoRows(keys);
-  const wantHashes = new Set(want.map((r) => r.hash));
-  const existing = db.prepare("select model_hash, hidden, sort_order from model_configs where model_id = ? and base_url like '%opencode.ai%'").all(GO_MODEL_ID);
-  const byHash = new Map(existing.map((r) => [r.model_hash, r]));
+export function reconcileGoRows(db, keys, { now = Date.now(), catalog = null, models = GO_MODELS } = {}) {
+  const want = desiredGoRows(keys, { catalog, models });
+  const existing = db
+    .prepare("select model_hash, model_id, api_key, hidden, sort_order, display_name, tooltip_data, context_window_tokens, max_completion_tokens, group_name from model_configs where base_url like '%opencode.ai%' order by hidden, sort_order")
+    .all();
+  // A key can have two rows for one model: the live store holds a hidden twin
+  // left by an earlier naming scheme. `order by hidden` puts visible rows first
+  // and the Map keeps the last one it sees, so the VISIBLE row must win. If the
+  // hidden twin won instead, the sync would hide the row an open chat is using
+  // and show the twin: same model, different hash, a visible change to the
+  // owner's chat for no reason.
+  const byModelKey = new Map();
+  for (const row of existing) {
+    const key = `${row.model_id}\0${row.api_key}`;
+    const seen = byModelKey.get(key);
+    if (!seen || (seen.hidden && !row.hidden)) byModelKey.set(key, row);
+  }
+  // A retired row (key blanked) is not reachable by its old key any more, so a
+  // key that comes back would otherwise insert a second row for the same
+  // account. Keep the blank rows too, under their id, and reuse one when the
+  // key returns.
+  const retiredByModelKey = new Map();
+  for (const row of existing) {
+    if (String(row.api_key || "").length === 0) retiredByModelKey.set(row.model_id, (retiredByModelKey.get(row.model_id) || []).concat(row));
+  }
   const insert = db.prepare(`insert into model_configs (
     model_hash, sort_order, display_name, model_type, base_url, use_full_url, api_key, tooltip_data,
     model_id, reasoning_effort, openai_endpoint, openai_extra_params_enabled, openai_extra_params_json,
     custom_headers_enabled, custom_headers_json, anthropic_extra_params_enabled, anthropic_extra_params_json,
     context_window_tokens, max_completion_tokens, anthropic_max_tokens, anthropic_thinking_effort,
     thinking_budget_tokens, created_at_ms, updated_at_ms, group_name, hidden
-  ) values (?, ?, ?, 'openai', ?, 0, ?, ?, ?, null, ?, 0, '{}', 0, '{}', 0, '{}', ?, ?, null, null, null, ?, ?, ?, 0)`);
-  const show = db.prepare("update model_configs set hidden = 0, sort_order = ?, updated_at_ms = ? where model_hash = ?");
+  ) values (?, ?, ?, 'openai', ?, 0, ?, ?, ?, null, ?, 0, '{}', 0, '{}', 0, '{}', ?, ?, null, null, null, ?, ?, ?, ?)`);
+  // Sets visibility, order and the catalogue fields in one statement, so a
+  // row that becomes a failover carrier (or the first account's visible row)
+  // transitions without ever being deleted or given a new hash.
+  const settle = db.prepare(`update model_configs set hidden = ?, sort_order = ?, display_name = ?, tooltip_data = ?,
+    context_window_tokens = ?, max_completion_tokens = ?, group_name = ?, updated_at_ms = ? where model_hash = ?`);
   const hide = db.prepare("update model_configs set hidden = 1, updated_at_ms = ? where model_hash = ?");
-  const out = { added: [], shown: [], hidden: [], kept: [] };
+  // A retired row keeps its hash and fields but loses its key, so the engine
+  // never spends a fallback slot on an account that can no longer answer.
+  const retire = db.prepare("update model_configs set api_key = '', updated_at_ms = ? where model_hash = ?");
+  const out = { added: [], shown: [], hidden: [], renamed: [], kept: [] };
+  const kept = new Set();
+  // Only a readable catalogue may rename a row. A sync that ran without one
+  // (no key, no network) derives a name from the id for a NEW row, but must not
+  // flip an existing catalogue name back to that guess: the next good read
+  // would flip it forward again, and the row would churn.
+  const mayRename = Boolean(catalog?.ok);
   for (const row of want) {
-    const have = byHash.get(row.hash);
+    let have = byModelKey.get(`${row.modelId}\0${row.key}`);
+    // The owner's key came back after being retired: reuse the blank row
+    // instead of inserting a duplicate, and give it its key again.
     if (!have) {
-      insert.run(row.hash, row.order, row.displayName, GO_BASE_URL, row.key, GO_TOOLTIP, GO_MODEL_ID, GO_ENDPOINT, GO_CONTEXT, GO_MAX_OUT, now, now, GO_GROUP);
+      const spare = (retiredByModelKey.get(row.modelId) || []).shift();
+      if (spare) {
+        db.prepare("update model_configs set api_key = ?, updated_at_ms = ? where model_hash = ?").run(row.key, now, spare.model_hash);
+        spare.api_key = row.key;
+        have = spare;
+        byModelKey.set(`${row.modelId}\0${row.key}`, spare);
+      }
+    }
+    const wantHidden = row.hidden === true;
+    if (!have) {
+      insert.run(row.hash, row.order, row.displayName, GO_BASE_URL, row.key, row.tooltip, row.modelId, GO_ENDPOINT, row.context, row.output, now, now, row.group, wantHidden ? 1 : 0);
       out.added.push(row.hash);
-    } else if (have.hidden || have.sort_order !== row.order) {
-      show.run(row.order, now, row.hash);
-      out.shown.push(row.hash);
+      kept.add(row.hash);
+      continue;
+    }
+    kept.add(have.model_hash);
+    const stale = mayRename && (
+      have.display_name !== row.displayName
+      || have.tooltip_data !== row.tooltip
+      || Number(have.context_window_tokens) !== row.context
+      || Number(have.max_completion_tokens) !== row.output
+      || have.group_name !== row.group
+      || have.sort_order !== row.order
+      || Boolean(have.hidden) !== wantHidden
+    );
+    if (stale) {
+      settle.run(wantHidden ? 1 : 0, row.order, row.displayName, row.tooltip, row.context, row.output, row.group, now, have.model_hash);
+      if (Boolean(have.hidden) !== wantHidden) (wantHidden ? out.hidden : out.shown).push(have.model_hash);
+      if (have.display_name !== row.displayName) out.renamed.push(have.model_hash);
     } else {
-      out.kept.push(row.hash);
+      out.kept.push(have.model_hash);
     }
   }
-  for (const row of existing) {
-    if (!wantHashes.has(row.model_hash) && !row.hidden) {
-      hide.run(now, row.model_hash);
-      out.hidden.push(row.model_hash);
+  for (const row of freeRowsForKeys(keys, { catalog })) {
+    const have = byModelKey.get(`${row.modelId}\0${row.key}`);
+    if (have) {
+      // Same rule as the paid rows: a free row's name is refreshed only from a
+      // catalogue that answered. A free row is always visible.
+      const stale = mayRename && (
+        have.display_name !== row.display
+        || have.tooltip_data !== row.tooltip
+        || Number(have.context_window_tokens) !== row.contextTokens
+        || Number(have.max_completion_tokens) !== row.outputTokens
+        || have.group_name !== GO_GROUP
+        || have.sort_order !== row.order
+        || Boolean(have.hidden)
+      );
+      if (stale) {
+        settle.run(0, row.order, row.display, row.tooltip, row.contextTokens, row.outputTokens, GO_GROUP, now, have.model_hash);
+        if (have.display_name !== row.display) out.renamed.push(have.model_hash);
+        if (have.hidden) out.shown.push(have.model_hash);
+      } else {
+        out.kept.push(have.model_hash);
+      }
+      kept.add(have.model_hash);
+      continue;
     }
+    const hash = freeRowHash(row.modelId, row.key, row.display);
+    insert.run(hash, row.order, row.display, GO_BASE_URL, row.key, row.tooltip, row.modelId, GO_ENDPOINT, row.contextTokens, row.outputTokens, now, now, GO_GROUP, 0);
+    kept.add(hash);
+    out.added.push(hash);
+  }
+  for (const row of existing) {
+    if (kept.has(row.model_hash)) continue;
+    if (row.hidden) {
+      // A carrier whose key is gone (or a twin left by an older naming
+      // scheme). It is already out of the picker, so there is no visibility
+      // change to report, but its key is blanked so the engine stops offering
+      // it as a fallback hop (is_retired_row). The row itself stays for an open
+      // chat that names it; nothing is deleted.
+      if (String(row.api_key || "").length) retire.run(now, row.model_hash);
+      continue;
+    }
+    hide.run(now, row.model_hash);
+    if (String(row.api_key || "").length) retire.run(now, row.model_hash);
+    out.hidden.push(row.model_hash);
   }
   return out;
 }
 
-/** Open the engine store and reconcile. Missing store: nothing to do yet (the engine creates it on first start). */
-export async function syncGoRows(keys, { dbPath = ENGINE_DB, log = () => {} } = {}) {
+/**
+ * Open the engine store, read the catalogue once, and reconcile. A missing
+ * store is nothing to do yet (the engine creates it on first start). The
+ * catalogue needs one enabled key; without a key or a network the row keeps
+ * the name it has, and a name derived from the id is used only for a row that
+ * does not exist yet.
+ */
+export async function syncGoRows(keys, { dbPath = ENGINE_DB, log = () => {}, catalog: injected = null, models = GO_MODELS } = {}) {
   if (!existsSync(dbPath)) return { ok: false, reason: "engine store not created yet", dbPath };
+  let catalog = injected;
+  if (!catalog) {
+    const key = (keys || []).find((k) => k && k.enabled !== false && !k.signedOut && String(k.key || "").length >= 8)?.key || "";
+    catalog = await goCatalog({ key });
+    if (!catalog.ok && catalog.why) log(`go catalogue: ${catalog.why} (names derived from model ids where needed)`);
+  }
   const { DatabaseSync } = await import("node:sqlite");
   const db = new DatabaseSync(dbPath);
   try {
     db.exec("PRAGMA busy_timeout = 5000");
-    const result = reconcileGoRows(db, keys);
-    if (result.added.length || result.shown.length || result.hidden.length) {
-      log(`go rows: +${result.added.length} shown ${result.shown.length} hidden ${result.hidden.length} kept ${result.kept.length}`);
+    const result = reconcileGoRows(db, keys, { catalog, models });
+    if (result.added.length || result.shown.length || result.hidden.length || result.renamed.length) {
+      log(`go rows: +${result.added.length} renamed ${result.renamed.length} shown ${result.shown.length} hidden ${result.hidden.length} kept ${result.kept.length}`);
     }
-    return { ok: true, ...result };
+    return { ok: true, catalog: { ok: catalog?.ok ?? false, at: catalog?.at ?? null, why: catalog?.why ?? "" }, ...result };
   } finally {
     db.close();
   }

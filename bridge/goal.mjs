@@ -82,7 +82,27 @@ function human(goalOrSummary, now = Date.now()) {
 // ---- lifecycle (the module half used by the proofs and the hook) ------------
 export const STATUSES = Object.freeze(["active", "completed", "impossible", "paused"]);
 export const CLEAR_ALIASES = Object.freeze(["clear", "stop", "off", "reset", "none", "cancel"]);
-export const MAX_CONDITION = 4000;
+/**
+ * The most a goal or amendment may hold, in characters - and the most of a referenced
+ * document the judge is shown.
+ *
+ * This was 4000 for the stored goal (silently cutting a 7,781-character brief to
+ * 4,000) and a separate, arbitrary 90,000 for the judge's view of a cited document
+ * (cutting a real 127,318-character MASTER-Prompt.MD by 32,494 characters). TWO
+ * independent numbers meant fixing one truncation left the other. There is now one.
+ *
+ * 200,000 is chosen so an owner's actual master prompt fits whole: the Secondman
+ * MASTER-Prompt.MD is 127,318 characters and is stored and judged in full. It is not
+ * a model limit - the judge was measured reading a 127,598-character prompt in ~9.5 s
+ * (33,558 tokens) and returning a valid verdict.
+ *
+ * The ceiling is NOT the limit on how a goal ARRIVES: Windows caps a whole command
+ * line near 32,767 characters, so `--file` and stdin exist for anything large (see
+ * `readGoalText`). Nothing is ever shortened - an over-long goal is refused with its
+ * numbers, because a trimmed goal is judged against an objective nobody wrote.
+ */
+export const MAX_CONDITION = 200000;
+
 /**
  * How many later-added scope items one goal keeps. Amendments extend an
  * objective the owner keeps working; ten is far more than any real goal gains,
@@ -160,7 +180,19 @@ export function normalizeWorkspace(value) {
   return v.toLowerCase();
 }
 
-/** True when two workspace values name the same project (or one is unknown). */
+/**
+ * True when two workspace values name the same project (or one is unknown).
+ *
+ * `unknown` returns true on purpose. Making it false looked like hardening and was a
+ * regression: it blocked every goal and every proof that predates workspace stamping
+ * (12 failures, including two whose whole subject is isolation), because "this chat
+ * reports no workspace" is a normal state, not a different project.
+ *
+ * The hole that let a pricing goal drive the Flash repo was NOT this function - it was
+ * that (a) goals carried no workspace at all and (b) another project's scope could be
+ * amended onto a goal. Both are fixed where they actually occur: goals are stamped on
+ * their first driven turn (`bindWorkspace`), and `amendGoal` refuses foreign scope.
+ */
 export function sameWorkspace(a, b) {
   const x = normalizeWorkspace(a);
   const y = normalizeWorkspace(b);
@@ -629,14 +661,111 @@ export function parseGoalText(text) {
   // `/goal amend <more scope>` widens a running goal instead of replacing it: an
   // ordinary message that broadens the work would otherwise be invisible to the
   // judge. Anything after the word is the added scope; the bare word asks for it.
-  if (word === "amend") return { type: "amend", text: arg.slice(word.length).trim().slice(0, MAX_CONDITION) };
+  if (word === "amend") return { type: "amend", text: arg.slice(word.length).trim() };
   if (words.length === 1 && (word === "clear" || CLEAR_ALIASES.includes(word))) return { type: "clear" };
-  return { type: "set", condition: arg.slice(0, MAX_CONDITION) };
+  // The full text, not a prefix: `startGoal` refuses an over-long goal rather than
+  // storing a shortened one, so nothing is trimmed here.
+  return { type: "set", condition: arg };
+}
+
+/**
+ * Read a goal's text from `--file <path>` or stdin, or null when neither is used.
+ *
+ * This exists because the command line is not a reliable carrier for a long goal:
+ * Windows caps a whole command line near 32,767 characters, so an arbitrarily large
+ * brief cannot arrive through argv no matter what the code allows. A file or a pipe
+ * has no such ceiling. `-` means stdin, so `cat brief.md | goal.mjs set x -` works.
+ */
+export function readGoalText(args) {
+  const at = args.indexOf("--file");
+  if (at >= 0) {
+    const target = args[at + 1];
+    if (!target) throw new Error("--file needs a path (use - for stdin)");
+    if (target === "-") {
+      try { return fs.readFileSync(0, "utf8"); } catch { throw new Error("--file - was given but stdin is empty"); }
+    }
+    try { return fs.readFileSync(target, "utf8"); } catch (e) { throw new Error(`cannot read ${target}: ${e.code || e.message}`); }
+  }
+  // A lone `-` after the verb means stdin as well.
+  return null;
+}
+
+/**
+ * Refuse text longer than the stored maximum, instead of cutting it.
+ *
+ * The old behaviour sliced to 4000 and said nothing, so a 7,781-character brief was
+ * stored as 4,000 and judged against an objective its owner never wrote. A silent
+ * shorten is worse than a refusal: the owner believes the goal is what they pasted.
+ */
+export function assertGoalLength(text, what = "goal") {
+  const s = String(text ?? "");
+  if (s.length > MAX_CONDITION) {
+    throw new Error(
+      `${what} is ${s.length} characters, above the store's ${MAX_CONDITION}. Nothing was saved - a shortened ${what} would be judged as if it were the real one. `
+      + `Split it into a goal plus amendments, or reference a document with a path:L1-L999 citation.`,
+    );
+  }
+  return s;
+}
+
+/**
+ * Is this a CITATION rather than a completion condition?
+ *
+ * The owner pasted their master prompt as a clipboard reference, and the command
+ * stored `c:\...\MASTER-Prompt.MD:L1-L4797`. That is a pointer: it says a file
+ * exists, not what must be true. A judge given only that has no objective to
+ * measure and improvises - which is exactly how a goal ended up judged against
+ * "Part 35" that the owner never asked for.
+ */
+export function citationTarget(text) {
+  const s = String(text ?? "").trim();
+  // A single path, optionally with a :L<start>-L<end> span, and nothing else.
+  const m = s.match(/^([A-Za-z]:[\\/][^:*?"<>|]+?|[\\/][^:*?"<>|]+?|\.{1,2}[\\/][^:*?"<>|]+?)(?::L(\d+)(?:-L(\d+))?)?$/i);
+  if (!m) return null;
+  const file = m[1].trim();
+  if (!/\.[a-z0-9]{1,8}$/i.test(file)) return null; // a path must name a file
+  return { file, from: m[2] ? Number(m[2]) : null, to: m[3] ? Number(m[3]) : null };
+}
+
+/**
+ * Turn a citation into a real condition: read the document and use its text.
+ *
+ * The stored condition is the CONDITION - what must become true - so the document
+ * the owner pointed at is the objective. Returns null when the file cannot be read,
+ * so the caller can keep the citation and warn instead of inventing an objective.
+ */
+export function resolveCitation(text, { max = MAX_CONDITION } = {}) {
+  const target = citationTarget(text);
+  if (!target) return null;
+  let raw = "";
+  try { raw = fs.readFileSync(target.file, "utf8"); } catch { return null; }
+  const lines = raw.split(/\r?\n/);
+  const from = target.from ?? 1;
+  const to = target.to ?? lines.length;
+  const body = lines.slice(Math.max(0, from - 1), Math.max(from, to)).join("\n").trim();
+  if (!body) return null;
+  const head = `Complete the work specified in ${path.basename(target.file)}`;
+  const span = target.from ? ` (lines ${from}-${to})` : "";
+  // A document bigger than the cap must not be silently cut: the judge would then
+  // pass or fail on part of the objective without knowing the rest exists. Name the
+  // omitted range explicitly so the verdict can account for it.
+  const clipped = body.length > max
+    ? `${body.slice(0, max)}\n...[document continues: ${body.length - max} characters beyond this point were not included in the judge's view. The agent is expected to read the whole document from ${target.file}.]`
+    : body;
+  return { condition: `${head}${span}. Every requirement and acceptance criterion in it must be met:\n\n${clipped}`, file: target.file, from, to };
 }
 
 export function startGoal(conversationId, condition, { now = Date.now(), global = false, bound = "", workspace = "" } = {}) {
-  const text = String(condition ?? "").trim();
+  const raw = String(condition ?? "").trim();
+  // A pasted pointer is not a condition. Resolve it to the document's text so the
+  // judge has an objective, and keep the human's own words when there is prose too.
+  const resolved = citationTarget(raw) ? resolveCitation(raw) : null;
+  const text = resolved ? resolved.condition : raw;
   if (!text) throw new Error("a goal needs a completion condition");
+  // NEVER shorten. An over-long goal is refused with the numbers, because a trimmed
+  // goal is judged against something the owner never wrote - the live failure was a
+  // 7,781-character brief silently stored as 4,000.
+  assertGoalLength(text, "the goal");
   // Replacing is the same operation on every path. Archiving used to live only in
   // the CLI's `set`, so a replacement made by the hook or another caller silently
   // destroyed the previous goal and `revert` had nothing to restore. Archive here,
@@ -689,7 +818,7 @@ export function startGoal(conversationId, condition, { now = Date.now(), global 
     // turn cannot queue a second prompt.
     lastTurnKey: "",
     skipReason: "",
-    condition: text.slice(0, MAX_CONDITION),
+    condition: text,
     // Added scope belongs to an objective, not to a chat: a new goal starts with
     // none, so a re-aim cannot inherit the old goal's broadening.
     amendments: [],
@@ -737,11 +866,46 @@ export function noteUserStop(conversationId, reason = "the owner stopped the gen
     current.pausedAt = now;
     current.stoppedByUserAt = now;
     current.stoppedReason = String(reason || "").slice(0, 200);
-    current.lastReason = "stopped by you";
+    current.pauseKind = "inferred-stop";
+    current.lastReason = "paused: the turn ended with a stop";
     return current;
   });
   if (!changed) return null;
   event("user-stop", { conversationId: goal.conversationId, reason: goal.stoppedReason });
+  return goal;
+}
+
+/**
+ * Lift a pause that was INFERRED from a stop-shaped turn, once the owner sends a
+ * new instruction.
+ *
+ * A stop the system infers is not the same as `/goal pause`. Cursor records both an
+ * owner Stop and an interrupted turn the same way, so a pause inferred from a
+ * transcript reason can happen when the owner pressed nothing - and nothing used to
+ * lift it, so the goal sat paused forever while every turn was silently ignored
+ * (observed: 7+ minutes of no judgement with no stated reason).
+ *
+ * An explicit pause (`/goal pause`, pauseKind "user") is never lifted here.
+ */
+export function liftInferredStop(conversationId, { now = Date.now() } = {}) {
+  const resolved = resolveGoal(conversationId);
+  if (!resolved) return null;
+  let changed = false;
+  const goal = updateGoal(resolved.id, (current) => {
+    if (!current || current.status !== "paused") return current;
+    if (current.pauseKind !== "inferred-stop") return current; // explicit pause stays
+    changed = true;
+    current.status = "active";
+    current.pausedAt = null;
+    current.stoppedByUserAt = null;
+    current.stoppedReason = "";
+    current.pauseKind = "";
+    current.lastReason = "";
+    current.skipReason = "";
+    return current;
+  });
+  if (!changed) return null;
+  event("resume", { conversationId: goal.conversationId, because: "the owner sent a new instruction" });
   return goal;
 }
 
@@ -755,6 +919,9 @@ export function pauseGoal(conversationId, reason = "paused by the user", { now =
     current.status = "paused";
     current.pausedAt = now;
     current.lastReason = reason;
+    // An explicit pause is the owner's decision and is NEVER lifted automatically
+    // by a later turn. An inferred stop carries a different kind and can be.
+    current.pauseKind = "user";
     return current;
   });
   if (!changed) return null;
@@ -957,6 +1124,42 @@ export function recordSkip(conversationId, reason) {
   return goal;
 }
 
+/**
+ * Count consecutive skips that report the SAME waiting text.
+ *
+ * A skip means no new turn, so a waiting match that repeats can silence a goal for
+ * ever (a real 45-minute outage). Tracking the TEXT as well as the count means a
+ * fresh turn with new waiting words - genuine background work - is never escalated,
+ * while a chat stuck on the same line is.
+ */
+export function recordWaitingSkip(conversationId, waitingText) {
+  const text = String(waitingText || "").slice(0, 120);
+  let count = 0;
+  let goal = null;
+  goal = updateGoal(conversationId, (current) => {
+    const same = String(current.lastWaitingText || "") === text;
+    current.waitingSkips = same ? Number(current.waitingSkips || 0) + 1 : 1;
+    current.lastWaitingText = text;
+    current.skipReason = `waiting: ${text}`.slice(0, 200);
+    count = current.waitingSkips;
+    return current;
+  });
+  if (!goal) return null;
+  event("skip", { conversationId: goal.conversationId, reason: goal.skipReason, streak: count });
+  return { goal, count };
+}
+
+/** Clear the consecutive-waiting counter: the goal is moving again. */
+export function resetWaitingSkips(conversationId) {
+  return updateGoal(conversationId, (current) => {
+    if (Number(current.waitingSkips || 0) !== 0 || current.lastWaitingText) {
+      current.waitingSkips = 0;
+      current.lastWaitingText = "";
+    }
+    return current;
+  });
+}
+
 /** The pure "apply one verdict" step, run under the goal's lock. */
 function applyVerdict(goal, verdict, now, turnKey = "") {
   if (!goal || goal.status !== "active") return goal;
@@ -976,6 +1179,9 @@ function applyVerdict(goal, verdict, now, turnKey = "") {
     goal.completedReason = goal.lastReason;
   }
   goal.consecutiveFailures = 0;
+  // A judge that just answered is not unavailable: clear any stale marker so
+  // `status` does not keep reporting a dead judge after it recovered.
+  goal.judgeUnavailable = null;
   // Stall guard: if the same evidence keeps being judged "not met", the agent is
   // not making progress toward the condition (or the goal is simply wrong). Pause
   // after STALL_LIMIT repeats so a long goal neither spins nor burns tokens; the
@@ -1093,11 +1299,17 @@ export function recordQuotaFailure(conversationId, quota = {}, { now = Date.now(
 export function recordFailure(conversationId, reason, { now = Date.now() } = {}) {
   let paused = false;
   let counted = false;
+  const safeReason = redactSecrets(String(reason ?? "")).slice(0, 400);
   const goal = updateGoal(conversationId, (current) => {
     if (!current || current.status !== "active") return current;
     counted = true;
     current.consecutiveFailures = Number(current.consecutiveFailures || 0) + 1;
-    current.lastReason = `evaluation failed: ${redactSecrets(String(reason ?? "")).slice(0, 400)}`;
+    current.lastReason = `evaluation failed: ${safeReason}`;
+    // A dead judge must be VISIBLE on the goal, not only in the event log. Live
+    // failure: the hook logged a judge error for hours while `status` still said
+    // "active" with `consecutiveFailures: 0`, so the owner had no way to see that
+    // every turn was going unjudged.
+    current.judgeUnavailable = { at: new Date(now).toISOString(), reason: safeReason };
     if (current.consecutiveFailures >= MAX_FAILED_EVALS) {
       current.status = "paused";
       current.pausedAt = now;
@@ -1160,9 +1372,17 @@ export function evaluatorPrompt(goal, turnText) {
     "You judge whether a coding agent's completion condition is met.",
     "You see the condition and the evidence recorded for the current turn.",
     "You cannot run tools; judge only from what is shown.",
-    'Answer with one JSON object and nothing else: {"met": true|false, "impossible": true|false, "reason": "one short sentence"}',
+    'Answer with one JSON object and nothing else: {"met": true|false, "impossible": true|false, "phase": "working"|"waiting", "reason": "one short sentence"}',
     '- met=true only when the evidence shows the condition holds now.',
     '- impossible=true only when the evidence shows the condition cannot be met (a hard blocker), not merely "not yet".',
+    // The hook needs to know one thing the judge is far better placed to answer than
+    // a pile of regexes: is this turn WAITING on something external, or is it an
+    // agent that stopped mid-task? Guessing with English patterns caused five
+    // separate live stalls ("worker returned", source code it had printed, "then
+    // running", "continue after the fan-out lands"). The judge reads the turn anyway,
+    // so it answers this directly, and the hook trusts the answer.
+    '- phase="waiting" ONLY when the turn itself says it has handed work to something that will finish on its own and will report back (background subagents, a running build, a long job). The agent merely describing what it did, what it printed, what a file contains, or what it plans to do next is phase="working", not waiting.',
+    '- When in doubt answer phase="working": a working agent that gets prompted can continue, while a waiting agent that is wrongly prompted wastes a turn but the next one recovers. Erring toward "waiting" is what silenced goals for 45 minutes.',
     '- A manual stop by the owner is NOT a hard blocker and NOT evidence about the condition: never answer impossible because the run was stopped, interrupted or cancelled. Judge only whether the work shown meets the condition.',
     '- If the evidence shows the agent stopped while work it itself lists as unfinished remains (words like "still open", "remaining", "not done yet", "what is left", "tell me to continue", "let me know"), met=false unless the condition is visibly satisfied.',
     "- Judge the LATEST turn in what you are shown. If it demonstrates that every part of the condition now holds (commands and their output, log lines, file names), met=true; do not withhold a pass because earlier turns in the transcript were still in progress.",
@@ -1176,6 +1396,24 @@ export function evaluatorPrompt(goal, turnText) {
     lines.push(
       "- The owner added scope to this goal after it started. It is additional scope, not a replacement: met=true only when the ORIGINAL objective AND every item of the added scope hold.",
       "- Never let an addition replace, narrow or excuse the original objective, and never ignore an addition because the original alone looks done.",
+    );
+    // An amendment the AGENT wrote as a summary is not the owner's literal words. Say
+    // so, so the judge does not hold the owner to a detail the agent supplied.
+    const secondhand = amendmentList(goal)
+      .split("\n")
+      .filter((line) => /\b(part|section|stage|phase)\s+\d+\b|\b(the owner|user|operator)\b|\b(asked|requested|wants|wanted|summar)\b/i.test(line));
+    if (secondhand.length) {
+      lines.push(
+        "- Some added scope reads like the AGENT's summary of the owner's request rather than the owner's literal words (it names a document section or reports what the owner 'asked'). Judge the owner's intent from it, not incidental details the agent introduced: do not require a specific numbered part, section or stage that the owner never named.",
+      );
+    }
+  }
+  // A condition resolved from a pasted document may be longer than the judge's view:
+  // say so, so the verdict can account for the part it cannot see.
+  const omitted = String(goal.condition || "").match(/\.\.\.\[document continues: (\d+) characters/);
+  if (omitted) {
+    lines.push(
+      `- The objective is a long document and only part of it fits here (${omitted[1]} characters follow). Met=true requires the evidence to satisfy what is shown AND to show the agent worked from the whole document; if the evidence only covers the visible part, answer met=false and say the rest is unverified.`,
     );
   }
   lines.push(
@@ -1218,7 +1456,14 @@ export function parseVerdict(text) {
     const hasMet = typeof o.met === "boolean";
     const hasImpossible = typeof o.impossible === "boolean";
     if (!hasMet && !hasImpossible) return null;
-    return { met: o.met === true, impossible: o.impossible === true, reason: String(o.reason ?? "").slice(0, 1000) };
+    // `phase` is the judge's own answer to "is this turn waiting on external work?".
+    // It replaces the hook's regex guess. Leave it ABSENT when the judge did not say,
+    // so the hook can fall back to the heuristic - defaulting it to "working" here
+    // would silently delete the waiting guard for any judge that omits the field.
+    const phase = String(o.phase ?? "").toLowerCase() === "waiting"
+      ? "waiting"
+      : String(o.phase ?? "").toLowerCase() === "working" ? "working" : undefined;
+    return { met: o.met === true, impossible: o.impossible === true, ...(phase ? { phase } : {}), reason: String(o.reason ?? "").slice(0, 1000) };
   } catch {
     // Last resort for a cut reason: met + impossible are the decision.
     const met = /"met"\s*:\s*(true|false)/.exec(raw);
@@ -1235,10 +1480,16 @@ export function goalSummary(conversationId) {
   const goal = resolveGoal(conversationId)?.goal || null;
   if (!goal) return { active: false, says: "no goal" };
   const mins = goal.status === "active" && goal.startedAt ? Math.round((Date.now() - goal.startedAt) / 60000) : null;
+  // A dead judge must be said out loud. Otherwise "active" looks healthy while every
+  // turn goes unjudged - a live case where the provider ran out of credit and the
+  // goal read "active" with no failures for hours.
+  const dead = goal.judgeUnavailable
+    ? `\n  judge unavailable since ${goal.judgeUnavailable.at}: ${goal.judgeUnavailable.reason}`
+    : "";
   const says =
     goal.status === "active"
-      ? `goal active for ${mins} min, ${goal.turnsEvaluated} check(s)${goal.lastReason ? ` — ${goal.lastReason}` : ""}`
-      : `goal ${goal.status}${goal.completedReason ? ` — ${goal.completedReason}` : ""}`;
+      ? `goal active for ${mins} min, ${goal.turnsEvaluated} check(s)${goal.lastReason ? ` — ${goal.lastReason}` : ""}${dead}`
+      : `goal ${goal.status}${goal.completedReason ? ` — ${goal.completedReason}` : ""}${dead}`;
   return { active: goal.status === "active", goal, says };
 }
 
@@ -1347,6 +1598,34 @@ export function recordHookInvocation(conversationId, detail = {}) {
   event("hook-invoked", { conversationId: String(conversationId || ""), ...detail });
 }
 
+/**
+ * Record whether the hook actually PRODUCED a follow-up for this stop.
+ *
+ * Cursor's stop response has exactly one `followup_message` slot, so a stop hook
+ * registered before this one can win it and discard our answer. Without this record
+ * a lost answer is indistinguishable from a goal with nothing to say - which is what
+ * made "the judge ran, said not met, and nothing happened" invisible for hours.
+ */
+export function recordHookOutcome(conversationId, detail = {}) {
+  event("hook-answered", { conversationId: String(conversationId || ""), ...detail });
+}
+
+/** How many of the recent hook invocations actually produced a follow-up. */
+export function hookAnswerRate(limit = 20) {
+  const file = path.join(goalDir(), "events.jsonl");
+  let answered = 0;
+  let total = 0;
+  try {
+    for (const line of fs.readFileSync(file, "utf8").trim().split(/\r?\n/)) {
+      try {
+        const e = JSON.parse(line);
+        if (e.type === "hook-answered") { total += 1; if (e.answered) answered += 1; }
+      } catch { /* skip */ }
+    }
+  } catch { /* no log */ }
+  return { answered, total, recent: Math.min(limit, total) };
+}
+
 /** The delivery report: has the stop hook ever run, and when. */
 export function hookDeliveries(limit = 5) {
   const file = path.join(goalDir(), "events.jsonl");
@@ -1429,6 +1708,28 @@ export function bindGoal(conversationId) {
 }
 
 /**
+ * Stamp a goal with the project it is being driven from.
+ *
+ * Called once, on the first stop a goal is judged from, so a goal created before
+ * workspaces were recorded gets a real project instead of matching everything. After
+ * this, `sameWorkspace` compares like with like.
+ */
+export function bindWorkspace(conversationId, workspace) {
+  const stamp = normalizeWorkspace(workspace);
+  if (!stamp) return null;
+  let stamped = false;
+  const goal = updateGoal(conversationId, (current) => {
+    if (!current) return current;
+    if (normalizeWorkspace(current.boundWorkspace || current.workspace)) return current;
+    current.boundWorkspace = String(workspace);
+    stamped = true;
+    return current;
+  });
+  if (stamped) event("workspace-bound", { conversationId: goal?.conversationId || "", workspace: stamp });
+  return goal;
+}
+
+/**
  * Widen a running goal with scope the owner added in a later, ordinary message.
  *
  * The objective is the owner's words at `/goal` time and stays exactly that: the
@@ -1442,6 +1743,59 @@ export function bindGoal(conversationId) {
  * `resolveGoalFor`), because a widening sentence said in one chat must never
  * reach another chat's objective. No goal, or no text, is a no-op that says why.
  */
+/**
+ * Does an amendment look like the agent's SUMMARY of what the owner said, or like
+ * scope belonging to a DIFFERENT project?
+ *
+ * Live failure: the agent driving THIS repo amended a PRICING chat's goal with
+ * "the judge tried accounts that ARE out of quota... fix the pause logic", which is
+ * bridge/ scope, not pricing scope. The amendment was stored without complaint and
+ * the pricing chat's agent started editing the Flash repository. The detector already
+ * flagged both entries `unrelated-to-objective` and nothing acted on the flag.
+ *
+ * Returns { clues, foreign } where `foreign` means the text reads as another
+ * project's work: it names this repo's internals and shares no vocabulary with the
+ * objective at all.
+ */
+export function looksParaphrased(text, goal = null) {
+  const s = String(text ?? "");
+  const clues = [];
+  // Third person about the owner, or a summary verb, is a report of what was said.
+  if (/\b(the owner|user|operator)\b/i.test(s)) clues.push("third-person");
+  if (/\b(asked|requested|wants|wanted|said|instructed|means|i\.e\.|summar)\b/i.test(s)) clues.push("reported");
+  // Naming a part/section of a document is almost always the agent's map of it.
+  if (/\b(part|section|stage|phase)\s+\d+\b/i.test(s)) clues.push("document-section");
+  // A quoted objective in the goal that the amendment shares no long phrase with is
+  // suspicious: the amendment talks about something the owner never wrote.
+  if (goal && typeof goal.condition === "string" && goal.condition.length > 40) {
+    const words = new Set(String(goal.condition).toLowerCase().match(/[a-z]{5,}/g) || []);
+    const overlap = (s.toLowerCase().match(/[a-z]{5,}/g) || []).filter((w) => words.has(w)).length;
+    if (words.size > 6 && overlap === 0) {
+      clues.push("unrelated-to-objective");
+    }
+  }
+  return clues;
+}
+
+/**
+ * Does this amendment belong to a DIFFERENT project than the goal?
+ *
+ * Kept separate from `looksParaphrased` on purpose: that function returns the clues
+ * array and its shape is part of the contract (callers and proofs read it directly).
+ * Hanging a `foreign` property off that array broke an existing proof, which is a
+ * contract break, not a test to edit. This is the narrow question `amendGoal` asks.
+ */
+export function foreignProjectScope(text, goal = null) {
+  const s = String(text ?? "");
+  const clues = looksParaphrased(s, goal);
+  if (!clues.includes("unrelated-to-objective")) return false;
+  // Another project's internals after zero shared vocabulary with the objective is
+  // not a widening of this goal - it is scope from a different task that landed on
+  // the wrong record. Live: a pricing goal was amended with bridge/goal-ask.mjs and
+  // quota-pause work, and that chat's agent then started editing the Flash repo.
+  return /\b(goal\.mjs|goal-ask|goal-hook|go-accounts|bridge[/\\]|quota pause|judge (provider|loop|budget)|opencode account)\b/i.test(s);
+}
+
 export function amendGoal(conversationId, text, { now = Date.now() } = {}) {
   const added = String(text ?? "").trim();
   if (!added) {
@@ -1451,10 +1805,35 @@ export function amendGoal(conversationId, text, { now = Date.now() } = {}) {
   if (!resolved) {
     return { goal: null, says: "No goal set in this chat, so there is no scope to widen. Start one with /goal <objective>, then amend it." };
   }
+  // REFUSE scope that belongs to another project. Live: an agent working in the Flash
+  // repo amended a PRICING chat's goal with "fix the pause logic / goal-ask / quota
+  // pause", and that chat's agent then started editing this repository. The detector
+  // had already labelled both entries `unrelated-to-objective`; the flag existed and
+  // nothing read it. A widening of a goal must share something with the goal, and if
+  // it names THIS repo's internals while sharing no word with the objective, it is
+  // the wrong record's scope - refuse it, loudly, instead of poisoning the goal.
+  const shape = looksParaphrased(added, resolved.goal);
+  if (foreignProjectScope(added, resolved.goal)) {
+    event("amend-refused", { conversationId: resolved.goal.conversationId, reason: "foreign-project", text: added.slice(0, 200) });
+    return {
+      goal: resolved.goal,
+      says: `Refused: that scope belongs to a different project than this goal's objective, so it was NOT added.\n`
+        + `This goal is about: ${String(resolved.goal.condition).slice(0, 120)}\n`
+        + `The amendment talks about: ${added.slice(0, 120)}\n`
+        + `Amend the goal in the chat that owns that work instead.`,
+      refused: true,
+    };
+  }
   // Read-modify-write under the lock, and refuse a goal that is no longer running:
   // a completed/impossible goal is never judged again, so "scope added" would be a
   // lie and the amendment would never be read. A paused goal keeps it for the resume.
-  const entry = { at: now, text: added.slice(0, MAX_CONDITION) };
+  assertGoalLength(added, "the amendment");
+  const entry = { at: now, text: added };
+  // Mark an amendment that reads like the agent's summary of the owner's words. It
+  // is still accepted (never block the owner's scope), but the judge must be told so
+  // it does not hold the owner to something they never said.
+  const paraphrase = looksParaphrased(entry.text, resolved.goal);
+  if (paraphrase.length) entry.paraphrase = paraphrase;
   let outcome = "ok";
   const goal = updateGoal(resolved.id, (current) => {
     if (!current) { outcome = "gone"; return current; }
@@ -1462,9 +1841,17 @@ export function amendGoal(conversationId, text, { now = Date.now() } = {}) {
     current.amendments = Array.isArray(current.amendments) ? current.amendments : [];
     // Type the same sentence twice and it is already covered: one scope item, not two.
     if (current.amendments.some((a) => String(a?.text ?? "") === entry.text)) { outcome = "duplicate"; return current; }
+    // REFUSE rather than drop. The old code kept only the newest ten and silently
+    // discarded the rest - so the 11th amendment DELETED the 1st, and the judge (told
+    // that every amendment must hold) stopped requiring scope the owner had asked for.
+    // A dropped requirement is the same failure as a truncated goal: the record no
+    // longer says what the owner said. Say so instead, and let them fold old scope into
+    // the objective or raise FLASH_GOAL_MAX_AMENDMENTS.
+    if (MAX_AMENDMENTS > 0 && current.amendments.length >= MAX_AMENDMENTS) {
+      outcome = "full";
+      return current;
+    }
     current.amendments.push(entry);
-    // Keep the newest additions; the latest instruction is the one that governs.
-    if (MAX_AMENDMENTS > 0) current.amendments = current.amendments.slice(-MAX_AMENDMENTS);
     // The added scope changes the work, so the next identical "not met" is not the
     // same evidence as before: reset the stall streak or it re-pauses immediately.
     current.lastNoProgressSignature = "";
@@ -1479,6 +1866,17 @@ export function amendGoal(conversationId, text, { now = Date.now() } = {}) {
   }
   if (outcome === "duplicate") {
     return { goal, says: `That scope is already part of this chat's goal, so nothing changed.\nOriginal objective unchanged: ${goal.condition}` };
+  }
+  if (outcome === "full") {
+    // Refused, not silently dropped: the record still holds every requirement the
+    // owner made, and says so. Dropping the oldest would have removed real scope.
+    return {
+      goal,
+      refused: true,
+      says: `Not added: this goal already holds its ${MAX_AMENDMENTS} amendments, and dropping an older one would delete scope you asked for - it was NOT dropped and this amendment was NOT saved.\n`
+        + `Fold the older additions into the objective with /goal <objective + all of it>, or raise FLASH_GOAL_MAX_AMENDMENTS.\n`
+        + `Original objective unchanged: ${goal.condition}`,
+    };
   }
   event("amend", { conversationId: goal.conversationId, chars: entry.text.length, count: goal.amendments.length, text: entry.text.slice(0, 200) });
   return {
@@ -1820,8 +2218,17 @@ async function main(argv) {
 
   if (verb === "set" || verb === "set-any") {
     const wantGlobal = verb === "set-any" || globalFlag || process.env.FLASH_GOAL_GLOBAL === "1";
-    const condition = args.slice(2).join(" ").trim();
-    if (!condition) { process.stdout.write("A goal needs a completion condition.\n"); process.exitCode = 64; return; }
+    // A long goal cannot travel through argv. Windows caps a command line near 32,767
+    // characters, and the owner's real brief was 7,781 - under that ceiling but still
+    // silently cut to 4,000 by the old cap. `--file` and stdin are the reliable paths
+    // for anything large; argv stays the convenient path for a normal sentence.
+    const fromSource = readGoalText(args);
+    const condition = (fromSource ?? args.slice(2).join(" ")).trim();
+    if (!condition) {
+      process.stdout.write("A goal needs a completion condition.\n");
+      process.exitCode = 64;
+      return;
+    }
     // A bare control word is the verb, not an objective. The command text above is
     // free-form, so an agent following it for "/goal revert" would otherwise run
     // `set-any pending revert` and start a goal literally called "revert" instead
@@ -1916,12 +2323,20 @@ async function main(argv) {
     } else if (existing?.goal) {
       target = existing.id;
     }
-    const g = startGoal(target, condition, {
-      global: wantGlobal,
-      // A real id is this chat, so claim it now; a placeholder or a typed label is
-      // claimed by the first stop (linkBoundGoal).
-      bound: isChatId(target) ? target : "",
-    });
+    let g;
+    try {
+      g = startGoal(target, condition, {
+        global: wantGlobal,
+        // A real id is this chat, so claim it now; a placeholder or a typed label is
+        // claimed by the first stop (linkBoundGoal).
+        bound: isChatId(target) ? target : "",
+      });
+    } catch (error) {
+      // A refused goal (too long to store whole) must say so in one sentence.
+      process.stdout.write(`${error instanceof Error ? error.message : String(error)}\n`);
+      process.exitCode = 65;
+      return;
+    }
     out(g, `${human(g)}\n\nWork toward it now; after this turn a judge checks it and sends you the next turn until it passes.`);
     return;
   }
@@ -1973,8 +2388,18 @@ async function main(argv) {
   if (verb === "amend") {
     // Only this chat's own goal: a widening sentence said here must never reach
     // another chat's objective, so a bare `pending` needs Cursor's exported id.
-    const text = args.slice(2).join(" ").trim();
-    const res = amendGoal(conversationId, text);
+    // `--file`/stdin work here too, for an amendment longer than a command line.
+    const fromSource = readGoalText(args);
+    const text = (fromSource ?? args.slice(2).join(" ")).trim();
+    let res;
+    try { res = amendGoal(conversationId, text); }
+    catch (error) {
+      // A refusal must read as a sentence, not a stack trace: this is the path a too
+      // long amendment takes, and the owner needs the numbers to act on.
+      process.stdout.write(`${error instanceof Error ? error.message : String(error)}\n`);
+      process.exitCode = 65;
+      return;
+    }
     out(res.goal ? { amendment: res.goal.amendments.at(-1) || null, amendments: res.goal.amendments || [], condition: res.goal.condition, says: res.says } : null, res.says);
     return;
   }

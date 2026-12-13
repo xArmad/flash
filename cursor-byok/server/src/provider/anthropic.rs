@@ -223,7 +223,15 @@ impl Provider for AnthropicProvider {
                             "signature_delta" => if let Some(signature) = delta.get("signature").and_then(Value::as_str) {
                                 thinking_signatures.entry(index).or_default().push_str(signature);
                             },
-                            "input_json_delta" => if let Some(text) = delta.get("partial_json").and_then(Value::as_str) { yield ModelEvent::ToolCallArgumentsDelta { index, delta: text.into() }; },
+                            // Only a client call was announced with ToolCallStart.
+                            // A `server_tool_use` block (Anthropic's own web_search)
+                            // streams the same delta; forwarding it gave Cursor a
+                            // call with no id and no name.
+                            "input_json_delta" if block_types.get(&index).is_some_and(|kind| kind == "tool_use") => {
+                                if let Some(text) = delta.get("partial_json").and_then(Value::as_str) {
+                                    yield ModelEvent::ToolCallArgumentsDelta { index, delta: text.into() };
+                                }
+                            },
                             _ => {}
                         }
                     }
@@ -571,6 +579,42 @@ mod tests {
     use super::*;
     use crate::api::byok::shape_native_body;
 
+    /// Measured 2026-12-12, chat cda5bf46: a `server_tool_use` block is run by
+    /// Anthropic, not by Cursor. Its start was skipped but its arguments were
+    /// still forwarded, so Cursor received a call with no id and no name and
+    /// the chat was refused on every later turn.
+    #[tokio::test]
+    async fn a_server_side_search_is_never_streamed_as_a_client_tool_call() {
+        let events = stream_canned(concat!(
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"server_tool_use\",\"id\":\"srvtoolu_1\",\"name\":\"web_search\",\"input\":{}}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"query\\\":\\\"x\\\"}\"}}\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"Shell\",\"input\":{}}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":1}}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        ))
+        .await;
+        let started = events
+            .iter()
+            .filter_map(|event| match event {
+                ModelEvent::ToolCallStart { index, name, .. } => Some((*index, name.as_str())),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let argued = events
+            .iter()
+            .filter_map(|event| match event {
+                ModelEvent::ToolCallArgumentsDelta { index, .. } => Some(*index),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(started, [(1, "Shell")]);
+        assert_eq!(argued, [1], "arguments only for a call that was started");
+    }
+
     /// Hole E, 2026-11-29: the refusal fix over a real socket. A local server
     /// answers exactly as Anthropic does when it declines (stop_reason
     /// "refusal", no content block). The provider must end the turn with the
@@ -578,6 +622,34 @@ mod tests {
     /// it would retry four times as a "Server error".
     #[tokio::test]
     async fn a_refusal_over_a_real_socket_shows_the_declined_line() {
+        let mut texts = Vec::new();
+        let mut done = None;
+        for event in stream_canned(concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_t\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-refusal-test\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":12,\"output_tokens\":0}}}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":0}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        ))
+        .await
+        {
+            match event {
+                ModelEvent::TextDelta(text) => texts.push(text),
+                ModelEvent::Done(finish) => done = Some(finish),
+                _ => {}
+            }
+        }
+        let shown = texts.concat();
+        assert!(
+            shown.contains("The model declined this request"),
+            "the declined line must reach the chat; got {shown:?}"
+        );
+        assert!(matches!(done, Some(FinishReason::Stop)), "the turn ends normally; got {done:?}");
+    }
+
+    /// Every event the provider yields when a local server answers `events`.
+    async fn stream_canned(events: &'static str) -> Vec<ModelEvent> {
         use crate::config::ProviderKind;
         use crate::model::{ModelRequest, ModelSpec, PromptSpec};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -610,14 +682,6 @@ mod tests {
                     }
                 }
             }
-            let events = concat!(
-                "event: message_start\n",
-                "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_t\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-refusal-test\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":12,\"output_tokens\":0}}}\n\n",
-                "event: message_delta\n",
-                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":0}}\n\n",
-                "event: message_stop\n",
-                "data: {\"type\":\"message_stop\"}\n\n",
-            );
             let response = format!(
                 "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
                 events.len(),
@@ -653,21 +717,11 @@ mod tests {
             },
         };
         let mut stream = provider.stream(invocation, CancellationToken::new());
-        let mut texts = Vec::new();
-        let mut done = None;
+        let mut seen = Vec::new();
         while let Some(event) = stream.next().await {
-            match event.expect("the refused stream must not be an error") {
-                ModelEvent::TextDelta(text) => texts.push(text),
-                ModelEvent::Done(finish) => done = Some(finish),
-                _ => {}
-            }
+            seen.push(event.expect("a canned stream must not be an error"));
         }
-        let shown = texts.concat();
-        assert!(
-            shown.contains("The model declined this request"),
-            "the declined line must reach the chat; got {shown:?}"
-        );
-        assert!(matches!(done, Some(FinishReason::Stop)), "the turn ends normally; got {done:?}");
+        seen
     }
 
     /// Measured 2026-11-17: every Claude row was sent `output_config.effort`

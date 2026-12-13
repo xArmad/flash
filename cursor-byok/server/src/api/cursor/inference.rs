@@ -703,9 +703,10 @@ enum HoldEnd {
 }
 
 /// Owner, 2026-11-19: a DeepSeek model whose every Go row is out must divert
-/// once to its configured rescue (Hy4 Flash Free) with a visible label, or
-/// hold the turn with a countdown; never end instantly with "no configured
-/// route can serve this request" (F8's 17 dead turns).
+/// once to its configured rescue (whatever free or OpenCode row the rescue
+/// table names) with a visible label, or hold the turn with a countdown; never
+/// end instantly with "no configured route can serve this request" (F8's 17
+/// dead turns).
 ///
 /// Contract `hold-or-divert.md`. Nothing here calls a cooling row, and nothing
 /// here sends a frame: Cursor's two-strike resume guard only spends a strike
@@ -999,6 +1000,14 @@ async fn rescue_for(store: &Store, primary: &str) -> Option<String> {
         );
         return None;
     };
+    if is_retired_row(&target_row) {
+        tracing::warn!(
+            model = %primary,
+            rescue = %target,
+            "configured rescue row has no key; holding instead of diverting"
+        );
+        return None;
+    }
     if primary_row
         .as_ref()
         .is_some_and(|row| row.model_id == target_row.model_id)
@@ -1480,6 +1489,7 @@ async fn resolve_chain(
     let go_rows: Vec<&crate::model::ModelConfig> = rows
         .iter()
         .filter(|row| row.model_hash != primary && same_go_family(primary_row, row))
+        .filter(|row| !is_retired_row(row))
         .collect();
     // DeepSeek Direct is a fallback for a DeepSeek model only. A Claude row
     // (or any other model) never borrows it: on 2026-11-20 Opus 5.5's chain was
@@ -1545,7 +1555,7 @@ async fn resolve_chain(
         {
             continue;
         }
-        if rows.iter().any(|row| row.model_hash == target) {
+        if rows.iter().any(|row| row.model_hash == target && !is_retired_row(row)) {
             extra.push(target.to_owned());
         }
     }
@@ -1602,6 +1612,21 @@ fn is_go_row(row: &crate::model::ModelConfig) -> bool {
         .is_some_and(|host| host == "opencode.ai" || host.ends_with(".opencode.ai"))
 }
 
+/// A row whose key is gone. The bridge HIDES a row instead of deleting it when
+/// its OpenCode key is forgotten or signed out, so an open chat that names it
+/// can finish (owner, 2026-11-29). Such a row still resolves by hash and is
+/// still a legitimate `primary` when a chat picks it, but it must never be a
+/// hop in another row's chain: it can only ever answer "no key", and it would
+/// spend a fallback slot that a live account needed.
+///
+/// Do not confuse this with a hidden CARRIER. Since 2026-12-08 the picker shows
+/// one row per model and every other saved account is a hidden row with a real
+/// key, which MUST stay in the chain; that is what gives automatic routing
+/// between accounts. Only an empty key marks a retired row.
+fn is_retired_row(row: &crate::model::ModelConfig) -> bool {
+    row.api_key.trim().is_empty()
+}
+
 fn is_direct_deepseek(row: &crate::model::ModelConfig) -> bool {
     reqwest::Url::parse(row.base_url.trim())
         .ok()
@@ -1641,7 +1666,7 @@ async fn restore_route_cooldowns(store: &Store, health: &crate::provider::RouteH
     match store.route_cooldowns().await {
         Ok(mut stored) => {
             // A paid-account meter entry must never outlive the rule change for
-            // a free row: hy4-flash-free was cooled for the Go monthly reset
+            // a free row: a `-free` row was cooled for a Go monthly reset
             // (58 h) while the same key still answered it 200. Drop those
             // entries here and write the cleaned table once, so the next turn
             // and the next process start without them.
@@ -2390,7 +2415,7 @@ impl Session {
             .ok()
             .flatten()
             .map(|config| config.model_id);
-        // Every non-Claude row (Gemini, DeepSeek, Hy4, OpenCode) is measured at
+        // Every non-Claude row (Gemini, DeepSeek, OpenCode) is measured at
         // two chars per token. Measured 2026-11-22 and again 2026-12-03: these
         // chats run about 2.04 chars per token, so the four-char estimate called
         // 516k tokens a history that was really ~1.0M, and DeepSeek refused it
@@ -3282,6 +3307,87 @@ fn apply_task_child_effort(model: &mut ModelSpec, effort: String) {
     model.reasoning.enabled = !thinking_off;
 }
 
+/// What the model is told about a call whose result was never recorded.
+const UNANSWERED_CALL_RESULT: &str =
+    "No result was recorded for this tool call: it was interrupted. Run it again if it is still needed.";
+
+/// Makes every stored tool round one a provider accepts: each call has a name
+/// and exactly one result. Every provider refuses a round that breaks this, and
+/// Cursor resends the same history each turn, so one bad round would end the
+/// chat for good (chat cda5bf46, 2026-12-12).
+///
+/// A call with no name was never a call the client could run, so it goes,
+/// together with its result. A named call with no result anywhere is answered
+/// right after its own round. The edit depends only on the stored history, so
+/// the next turn repeats the same bytes and the prompt cache holds.
+///
+/// Returns (calls dropped, calls answered).
+fn repair_tool_rounds(history: &mut Vec<ProjectedMessage>) -> (usize, usize) {
+    let recorded = history
+        .iter()
+        .filter_map(|message| match &message.content {
+            ProjectedContent::ToolResult(result) => Some(result.call_id.clone()),
+            _ => None,
+        })
+        .collect::<std::collections::HashSet<_>>();
+    let (mut dropped, mut answered) = (0, 0);
+    let mut repaired = Vec::with_capacity(history.len());
+    let mut messages = std::mem::take(history).into_iter().peekable();
+    while let Some(mut message) = messages.next() {
+        let message_id = message.message_id.clone();
+        let ProjectedContent::Assistant { text, thinking, calls, .. } = &mut message.content else {
+            repaired.push(message);
+            continue;
+        };
+        let (mut named, nameless): (Vec<_>, Vec<_>) =
+            std::mem::take(calls).into_iter().partition(|call| !call.name.trim().is_empty());
+        for (index, call) in named.iter_mut().enumerate() {
+            call.index = index;
+        }
+        dropped += nameless.len();
+        let orphaned = |call_id: &str| {
+            nameless.iter().any(|call| call.call_id == call_id)
+                && !named.iter().any(|call| call.call_id == call_id)
+        };
+        let unanswered = named
+            .iter()
+            .filter(|call| !recorded.contains(&call.call_id))
+            .map(|call| (call.call_id.clone(), call.name.clone()))
+            .collect::<Vec<_>>();
+        calls.clone_from(&named);
+        let empty = named.is_empty() && text.is_empty() && thinking.is_empty();
+        if !empty {
+            repaired.push(message);
+        }
+        while let Some(next) = messages.next_if(|next| matches!(next.content, ProjectedContent::ToolResult(_))) {
+            let keep = match &next.content {
+                ProjectedContent::ToolResult(result) => !orphaned(&result.call_id),
+                _ => true,
+            };
+            if keep {
+                repaired.push(next);
+            }
+        }
+        answered += unanswered.len();
+        for (index, (call_id, name)) in unanswered.into_iter().enumerate() {
+            repaired.push(ProjectedMessage {
+                message_id: format!("{message_id}:unanswered:{index}"),
+                role: Role::Tool,
+                content: ProjectedContent::ToolResult(ToolResultContent {
+                    call_id,
+                    name,
+                    content: UNANSWERED_CALL_RESULT.into(),
+                    is_error: true,
+                    image: None,
+                    provider_parts: Vec::new(),
+                }),
+            });
+        }
+    }
+    *history = repaired;
+    (dropped, answered)
+}
+
 fn build_model_request(
     request: &inf::InferenceStreamRequest,
     hash: &str,
@@ -3391,6 +3497,10 @@ fn build_model_request_at(
             }
             _ => {}
         }
+    }
+    let (dropped, answered) = repair_tool_rounds(&mut history);
+    if dropped > 0 || answered > 0 {
+        tracing::warn!(dropped, answered, "repaired tool calls the stored history left without an id or a result");
     }
     // A window reload resumes the in-flight turn with the assistant's last
     // response at the end of the history. Rebuild the continuation user turn
@@ -4370,6 +4480,128 @@ mod tests {
             data_binary: message.encode_to_vec(),
         };
         assert!(decode_append(&request, false).is_some());
+    }
+
+    /// Measured 2026-12-12, chat cda5bf46: Claude called Anthropic's own
+    /// web_search four times beside one Shell call. The engine streamed those
+    /// four to Cursor with no id and no name, Cursor stored one result for all
+    /// four, and every later turn was refused with "tool_use ids were found
+    /// without tool_result blocks". The stored history cannot be edited, so the
+    /// engine must send one the provider accepts.
+    #[test]
+    fn nameless_calls_in_a_stored_history_are_dropped_with_their_result() {
+        let call = |id: &str, name: &str| inf::InferenceToolCall {
+            tool_call_id: id.into(),
+            tool_name: name.into(),
+            args: Some(prost_types::Struct::default()),
+            raw_tool_call_args: None,
+        };
+        let request = inf::InferenceStreamRequest {
+            messages: vec![
+                text_message(1, "research it".into()),
+                inf::InferenceCoreMessage {
+                    role: 2,
+                    tool_calls: vec![
+                        call("", ""),
+                        call("toolu_shell", "Shell"),
+                        call("", ""),
+                        call("", ""),
+                        call("", ""),
+                    ],
+                    ..Default::default()
+                },
+                tool_result_message("", "tool not found".into()),
+                tool_result_message("toolu_shell", "dates".into()),
+                text_message(1, "try again".into()),
+            ],
+            ..Default::default()
+        };
+        let built = build_model_request(&request, "hash", &None, Some(1_000_000), false).unwrap();
+        let calls = built
+            .history
+            .iter()
+            .filter_map(|message| match &message.content {
+                ProjectedContent::Assistant { calls, .. } => Some(calls),
+                _ => None,
+            })
+            .flatten()
+            .map(|call| call.call_id.as_str())
+            .collect::<Vec<_>>();
+        let results = built
+            .history
+            .iter()
+            .filter_map(|message| match &message.content {
+                ProjectedContent::ToolResult(result) => Some(result.call_id.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(calls, ["toolu_shell"]);
+        assert_eq!(results, ["toolu_shell"], "one result per call, none left over");
+    }
+
+    /// A call the client never answered (a stop or crash mid-round) poisons the
+    /// chat the same way on every provider. It is answered in place, before the
+    /// next message, and a round that is complete is left exactly as it was.
+    #[test]
+    fn an_unanswered_call_gets_a_result_and_a_complete_round_is_untouched() {
+        let request = inf::InferenceStreamRequest {
+            messages: vec![
+                text_message(1, "start".into()),
+                tool_call_message("done"),
+                tool_result_message("done", "ok".into()),
+                tool_call_message("cut"),
+                text_message(1, "continue".into()),
+            ],
+            ..Default::default()
+        };
+        let built = build_model_request(&request, "hash", &None, Some(1_000_000), false).unwrap();
+        let shape = built
+            .history
+            .iter()
+            .map(|message| match &message.content {
+                ProjectedContent::Assistant { calls, .. } => format!("call {}", calls[0].call_id),
+                ProjectedContent::ToolResult(result) => format!("result {}", result.call_id),
+                ProjectedContent::Parts(_) => "user".into(),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            shape,
+            ["user", "call done", "result done", "call cut", "result cut", "user"]
+        );
+        assert!(matches!(
+            &built.history[2].content,
+            ProjectedContent::ToolResult(result) if result.content == "ok" && !result.is_error
+        ));
+    }
+
+    /// Measured 2026-12-12: with every DeepSeek account out, the chain still
+    /// called a signed-out row through `model_fallbacks` and then diverted to
+    /// the retired Hy4 row. Neither has a key, so both could only answer 401.
+    #[tokio::test]
+    async fn a_row_without_a_key_is_never_an_override_hop_or_a_rescue() {
+        let store = retry_test_store().await;
+        let go1 = store.create_model(&ordered_go("DeepSeek V4.1 Flash (Go 1)", 0)).await.unwrap();
+        let mut retired = fallback_model_input_at(
+            "https://api.retired.example/v1",
+            "Hy4 Flash Free",
+            "hy4-flash-free",
+        );
+        retired.api_key = "signed-out".into();
+        let retired = store.create_model(&retired).await.unwrap();
+        store.retire_model_key(&retired.model_hash).await.unwrap();
+        let target = std::collections::BTreeMap::from([(
+            go1.model_hash.clone(),
+            retired.model_hash.clone(),
+        )]);
+        store.set_model_fallbacks(target.clone()).await.unwrap();
+        store.set_model_rescues(target).await.unwrap();
+        let mut invocation = retry_invocation();
+        invocation.request.model.model_id = go1.model_hash.clone();
+        let chain = resolve_chain(&store, &invocation, None, &crate::provider::Meters::new(), 0)
+            .await
+            .unwrap();
+        assert_eq!(chain, vec![go1.model_hash.clone()]);
+        assert_eq!(rescue_for(&store, &go1.model_hash).await, None);
     }
 
     #[test]
@@ -6658,8 +6890,15 @@ mod tests {
 
     /// The owner's draft: "Add a cooldown so a recently-refused account gets
     /// skipped for a while instead of retried on every call."
+    ///
+    /// 2026-12-11: the skip must not become a freeze. A row whose only block is
+    /// the meter is probed ONCE before the turn ends, because a cached reading
+    /// is not the provider's answer (a key reading "monthly 100%" answered 200
+    /// while this turn ended "no configured route"). Once that probe also
+    /// refuses, the turn is held for the reset and ends with the one named
+    /// message that carries display labels and absolute local resets.
     #[tokio::test]
-    async fn the_whole_chain_cooling_fails_fast_with_one_message() {
+    async fn the_whole_chain_cooling_probes_one_row_then_fails_fast_with_one_message() {
         let store = retry_test_store().await;
         let dry = store
             .create_model(&ordered_go("Go row", 0))
@@ -6701,7 +6940,7 @@ mod tests {
         let provider = PreEventRetryProvider::with_health(
             Arc::new(FallbackScriptedProvider {
                 seen: seen.clone(),
-                refuse: vec![dry.model_hash.clone(), live.model_hash.clone()],
+                refuse: vec![dry.model_hash.clone(), live.model_hash.clone(), live.model_hash.clone(), live.model_hash.clone()],
             }),
             store,
             health,
@@ -6865,6 +7104,87 @@ mod tests {
 
     /// A Go row added to the store joins the chain with no settings edit: the
     /// chain is derived from the rows, not from `model_fallbacks`.
+    ///
+    /// Owner 2026-12-08: "they shouldnt exist bro, we have automatic routing
+    /// between accounts ... i dont want that shit". The picker therefore shows
+    /// ONE row per model and every other saved account is a hidden carrier. This
+    /// pins the fact that makes that safe: a hidden row is NOT filtered out of
+    /// the failover chain, and a hidden row can still be resolved by hash. If a
+    /// future change made `resolve_chain` or `store.model` read
+    /// `visible_models()`, hiding the carriers would silently stop failover —
+    /// which is exactly the failure this test exists to prevent.
+    #[tokio::test]
+    async fn hidden_carrier_rows_still_serve_and_still_fail_over() {
+        let store = retry_test_store().await;
+        // The visible row, then three hidden carriers of the same model, each
+        // on its own key, sorted below every visible row.
+        let mut primary = ordered_go("DeepSeek V4.1 Flash 1017", 0);
+        primary.hidden = false;
+        let visible = store.create_model(&primary).await.unwrap();
+        let mut carrier2 = ordered_go("DeepSeek V4.1 Flash 1017", 1001);
+        carrier2.hidden = true;
+        carrier2.api_key = "carrier-2".into();
+        let carrier2 = store.create_model(&carrier2).await.unwrap();
+        let mut carrier3 = ordered_go("DeepSeek V4.1 Flash 1017", 1002);
+        carrier3.hidden = true;
+        carrier3.api_key = "carrier-3".into();
+        let carrier3 = store.create_model(&carrier3).await.unwrap();
+
+        // The picker shows one row for the model.
+        let visible_rows = store.visible_models().await.unwrap();
+        assert_eq!(
+            visible_rows
+                .iter()
+                .filter(|row| row.model_id == "deepseek-v4.1-flash")
+                .count(),
+            1,
+            "the owner's exact complaint: one picker entry, not one per account"
+        );
+
+        // The chain from the visible row reaches both hidden carriers.
+        let mut invocation = retry_invocation();
+        invocation.request.model.model_id = visible.model_hash.clone();
+        let chain = resolve_chain(&store, &invocation, None, &crate::provider::Meters::new(), 0)
+            .await
+            .unwrap();
+        for carrier in [&carrier2, &carrier3] {
+            assert!(
+                chain.contains(&carrier.model_hash),
+                "hidden carrier {} is missing from the failover chain: {chain:?}",
+                carrier.model_hash
+            );
+        }
+        assert_eq!(chain[0], visible.model_hash, "the picked row stays first");
+
+        // A chat that already names a hidden carrier keeps resolving it.
+        assert!(
+            store.model(&carrier2.model_hash).await.unwrap().is_some(),
+            "a hidden row must stay resolvable by hash for a chat that names it"
+        );
+
+        // A RETIRED row (its key was blanked when the account was removed) is
+        // still resolvable, but must never take a hop in the chain. The API
+        // refuses an empty key, which is why the bridge blanks it in SQL, so
+        // this writes the row and then retires it the same way.
+        let mut retiring = ordered_go("DeepSeek V4.1 Flash 1017", 1003);
+        retiring.hidden = true;
+        retiring.api_key = "retired-carrier".into();
+        let retired = store.create_model(&retiring).await.unwrap();
+        store.retire_model_key(&retired.model_hash).await.unwrap();
+        invocation.request.model.model_id = visible.model_hash.clone();
+        let chain = resolve_chain(&store, &invocation, None, &crate::provider::Meters::new(), 0)
+            .await
+            .unwrap();
+        assert!(
+            !chain.contains(&retired.model_hash),
+            "a row with no key must not spend a fallback slot: {chain:?}"
+        );
+        assert!(
+            store.model(&retired.model_hash).await.unwrap().is_some(),
+            "the retired row stays resolvable so an open chat naming it does not lose its row"
+        );
+    }
+
     #[tokio::test]
     async fn a_new_go_row_joins_the_chain_without_a_settings_change() {
         let store = retry_test_store().await;
@@ -8156,9 +8476,9 @@ mod tests {
         // makes it a fallback rather than another account for the same row.
         let rescue = store
             .create_model(&fallback_model_input_at(
-                "https://api.hy4.example/v1",
-                "Hy4 Flash Free",
-                "hy4-flash-free",
+                "https://api.subq.example/v1",
+                "SubQ Savant 1.4 Free",
+                "subq-savant-1.4-free",
             ))
             .await
             .unwrap();

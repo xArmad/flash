@@ -74,7 +74,14 @@ function worker(name, body) {
 function run(file, args = []) {
   return new Promise((resolve, reject) => {
     const p = spawn(process.execPath, [file, ...args], { env: env(), stdio: "ignore", windowsHide: true });
-    p.on("exit", (code) => (code === 0 ? resolve() : reject(new Error(`${path.basename(file)} exit ${code}`))));
+    // A RACING worker is allowed to lose. `clear` can win and make a revert or an
+    // adoption a no-op, and the goal layer may refuse a write with a non-zero exit -
+    // that is the scenario under test, not a failure. What is asserted is the
+    // OUTCOME (no goal recreated beside its tombstone, one adoption, a write not
+    // lost), never the racer's exit code. Rejecting here made this proof flaky under
+    // load: it passed 8 times then failed on the 9th purely because the timing
+    // changed which worker won.
+    p.on("exit", (code) => resolve({ code }));
     p.on("error", reject);
   });
 }

@@ -40,7 +40,7 @@ check(
 );
 check(
   "only appended when the caller's tools do not already include a web_search name",
-  /hasWebSearch\s*=\s*body\.tools\.some/.test(src)
+  /hasWebSearch\s*=\s*clientHas\("websearch"\)/.test(src)
     && /if \(!hasWebSearch\)/.test(src),
 );
 
@@ -68,6 +68,21 @@ if (typeof mod.apiRequestBody !== "function") {
     "case A: the caller's web_search is kept, no server variant appended",
     toolNamesA.filter((n) => n === "web_search").length === 1
       && !bodyA.tools.some((t) => t.type === "web_search_20250305"),
+  );
+
+  // Case 1b: Cursor's native spelling. Registering both let the model send a
+  // search to the server-side tool, which broke chat cda5bf46 on 2026-12-12.
+  const bodyNative = mod.apiRequestBody({
+    model: "claude-opus-5-5",
+    messages: [{ role: "user", content: "hi" }],
+    tools: [
+      { name: "WebSearch", description: "Cursor web search", input_schema: { type: "object" } },
+      { name: "WebFetch", description: "Cursor web fetch", input_schema: { type: "object" } },
+    ],
+  });
+  check(
+    "case A2: Cursor's WebSearch / WebFetch are kept, no server variants appended",
+    bodyNative.tools.map((t) => t.name).join() === "WebSearch,WebFetch",
   );
 
   // Case 2: the engine omits web_search entirely.

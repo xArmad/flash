@@ -92,12 +92,17 @@ pub(crate) struct RouteAvailability {
     /// A row whose cooldown expired but whose half-open probe another turn
     /// holds is *not* available: it is waited on, never re-probed.
     pub(crate) probe_reserved_until_ms: Option<u64>,
+    /// The cooldown was armed by the provider METER, not by this provider
+    /// refusing a real call. A meter is a cached opinion and one live call may
+    /// replace it; a real refusal is the provider's own answer and is kept.
+    pub(crate) metered: bool,
 }
 
 impl RouteAvailability {
     pub(crate) const AVAILABLE: Self = Self {
         cooling_until_ms: None,
         probe_reserved_until_ms: None,
+        metered: false,
     };
 
     pub(crate) fn at_ms(self, now_ms: u64) -> Option<u64> {
@@ -330,6 +335,15 @@ fn rate_limit_decision(failure: &Failure, context: &DecisionContext<'_>) -> Deci
     if hint.is_some_and(|wait| wait > MAX_RATE_LIMIT_WAIT_MS) {
         return hop_or_exhausted(context);
     }
+    // Measured 2026-12-11: OpenCode answers a capped account with a 429 whose
+    // body names the exhausted window ("GoUsageLimitError ... usage limit
+    // reached (monthly, resets in 8d 8h)"). That is a capacity fact about the
+    // account, not a burst: retrying the same row for ~30 s only delays the
+    // hand-over and, with five accounts, ends as "no configured route". A
+    // refusal that names its own reset hops at once, like any quota.
+    if is_quota(&failure.message.to_ascii_lowercase()) {
+        return hop_or_exhausted(context);
+    }
     if context.rate_attempt >= MAX_RATE_LIMIT_RETRIES {
         tracing::warn!(
             route = %failure.route_id,
@@ -405,6 +419,32 @@ fn next_available(context: &DecisionContext<'_>) -> Option<String> {
         .map(|(_, route)| route.clone())
 }
 
+/// The hop when the only thing blocking the next row is the meter. Measured
+/// 2026-12-11: every OpenCode account but one read "monthly 100%" from the
+/// meter, that one answered 200 on a live call, and the turn ended "no
+/// configured route" instead of trying it. A meter reading is a cached
+/// opinion; the provider's own answer to a real call replaces it. Only a
+/// cooling row is handed over here: a row reserved by another turn's probe
+/// lease is never double-probed, and a row with no cooldown is `next_available`'s.
+pub(crate) fn next_meter_blocked(context: &DecisionContext<'_>) -> Option<String> {
+    let index = context
+        .chain
+        .iter()
+        .position(|route| route == context.route_id)?;
+    context
+        .chain
+        .iter()
+        .enumerate()
+        .skip(index + 1)
+        .find(|(_, route)| {
+            let availability = (context.cooldowns)(route, context.now_ms);
+            availability.metered
+                && availability.cooling_until_ms.is_some()
+                && availability.probe_reserved_until_ms.is_none()
+        })
+        .map(|(_, route)| route.clone())
+}
+
 fn exhausted_decision(context: &DecisionContext<'_>) -> Decision {
     let cap = context.now_ms.saturating_add(EXHAUSTION_HOLD_CAP_MS);
     let until = earliest_reset(context).map(|reset| reset.min(cap));
@@ -416,6 +456,24 @@ fn exhausted_decision(context: &DecisionContext<'_>) -> Decision {
             return Decision {
                 outcome: DecisionOutcome::Divert,
                 target: Some(rescue.to_owned()),
+                hold_until_ms: None,
+                wait_ms: None,
+            };
+        }
+    }
+    // Nothing has no cooldown. Before ending or holding the turn, spend one
+    // attempt on a row the METER alone is holding back: a cached reading is not
+    // the provider's answer, and one live call settles it (2026-12-11: a key
+    // reading "monthly 100%" answered 200 while the turn ended "no route").
+    if let Some(next) = next_meter_blocked(context) {
+        if !context.attempts.iter().any(|route| route == &next) {
+            tracing::info!(
+                route = %next,
+                "every row is metered out; probing this one instead of ending the turn"
+            );
+            return Decision {
+                outcome: DecisionOutcome::RetrySameGroup,
+                target: Some(next),
                 hold_until_ms: None,
                 wait_ms: None,
             };
@@ -741,6 +799,98 @@ mod tests {
         assert_eq!(decision.target.as_deref(), Some("go-2"), "a quota window hops");
     }
 
+    /// Measured 2026-12-11: OpenCode answers a capped account with a 429 whose
+    /// body names the exhausted window ("GoUsageLimitError ... usage limit
+    /// reached (monthly, resets in 8d 8h)"). The engine retried that same row
+    /// six or seven times before handing over, then ended "no configured
+    /// route" while another account had quota. A 429 that names its own reset
+    /// is a capacity fact and must hop on the first answer.
+    #[test]
+    fn a_429_that_names_its_reset_hops_at_once_instead_of_retrying() {
+        let failure = classify_failure(
+            &crate::Error::Provider(
+                "provider error: OpenAI Chat 429 Too Many Requests: {\"type\":\"error\",\"error\":{\"type\":\"GoUsageLimitError\",\"message\":\"OpenCode Go usage limit reached (monthly, resets in 8d 8h)\"}}".into(),
+            ),
+            Some(429),
+            None,
+            "go-1",
+        );
+        assert_eq!(
+            failure.kind,
+            FailureKind::Quota,
+            "an OpenCode usage-limit body is a quota fact, not a burst"
+        );
+        let chain = vec!["go-1".to_string(), "go-2".to_string()];
+        // First attempt, no retries spent: it must already target the next row.
+        let context = context("go-1", &chain, None, &[], 1_000_000);
+        let decision = decide(&failure, &context);
+        assert_eq!(decision.outcome, DecisionOutcome::RetrySameGroup);
+        assert_eq!(
+            decision.target.as_deref(),
+            Some("go-2"),
+            "a named reset hops on the first answer, never six retries on the same account"
+        );
+        assert_eq!(decision.wait_ms, None, "a hop is immediate; no burst backoff");
+    }
+
+    /// Measured 2026-12-11: every OpenCode account but one read "monthly 100%"
+    /// from the meter, that one answered 200 on a live call, and the turn ended
+    /// "no configured route". A metered row must be tried once before a turn
+    /// fails; the provider's own answer replaces the cached reading.
+    #[test]
+    fn a_meter_blocked_row_is_probed_before_the_turn_ends() {
+        let chain = vec!["go-1".to_string(), "go-2".to_string()];
+        let now = 1_000_000u64;
+        let cooldowns = |route: &str, now_ms: u64| {
+            if route == "go-2" {
+                RouteAvailability {
+                    cooling_until_ms: Some(now_ms + 6 * 24 * 60 * 60_000),
+                    probe_reserved_until_ms: None,
+                    metered: true,
+                }
+            } else {
+                RouteAvailability::AVAILABLE
+            }
+        };
+        let attempts: Vec<String> = Vec::new();
+        let context = DecisionContext {
+            route_id: "go-1",
+            chain: &chain,
+            cursor: 0,
+            cooldowns: &cooldowns,
+            rescue: None,
+            attempts: &attempts,
+            now_ms: now,
+            emitted: false,
+            cancellation: false,
+            on_fallback: false,
+            rate_attempt: 0,
+        };
+        let quota = classify_failure(
+            &crate::Error::Provider(
+                "provider error: OpenAI Chat 429 Too Many Requests: usage limit reached (monthly, resets in 8d 8h)".into(),
+            ),
+            Some(429),
+            None,
+            "go-1",
+        );
+        let decision = decide(&quota, &context);
+        assert_eq!(decision.outcome, DecisionOutcome::RetrySameGroup);
+        assert_eq!(
+            decision.target.as_deref(),
+            Some("go-2"),
+            "a metered-out row is tried once instead of ending the turn"
+        );
+        // Once it has been tried, the same state must not loop on it.
+        let tried = vec!["go-2".to_string()];
+        let after = DecisionContext { attempts: &tried, ..context };
+        assert_ne!(
+            decide(&quota, &after).target.as_deref(),
+            Some("go-2"),
+            "a row already tried this turn is not probed again"
+        );
+    }
+
     #[test]
     fn a_rate_limit_gives_up_on_the_row_after_its_retries() {
         let failure = classify_failure(
@@ -812,6 +962,7 @@ mod tests {
         let reserved = |_route: &str, _now: u64| RouteAvailability {
             cooling_until_ms: None,
             probe_reserved_until_ms: Some(1_030_000),
+            metered: false,
         };
         context.cooldowns = &reserved;
         let decision = decide(&failure, &context);
@@ -835,6 +986,7 @@ mod tests {
         let cooling = |_route: &str, _now: u64| RouteAvailability {
             cooling_until_ms: Some(1_500_000),
             probe_reserved_until_ms: None,
+            metered: false,
         };
         let available = |route: &str, _now: u64| {
             if route == "rescue" {
@@ -843,6 +995,7 @@ mod tests {
                 RouteAvailability {
                     cooling_until_ms: Some(1_500_000),
                     probe_reserved_until_ms: None,
+                    metered: false,
                 }
             }
         };
@@ -868,6 +1021,7 @@ mod tests {
         let cooling = |_route: &str, _now: u64| RouteAvailability {
             cooling_until_ms: Some(1_200_000),
             probe_reserved_until_ms: None,
+            metered: false,
         };
         context.cooldowns = &cooling;
         let decision = decide(&failure, &context);
@@ -885,6 +1039,7 @@ mod tests {
         let far = |_route: &str, _now: u64| RouteAvailability {
             cooling_until_ms: Some(1_000_000 + 58 * 60 * 60 * 1000),
             probe_reserved_until_ms: None,
+            metered: false,
         };
         context.cooldowns = &far;
         let decision = decide(&failure, &context);

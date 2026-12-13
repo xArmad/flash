@@ -49,7 +49,19 @@ function positiveLimit(value, fallback) {
   const n = Number(value);
   return Number.isFinite(n) && n > 0 ? n : fallback;
 }
+/**
+ * Cursor's loop_count ceiling. NO LONGER used to stop a goal - see the note in
+ * `runOnce`. A client counter that stops incrementing is not a spent budget, and
+ * stopping on it silenced a live chat for 88 minutes. The real bound is the prompt
+ * ledger (`MAX_FOLLOWUPS_PER_HOUR`), counted from prompts actually emitted.
+ */
 export const MAX_FOLLOWUP_LOOPS = positiveLimit(process.env.FLASH_GOAL_MAX_LOOPS, 25);
+/**
+ * How many consecutive "waiting" skips before the hook asks for a status report.
+ * A skip means no new turn, so a repeated waiting match used to silence a goal for
+ * ever (a real 45-minute outage). Three is enough to be sure it is not a one-off.
+ */
+export const WAITING_SKIP_LIMIT = positiveLimit(process.env.FLASH_GOAL_WAITING_SKIPS, 3);
 /**
  * The second, independent cap: prompts one continuous run may receive in a
  * rolling hour, whatever Cursor's `loop_count` says (an older client, or one
@@ -101,6 +113,34 @@ export function recordText(o) {
     } else if (b.type === "thinking" && b.thinking) parts.push(String(b.thinking).slice(0, 800));
   };
   // A single content object (not an array) is a block too, or its text is lost.
+  if (blocks && typeof blocks === "object" && !Array.isArray(blocks)) push(blocks);
+  else if (Array.isArray(blocks)) for (const b of blocks) push(b);
+  else if (typeof blocks === "string") parts.push(blocks);
+  return parts.join("\n").trim();
+}
+
+/**
+ * Only the agent's OWN words from a turn: its text and thinking, never tool inputs
+ * or tool results.
+ *
+ * The waiting guard reads the agent's intent, and a turn's transcript also contains
+ * every file it read and every command it printed. Judging "is this turn waiting?"
+ * on that text let SOURCE CODE silence a live goal: this very file's comment
+ * (`// verb like "finish": "The subagents will report back when they finish"`) was
+ * read as the agent announcing it was waiting, and the goal skipped for 23 minutes
+ * until the next turn arrived.
+ */
+export function assistantWords(o) {
+  if (!o || typeof o !== "object") return "";
+  if (o.type === "turn_ended") return "";
+  const blocks = o?.message?.content ?? o?.content ?? o?.text ?? "";
+  const parts = [];
+  const push = (b) => {
+    if (!b || typeof b !== "object") { if (typeof b === "string") parts.push(b); return; }
+    if (b.type === "text" && b.text) parts.push(String(b.text));
+    else if (b.type === "thinking" && b.thinking) parts.push(String(b.thinking).slice(0, 800));
+    // tool_use and tool_result are deliberately dropped.
+  };
   if (blocks && typeof blocks === "object" && !Array.isArray(blocks)) push(blocks);
   else if (Array.isArray(blocks)) for (const b of blocks) push(b);
   else if (typeof blocks === "string") parts.push(blocks);
@@ -217,9 +257,69 @@ export function turnsFromTranscript(file, { bytes = 400000, turns = 2 } = {}) {
   }
 }
 
-/** Everything the turn surfaced, from whatever the hook gave us. */
-export function turnTextFrom(payload) {
+/**
+ * The newest turn's ASSISTANT WORDS only, for the waiting guard.
+ *
+ * The guard asks "did the agent say it is waiting for something?". Reading the whole
+ * turn text answered that question with whatever the agent had PRINTED - file
+ * contents, command output, its own source. Live failure: this file's comment
+ * ("verb like finish: The subagents will report back when they finish") was read as
+ * the agent announcing it was waiting, and a real goal skipped until the next turn.
+ *
+ * Returns "" when the transcript is unreadable, so the guard fails open (prompting).
+ */
+export function assistantWordsFromTranscript(file, { bytes = 400000, turns = 1 } = {}) {
+  try {
+    let st;
+    try { st = fs.statSync(file); } catch { return ""; }
+    if (!st.isFile()) return "";
+    const groups = [];
+    let current = [];
+    for (const o of rowsOf(file, bytes)) {
+      if (o && o.type === "turn_ended") {
+        groups.push(current);
+        current = [];
+      } else {
+        current.push(o);
+      }
+    }
+    if (current.length) groups.push(current);
+    const complete = groups.filter((rows) => rows.length);
+    const picked = complete.slice(-Math.max(1, turns));
+    const joined = picked.map((rows) => rows.map(assistantWords).filter(Boolean).join("\n")).join("\n");
+    return joined.length > 200000 ? joined.slice(-200000) : joined;
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * The assistant's own words for this turn, from whichever source the payload has.
+ * Plain-string transcripts count as the agent's words; a payload `transcript` field
+ * does too. A path is read assistant-only.
+ */
+export function assistantTurnText(payload) {
   if (typeof payload === "string") return payload.slice(0, 200000);
+  const p = payload || {};
+  for (const key of ["transcript", "text", "response", "final_message"]) {
+    const v = p[key];
+    if (typeof v === "string" && v.trim()) return v.slice(0, 200000);
+  }
+  if (Array.isArray(p.messages) && p.messages.length) {
+    const rows = p.messages.filter((m) => m && typeof m === "object");
+    const assistant = rows.filter((m) => /assistant|agent|model/i.test(String(m.role || "")));
+    const picked = assistant.length ? assistant : rows.length > 1 ? rows.slice(0, -1) : rows;
+    return picked.map((m) => assistantWords(m)).filter(Boolean).slice(-2).join("\n\n").slice(0, 200000);
+  }
+  if (typeof p.transcript_path === "string") {
+    const file = transcriptFileFrom(p.transcript_path, p);
+    if (file) return assistantWordsFromTranscript(file);
+  }
+  return "";
+}
+
+/** Everything the turn surfaced, from whatever the hook gave us. */
+export function turnTextFrom(payload) {  if (typeof payload === "string") return payload.slice(0, 200000);
   const p = payload || {};
   for (const key of ["transcript", "text", "response", "final_message"]) {
     const v = p[key];
@@ -287,6 +387,29 @@ function parsePayload(raw) {
 }
 
 /**
+ * The judge failed. Attach goal-ask's machine-readable verdict, if it printed one.
+ *
+ * This existed at ONE throw site and the two inside the persisted-config path (the
+ * DeepSeek one every chat actually uses) were left throwing a plain Error. Result: the
+ * hook could not tell one dead account from a spent provider, and a Whop chat paused
+ * "judge provider out of quota" while the fresh 5th account sat unused. Every site now
+ * goes through here, so a future path cannot silently lose the distinction again.
+ */
+function judgeExitError(res) {
+  const error = new Error(`judge exited ${res.status}: ${(res.stderr || "").slice(0, 300)}`);
+  const structured = String(res.stderr || "").match(/goal-ask verdict: (\{[^\n]*\})/);
+  if (structured) {
+    try {
+      const facts = JSON.parse(structured[1]);
+      error.allQuota = facts.allQuota === true;
+      error.rows = Number(facts.rows) || 0;
+      error.outcomes = Array.isArray(facts.outcomes) ? facts.outcomes : [];
+    } catch { /* a malformed line just leaves the error plain */ }
+  }
+  return error;
+}
+
+/**
  * Ask the judge. `judgeCmd` may be an argv array ([exe, ...args]), the word
  * "node" (our goal-ask through Flash), or a custom command string (our own
  * config). With nothing configured the judge is goal-ask through this same
@@ -313,7 +436,7 @@ export function askJudge(prompt, judgeCmd) {
         if (effort) args.push("--effort", effort);
         const res = spawnSync(process.execPath, args, opts);
         if (res.error) throw new Error(`judge failed to start: ${res.error.message}`);
-        if (res.status !== 0) throw new Error(`judge exited ${res.status}: ${(res.stderr || "").slice(0, 300)}`);
+        if (res.status !== 0) throw judgeExitError(res);
         const verdict = goal.parseVerdict(res.stdout);
         if (!verdict) throw new Error(`judge answer is not a verdict: ${String(res.stdout).slice(0, 200)}`);
         const m = String(res.stderr || "").match(/goal-ask usage: (\{[^\n]*\})/);
@@ -323,7 +446,7 @@ export function askJudge(prompt, judgeCmd) {
       if (cfg?.model && cfg.judge === "claude") {
         const res = spawnSync(process.execPath, [path.join(HERE, "goal-ask.mjs"), "--model", String(cfg.model)], opts);
         if (res.error) throw new Error(`judge failed to start: ${res.error.message}`);
-        if (res.status !== 0) throw new Error(`judge exited ${res.status}: ${(res.stderr || "").slice(0, 300)}`);
+        if (res.status !== 0) throw judgeExitError(res);
         const verdict = goal.parseVerdict(res.stdout);
         if (!verdict) throw new Error(`judge answer is not a verdict: ${String(res.stdout).slice(0, 200)}`);
         return verdict;
@@ -334,6 +457,16 @@ export function askJudge(prompt, judgeCmd) {
   }
   const cmd = judgeCmd ?? process.env.FLASH_GOAL_JUDGE ?? "node";
   if (!cmd) throw new Error("no judge configured (FLASH_GOAL_JUDGE)");
+  // Defaulting to goal-ask with NO flags meant "the Claude transport", so a missing
+  // or unreadable goal-judge.json silently spent the owner's Claude quota instead of
+  // using the DeepSeek rows they configured - observed live as a weekly-limit pause
+  // with no provider named. A choice that cannot be read is an error, not a switch.
+  if (judgeCmd === undefined && (cmd === "node" || cmd === "")) {
+    throw new Error(
+      "judge not configured: no goal-judge.json beside the goal store, and no FLASH_GOAL_JUDGE. " +
+        "Run `node bridge/goal-judge.mjs deepseek` (or `claude`) to choose a provider.",
+    );
+  }
   let res;
   if (Array.isArray(cmd)) {
     res = spawnSync(cmd[0], cmd.slice(1), opts);
@@ -356,7 +489,7 @@ export function askJudge(prompt, judgeCmd) {
     res = spawnSync(exe, rest, opts);
   }
   if (res.error) throw new Error(`judge failed to start: ${res.error.message}`);
-  if (res.status !== 0) throw new Error(`judge exited ${res.status}: ${(res.stderr || "").slice(0, 300)}`);
+  if (res.status !== 0) throw judgeExitError(res);
   const verdict = goal.parseVerdict(res.stdout);
   if (!verdict) throw new Error(`judge answer is not a verdict: ${String(res.stdout).slice(0, 200)}`);
   // Token accounting: goal-ask writes its usage on stderr as "goal-ask usage: {...}".
@@ -384,6 +517,47 @@ function hookStateDir() {
 function turnClaimName(conversationId, turnKey) {
   const hash = createHash("sha256").update(`${conversationId}\u0000${turnKey}`).digest("hex").slice(0, 24);
   return `${hash}.turn`;
+}
+
+/** Where the winning process publishes its answer for a turn. */
+function turnAnswerName(conversationId, turnKey) {
+  return turnClaimName(conversationId, turnKey).replace(/\.turn$/, ".answer.json");
+}
+
+/** Publish this turn's answer, so a losing process can echo it. */
+function publishTurnAnswer(conversationId, turnKey, message) {
+  if (!turnKey) return;
+  const dir = hookStateDir();
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, turnAnswerName(conversationId, turnKey));
+    if (message) fs.writeFileSync(file, JSON.stringify({ message }), { flag: "w" });
+    else fs.writeFileSync(file, JSON.stringify({ message: "" }), { flag: "w" });
+  } catch { /* publishing is best-effort */ }
+}
+
+/**
+ * After losing the claim, wait for the winner's answer and return it.
+ *
+ * Cursor keeps one stop response, and the loser's empty `{}` winning is what
+ * silenced a live goal. Being synchronous (the stop hook must finish in-process),
+ * this polls the answer file with a bounded budget: long enough for a judge call to
+ * land, short enough to stay inside Cursor's timeout. Returns null when no answer
+ * was published, so the caller can judge instead of pretending there was none.
+ */
+function waitForTurnAnswer(conversationId, turnKey, { waitMs = 240000, stepMs = 150 } = {}) {
+  if (!turnKey) return null;
+  const file = path.join(hookStateDir(), turnAnswerName(conversationId, turnKey));
+  const started = Date.now();
+  const sleeper = new Int32Array(new SharedArrayBuffer(4));
+  while (Date.now() - started < waitMs) {
+    try {
+      const doc = JSON.parse(fs.readFileSync(file, "utf8"));
+      if (doc && typeof doc.message === "string") return doc.message;
+    } catch { /* not published yet */ }
+    Atomics.wait(sleeper, 0, 0, stepMs); // a real synchronous sleep
+  }
+  return null;
 }
 
 /**
@@ -414,8 +588,7 @@ function claimTurn(conversationId, turnKey) {
 }
 
 /** Keep the claim folder bounded: drop markers nobody could repeat against. */
-function pruneClaims(dir) {
-  let names = [];
+function pruneClaims(dir) {  let names = [];
   try { names = fs.readdirSync(dir).filter((n) => n.endsWith(".turn")); } catch { return; }
   if (names.length < 200) return;
   const now = Date.now();
@@ -504,23 +677,35 @@ export function judgeQuotaFailure(text) {
   const notice = /quota exceeded/i.test(s) && /\b(usage limit|usage limits|no api credit|balance)/i.test(s);
   const raw = [
     /\bHTTP\s*(429|402)\b/i,
+    // A bare `402` in a provider message is a payment/quota answer. The live case was
+    // "402 Your OpenCode Go limit is used up. Extra usage is on, but your balance is
+    // too low" - no "HTTP", so the old rule missed it and a dead judge left the goal
+    // looking active for hours.
+    /\b402\b/,
     /\brate_limit_error\b|\binsufficient_quota\b|\bcredit balance is too low\b/i,
     /\b(weekly|daily|monthly|five[- ]hour|5[- ]hour)\s+(usage\s+)?limit\b/i,
     /\b(usage|rate|quota)\s+limit\s+(reached|exceeded|hit)\b/i,
+    // "your OpenCode Go limit is used up", "limit exhausted", "out of credit".
+    /\blimit\s+(is\s+)?(used up|exhausted|reached)\b/i,
+    /\b(used up|exhausted)\b[^.]{0,40}\b(limit|quota|credit|balance)\b/i,
+    /\b(balance|credit)\b[^.]{0,30}\b(is\s+)?(too low|empty|exhausted|zero)\b/i,
     /\binsufficient\s+(credit|credits|funds|balance)\b/i,
+    /\bout of (credit|credits|quota)\b/i,
   ].some((re) => re.test(s));
   if (!notice && !raw) return null;
   // A failure that also says the judge itself is broken is not a clean quota
   // answer; keep it a judge error. (`judge exited 2:` is the hook's own wrapper,
-  // not the judge's complaint, so it is not on this list.)
-  if (/\bnot a verdict\b|\bjudge failed to start\b|\bENOENT\b/i.test(s)) return null;
+  // not the judge's complaint, so it is stripped before this check - leaving it in
+  // let the wrapper's "exited" mask a real 402 underneath.)
+  const body = s.replace(/judge exited \d+:\s*/i, "");
+  if (/\bnot a verdict\b|\bjudge failed to start\b|\bENOENT\b/i.test(body)) return null;
   const provider = /anthropic|claude/i.test(s) ? "Claude"
-    : /deepseek|opencode/i.test(s) ? "DeepSeek"
+    : /deepseek|opencode|\bgo\b\s+limit/i.test(s) ? "DeepSeek"
       // An Anthropic-shaped error body names no product, but `rate_limit_error`
       // is Anthropic's own type string, so it is named rather than left generic.
       : /rate_limit_error|anthropic-ratelimit/i.test(s) ? "Claude"
         : "";
-  const status = (/\bHTTP\s*(\d{3})/i.exec(s) || [])[1] || (/402|balance|credit/i.test(s) ? "402" : "429");
+  const status = (/\bHTTP\s*(\d{3})/i.exec(s) || [])[1] || (/\b402\b/.test(s) ? "402" : /402|balance|credit/i.test(s) ? "402" : "429");
   const window = (/weekly\b/i.test(s) ? "weekly"
     : /\b(five|5)[- ]hour\b/i.test(s) ? "five-hour"
       : /monthly\b/i.test(s) ? "monthly"
@@ -528,17 +713,55 @@ export function judgeQuotaFailure(text) {
   return { provider, window, status, resetAt, unfunded: /no api credit|credit balance is too low|insufficient (credit|credits|funds|balance)/i.test(s) && !resetAt };
 }
 
-export function runOnce({ conversationId, payload, judgeCmd } = {}) {
+export function runOnce(options = {}) {
+  const result = runOnceCore(options);
+  // Publish this turn's answer so a SECOND hook process handed the same stop can
+  // echo it. Cursor keeps one stop response, so the loser answering {} while the
+  // winner answered 2310 chars is what silenced a live goal; with the answer
+  // published, either process returns the same prompt.
+  try {
+    const chat = String(options?.conversationId ?? "");
+    const gen = String(options?.payload?.generation_id ?? "").trim();
+    if (chat && gen) publishTurnAnswer(chat, gen, String(result?.followup_message ?? ""));
+  } catch { /* publishing is best-effort */ }
+  return result;
+}
+
+function runOnceCore({ conversationId, payload, judgeCmd } = {}) {
   const chat = String(conversationId ?? "");
   let current = goal.readGoal(chat);
-  if (!current || current.status !== "active") return { followup_message: "" };
+  if (!current) return { followup_message: "" };
+  if (current.status !== "active") {
+    // The owner chose the strict rule: a stop pauses the goal until they resume it
+    // explicitly (`/goal resume`). Nothing here may lift a pause automatically.
+    //
+    // A goal that is not active must still leave a trace of WHY this turn was not
+    // answered. Returning silently made a paused goal indistinguishable from a
+    // dead hook: the owner saw two invocations and nothing else, and could not tell
+    // whether the system was broken.
+    const why =
+      current.status === "paused"
+        ? `paused${current.stoppedReason ? ` (${current.stoppedReason})` : current.pausedReason ? ` (${current.pausedReason})` : ""}; resume with /goal resume`
+        : current.status;
+    goal.recordSkip(chat, `goal is ${why}`);
+    return { followup_message: "" };
+  }
   // One goal per session, as in Claude Code: a goal already driven by another
   // conversation is not judged here, so a second chat cannot inherit it.
   if (!goal.mayDrive(current, chat)) return { followup_message: "" };
-  // A goal belongs to a project. If this chat is opened on a different one, the
-  // goal is not judged here at all - that is how a Secondman goal reached a
-  // bloupsie chat.
-  if (!goal.sameWorkspace(current.boundWorkspace || current.workspace, workspaceOf(payload))) {
+  // A goal belongs to a project. If this chat is opened on a different one, the goal
+  // is not judged here at all - that is how a Secondman goal reached a bloupsie chat.
+  //
+  // An UNSTAMPED goal adopts the workspace it is first driven from, instead of
+  // matching everything. Goals created before this fix carry no workspace, and
+  // treating "unknown" as a wildcard is exactly what let a pricing goal drive the
+  // Flash repository. Adopting once keeps such a goal working in the project it
+  // actually runs in, while closing the hole from then on.
+  const here = workspaceOf(payload);
+  const theirs = current.boundWorkspace || current.workspace;
+  if (!goal.normalizeWorkspace(theirs) && goal.normalizeWorkspace(here)) {
+    current = goal.bindWorkspace(chat, here) || current;
+  } else if (!goal.sameWorkspace(theirs, here)) {
     goal.recordSkip(chat, "another project");
     return { followup_message: "" };
   }
@@ -565,23 +788,25 @@ export function runOnce({ conversationId, payload, judgeCmd } = {}) {
     return { followup_message: "" };
   }
   const turn = turnTextFrom(payload);
+  // WAITING is the JUDGE's answer, not a regex guess - see the note in
+  // `evaluatorPrompt`. `waitingForBackground` is kept only as a fallback for when the
+  // judge cannot be reached at all, because a heuristic that decides whether to stay
+  // silent must never be the primary path.
   // A turn that ended by handing work to subagents, background tasks or a running
   // process is WAITING, not unfinished. Prompting it here is what produced
   // "I'll continue when the subagents come back" followed by an interrupt. Only
   // the NEWEST turn can be waiting; an older turn's "build still running" must
   // not silence the turn that just finished.
-  const waiting = waitingForBackground(newestTurnText(turn));
-  if (waiting) {
-    goal.recordSkip(chat, `waiting: ${waiting}`);
-    return { followup_message: "" };
-  }
-  // Cursor's own loop counter is a hard cap: past it, a follow-up would fight the
-  // client instead of helping the goal.
-  const loops = Number(payload?.loop_count);
-  if (Number.isFinite(loops) && loops >= MAX_FOLLOWUP_LOOPS) {
-    goal.recordSkip(chat, `loop_count ${loops}`);
-    return { followup_message: "" };
-  }
+  //
+  // The judge answers "is this turn waiting?"; see the verdict handling below.
+  //
+  // Cursor's `loop_count` does NOT cap a goal. Live: a Secondman chat sat at exactly
+  // 25 for 88 minutes with no judge at all - three "loop_count 25" skips, 0 prompts in
+  // the last hour, 16 all day. The counter stops climbing when Cursor's own loop
+  // machinery gives up, so treating "value >= 25" as "budget spent" was a permanent
+  // stop, not a cap. A run is bounded by the prompt LEDGER instead
+  // (`MAX_FOLLOWUPS_PER_HOUR`, counted from prompts actually emitted), which cannot be
+  // confused by a client's counter.
   // One follow-up per turn. `generation_id` identifies the turn; `session_id`
   // identifies the chat and repeats across every turn, so it is never the key
   // (using it made a goal answer once per chat and then go silent). With no id at
@@ -602,9 +827,23 @@ export function runOnce({ conversationId, payload, judgeCmd } = {}) {
   }
   // Claim the turn BEFORE the judge: a second process handed the same stop must
   // lose here, not after both have judged and both have injected.
+  //
+  // The loser must NOT answer {} - Cursor keeps ONE stop response, and the empty
+  // one winning is exactly what silenced the goal (observed: two processes 2 ms
+  // apart, one answering 0 chars, one 2310; the 0 won). So the loser waits for the
+  // winner to publish its answer and echoes it, making either process a valid
+  // answer. If the winner dies without publishing, the loser judges instead.
   if (!claimTurn(chat, generation)) {
-    goal.recordSkip(chat, "same turn already answered");
-    return { followup_message: "" };
+    const relayed = waitForTurnAnswer(chat, generation);
+    if (relayed !== null) {
+      // Do NOT write a skip on the goal: this process is not the owner of the turn,
+      // and "relayed the winning process's answer" overwrote the real skipReason on
+      // the goal record - it masked why a turn had been quiet.
+      return { followup_message: relayed };
+    }
+    // Do NOT record a skip here either, for the same reason: the winner's own writer
+    // decides what the goal says about this turn.
+    // fall through and judge this turn ourselves
   }
   // Claim the goal on the first judgement: from now on only this chat drives it.
   if (!current.boundConversationId) current = goal.bindGoal(chat) || current;
@@ -625,6 +864,39 @@ export function runOnce({ conversationId, payload, judgeCmd } = {}) {
     // that is actually broken, and so the agent is never told it is their fault.
     const quota = judgeQuotaFailure(reason);
     if (quota) {
+      // A quota-looking message is not enough to declare the PROVIDER exhausted.
+      // It only justifies a pause when EVERY account was tried and every one of them
+      // failed on quota. Live: a goal paused reporting "the DeepSeek provider hit its
+      // usage limit" after 43 s, when the truth was that three dead accounts were
+      // tried first and the budget ran out before two healthy ones - the owner was
+      // told nothing could work while most of it could.
+      //
+      // `askJudge` attaches `allQuota` when the failure came from the ROW LOOP.
+      // Three states, and they mean different things:
+      //   true      - every row was tried and every one failed on quota. Pause.
+      //   false     - the row loop ran but stopped early (budget), so healthy
+      //               rows may exist. Do NOT claim the provider is exhausted.
+      //   undefined - no row loop ran at all. That is the single-account
+      //               providers (the Claude subprocess judge, a transport
+      //               failure): there are no other accounts to try, so a quota
+      //               message IS the provider being out. Treat it as exhausted.
+      // A first version required `=== true`, which silently stopped the Claude
+      // judge from ever pausing on quota. That is the same class of bug as the
+      // original over-report; only the direction changed.
+      const rowLoopRan = error?.allQuota === true || error?.allQuota === false;
+      const sawEveryRow = error?.allQuota === true;
+      if (rowLoopRan && !sawEveryRow) {
+        // The row loop ran but did not reach every account: not a provider
+        // exhaustion. Record it as an ordinary failure, say plainly which rows
+        // were tried, and let the next turn try again.
+        const detail = Array.isArray(error?.outcomes) && error.outcomes.length
+          ? ` (tried ${error.outcomes.map((o) => `${o.tail}=${o.status}`).join(", ")} of ${error.rows} accounts)`
+          : "";
+        const after = goal.recordFailure(chat, `judge could not reach a working account${detail}: ${reason}`);
+        const message = after?.status === "paused" ? goal.followupFor(after) : "";
+        if (message) noteInjection(chat);
+        return { followup_message: message };
+      }
       const after = goal.recordQuotaFailure(chat, { ...quota, reason });
       const message = goal.followupFor(after);
       if (message) noteInjection(chat);
@@ -635,6 +907,43 @@ export function runOnce({ conversationId, payload, judgeCmd } = {}) {
     if (message) noteInjection(chat);
     return { followup_message: message };
   }
+  // The judge answered, including whether the turn is WAITING. Trust it: it read the
+  // same turn, and it reads intent rather than phrasing. A waiting turn is left alone
+  // (prompting it would interrupt work in flight), but not for ever - the streak
+  // escalation below means a chat stuck on the same wait is asked for a status report
+  // instead of being silenced indefinitely.
+  const sentence = (String(newestTurnText(assistantTurnText(payload))).match(/[^.!?\n]*\bwait/i)?.[0]
+    || String(newestTurnText(assistantTurnText(payload))))
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 160);
+  const phase = verdict?.phase === "waiting"
+    ? "waiting"
+    // Fallback ONLY when the judge gave no phase at all (an older answer shape):
+    // a heuristic must never override a judge that actually read the turn.
+    : verdict?.phase === undefined ? (waitingForBackground(newestTurnText(assistantTurnText(payload))) ? "waiting" : "working") : "working";
+  if (phase === "waiting") {
+    const streak = goal.recordWaitingSkip(chat, sentence);
+    const skips = Number(streak?.count || 0);
+    // A waiting turn is NOT a judgement: it must not advance turnsEvaluated. Record
+    // the skip only, or a long soak counts more judged turns than turns existed.
+    //
+    // A waiting turn also wins over the loop cap: the client's counter must not turn
+    // a goal that is legitimately waiting into a silent skip.
+    if (skips >= WAITING_SKIP_LIMIT) {
+      goal.resetWaitingSkips(chat);
+      noteInjection(chat);
+      return {
+        followup_message:
+          `The goal is still open and the last few turns ended the same way, waiting on the same background work.\n\n`
+          + `Report your status in one short paragraph: what is actually running right now, what has finished, `
+          + `and what you will do next in this very turn. If nothing is running, continue the work now.`,
+      };
+    }
+    return { followup_message: "" };
+  }
+  // The turn was WORKING, so the streak is broken: the goal is moving again.
+  goal.resetWaitingSkips(chat);
   const after = goal.recordVerdict(chat, verdict, { turnKey });
   // Finished goals report once; active goals get the next turn.
   const message = goal.followupFor(after);
@@ -663,22 +972,81 @@ export function newestTurnText(turnText) {
 export function waitingForBackground(turnText) {
   const text = String(turnText ?? "");
   if (!text.trim()) return "";
-  const patterns = [
-    /\b(wait|waiting|waits)\b[^.]{0,80}\b(sub-?agents?|background|tasks?|jobs?|workers?|process(?:es)?|runs?|builds?|tests?)\b/i,
-    /\b(sub-?agents?|background tasks?|background jobs?|workers?)\b[^.]{0,60}\b(are|is|still|come back|return|finish|complete|running|working|report(?:s|ed)? back|will report|notify)\b/i,
-    /\b(once|when|after)\b[^.]{0,60}\b(sub-?agents?|background|tasks?|jobs?|fan-?out|workers?)\b[^.]{0,40}\b(come back|return|finish|complete|done|report|lands?|landed|notify)\b/i,
-    // Something EXTERNAL is still running. "still working on the tests" is the
-    // agent describing its own progress and must not count.
-    /\b(still|currently)\s+(running|in progress|building|processing|compiling)\b/i,
+  // The guard exists so a goal does not interrupt a turn that handed work to
+  // something that will come back on its own. It must fire ONLY on a present or
+  // future signal.
+  //
+  // Live failure: a Secondman chat went silent for 45+ minutes, and the log showed
+  // four consecutive skips whose reasons were the agent REPORTING finished workers -
+  // "worker shipped ... both verified", "worker's null is sound", "worker returned
+  // with 8 complete". The old patterns matched a bare `is` and `complete`, so any
+  // sentence mentioning a worker silenced the goal. A past-tense report is the
+  // opposite of waiting: the work came back.
+  const PAST_REPORT =
+    /\b(worker|agent|job|task|sub-?agent)s?\b[^.]{0,40}\b(shipped|returned|finished|completed|reported|delivered|came back|landed|verified|done)\b/i;
+  // A promise about the future cannot be a past-tense report, even when it names a
+  // verb like "finish": "The subagents will report back when they finish" is waiting.
+  const FUTURE_PROMISE =
+    /\b(will|going to|once|when|after|until)\b[^.]{0,60}\b(report(?:s|ed)? back|notify|come back|return|finish|complete|land|done)\b/i;
+  // Only EXTERNAL work counts as running: "the build", "the tests", "the fan-out".
+  // "I'm still working on the parser" is the agent's own progress and must not
+  // silence the goal - that was the second half of the same live failure.
+  //
+  // `now` was in this set and broke a live goal: the agent wrote "Now updating the
+  // audit and state, then running the checks", which reads as "now ... running" and
+  // silenced the goal while it was describing its OWN next action. `now` is a
+  // transition word, not evidence of external work, so it is gone.
+  const FUTURE_SIGNAL =
+    /\b(still|currently)\b[^.]{0,40}\b(running|in progress|building|processing|compiling|working)\b/i;
+  const OWN_PROGRESS = /\bI(?:'m| am| was| have been)\b[^.]{0,30}\b(still\s+)?(working|writing|reading|checking|reviewing)\b/i;
+  // "then running X", "about to run", "next I'll run" is the agent's own plan.
+  const OWN_NEXT_STEP =
+    /\b(then|about to|next|going to|gonna)\b[^.]{0,40}\b(run|runs|running|update|updating|write|writing|check|checking|fix|fixing|read|reading|test|testing)\b/i;  const patterns = [
+    // "waiting on/waiting for" something is the clearest present-tense form.
+    /\b(wait|waiting|waits)\b\s*(?:on|for)\b[^.]{0,80}\b(sub-?agents?|background|tasks?|jobs?|workers?|process(?:es)?|runs?|builds?|tests?|fan-?out)\b/i,
+    // An explicit promise to continue later, tied to a return.
     /\bI(?:'ll| will)\s+(continue|resume|pick (?:this )?up)\b[^.]{0,80}\b(after|when|once)\b/i,
+    // "continue after the fan-out lands" / "resume once the harvest returns".
+    /\b(continue|resume|proceed)\b[^.]{0,40}\b(after|when|once|until)\b[^.]{0,60}\b(lands?|landed|returns?|finishes?|completes?|is done|comes back)\b/i,
+    /\b(once|when|after)\b[^.]{0,60}\b(sub-?agents?|background|tasks?|jobs?|fan-?out|workers?)\b[^.]{0,40}\b(come back|return|finish|complete|done|report|lands?|landed|notify)\b/i,
+    // Something EXTERNAL is still running, stated in the present.
+    FUTURE_SIGNAL,
     /\bleft (?:it )?running\b|\brunning in the background\b|\basynchronously\b/i,
-    // The turn handed work to something that will report back on its own.
-    /\b(they|it|those|the (?:agents?|workers?|jobs?|tasks?))\b[^.]{0,40}\b(report back|notify me|ping me|check back)\b/i,
-    /\b(kick(?:ed|ing)? off|launched|started|spawned)\b[^.]{0,60}\b(fan-?out|sub-?agents?|background|parallel (?:agents?|workers?))\b/i,
+    // The turn handed work off and expects a report back.
+    /\b(sub-?agents?|background tasks?|background jobs?|workers?)\b[^.]{0,60}\b(are|is)\b[^.]{0,20}\b(still|running|working)\b/i,
+    // A plural subject that WILL report back: "the subagents will report back when
+    // they finish". Requiring "are/is" missed this, and it is the clearest statement
+    // of waiting there is.
+    /\b(sub-?agents?|background tasks?|background jobs?|workers?|jobs?|tasks?)\b[^.]{0,40}\b(will|are going to|should)\b[^.]{0,40}\b(report(?:s|ed)? back|notify|return|come back|finish|complete|land)\b/i,
+    /\b(they|those|the (?:agents?|workers?|jobs?|tasks?))\b[^.]{0,40}\b(report back|notify me|ping me|check back)\b/i,
+    /\b(kick(?:ed|ing)? off|launch(?:ed|ing)?|spawn(?:ed|ing)?)\b[^.]{0,60}\b(fan-?out|sub-?agents?|background|parallel (?:agents?|workers?))\b[^.]{0,80}\b(will|once|when|after|continue)\b/i,
   ];
   for (const re of patterns) {
     const m = text.match(re);
-    if (m) return m[0].replace(/\s+/g, " ").slice(0, 80);
+    if (!m) continue;
+    // The agent describing its own next action ("then running the checks") is never
+    // waiting on something external - it is about to do the work itself.
+    if (OWN_NEXT_STEP.test(text) && !FUTURE_PROMISE.test(text)) return "";
+    // A match inside a past-tense report of work that already came back is not
+    // waiting, however present-tense the surrounding prose looks - unless the
+    // sentence also promises a future return.
+    if (PAST_REPORT.test(text) && !FUTURE_SIGNAL.test(text) && !FUTURE_PROMISE.test(text)) return "";
+    // The agent describing its own work is not an external job: do not silence the
+    // goal on "I'm still working on the parser".
+    const external = /(build|test|suite|job|worker|agent|task|fan-?out|process|run|server|engine|deploy)/i.test(m[0]);
+    if (OWN_PROGRESS.test(text) && !external) return "";
+    // A bare "still working" with no external subject is the agent's own progress
+    // too. The live failure included a fragment exactly like this, and matching it
+    // stalled a real goal for 45 minutes.
+    //
+    // But a short match is fine when the sentence also promises a RETURN: "I'll
+    // continue when they come back" is genuine waiting even though the matched span
+    // is brief.
+    const bare = /^(still|currently)?\s*(working|running|building|processing)\b/i;
+    const hasReturnClause = /\b(when|once|after|until)\b[^.]{0,60}\b(come back|return|finish|complete|done|report|land|notify)\b/i.test(text)
+      || /\b(continue|resume|proceed)\b[^.]{0,40}\b(after|when|once|until)\b/i.test(text);
+    if (!external && !hasReturnClause && (bare.test(m[0].trim()) || m[0].trim().split(/\s+/).length <= 3)) return "";
+    return m[0].replace(/\s+/g, " ").slice(0, 80);
   }
   return "";
 }
@@ -697,23 +1065,41 @@ export function waitingForBackground(turnText) {
 export function detectUserStop(payload) {
   const p = payload && typeof payload === "object" ? payload : {};
   const state = turnStateOf(p);
-  // A STOP is the owner's instruction and pauses the goal. An ERROR is not: the
-  // turn failed on its own, so the goal only skips and stays active.
-  //
-  // Cursor reports a manual stop as `status: "error"` with a reason such as
-  // `user_stopped_generation`, so the status alone cannot decide: the reason must
-  // be read too. Treating every `error` as a stop killed goals nobody stopped;
-  // treating none as a stop brought back the "I paused and it kept going" loop.
-  if (state === "aborted") return `turn ${state}`;
   const record = transcriptTurnStatus(p);
-  if (record === "aborted") return `transcript turn ${record}`;
-  if (record === "error" && transcriptSaysStopped(p)) return "transcript turn stopped by the user";
+  // The transcript is the authority, but its `status` alone cannot distinguish the
+  // owner pressing Stop from an interruption (a new prompt sent mid-turn, a client
+  // hiccup): Cursor records BOTH as an abort. Only the REASON names the owner.
+  //
+  // This used to pause on any abort, so an interrupted turn left the goal `paused`
+  // with the reason "stopped by you" when the owner had done no such thing - and a
+  // paused goal then went silent. Require the user-stop reason; without it an abort
+  // is an interruption, which skips rather than pauses.
+  if (transcriptSaysStopped(p)) return "turn stopped by the user";
+  // The payload can carry the reason too, and often does when the transcript is
+  // unreadable or absent - a stop must still be honoured then.
+  const inline = String(p.error || p.reason || p.message || p.status_message || "").toLowerCase();
+  if (inline && isOwnerStopText(inline)) return "turn stopped by the user";
+  if (record === "aborted") return ""; // an interruption, not an instruction
   return "";
+}
+
+/** Does this text name the OWNER as the one who stopped? */
+export function isOwnerStopText(text) {
+  const s = String(text || "").toLowerCase();
+  if (!s) return false;
+  if (/(user|you).{0,24}(abort|stop|cancel|interrupt)/.test(s)) return true;
+  if (/(abort|stop|cancel|interrupt)/.test(s) && /(manually|by the user|by user)/.test(s)) return true;
+  return false;
 }
 
 /**
  * Does the newest end-of-turn record describe a user stop in its reason, even
- * though its status says "error"? Cursor writes `user_stopped_generation`.
+ * though its status says "error"? Cursor writes any of:
+ *   - `User aborted request`            (most common, 13 of 440 observed)
+ *   - `user_stopped_generation`
+ *   - `User aborted/interrupted manually.`
+ * A usage limit or a provider error is NOT a user stop, even though it is the same
+ * `status: "error"` shape.
  */
 export function transcriptSaysStopped(payload) {
   const p = payload && typeof payload === "object" ? payload : {};
@@ -724,7 +1110,10 @@ export function transcriptSaysStopped(payload) {
   for (const o of rowsOf(file, 200000).slice().reverse()) {
     if (!o || o.type !== "turn_ended") continue;
     const reason = String(o.error || o.reason || o.message || "").toLowerCase();
-    return /(user.?stopp?ed|stopped.?by.?user|user.?cancel|interrupted.?by.?user)/.test(reason);
+    // The word "abort" must be about the user, not a provider aborting a request.
+    if (/(user|you).{0,24}(abort|stop|cancel|interrupt)/.test(reason)) return true;
+    if (/(abort|stop|cancel|interrupt)/.test(reason) && /(manually|by the user|by user)/.test(reason)) return true;
+    return false;
   }
   return false;
 }

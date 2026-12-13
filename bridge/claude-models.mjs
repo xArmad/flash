@@ -21,6 +21,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
+import { nameFromId } from "./go-catalog.mjs";
 
 // The one transport for Claude rows. New rows are not allowed to inherit a
 // loopback URL or session header: the native engine must own the shared
@@ -235,8 +236,20 @@ export const GO_TASK_MODEL = "deepseek-v4.1-flash";
  * §100 2026-11-11: the model's own name. The byok row carried a bridge
  * nickname the model never uses, so the picker, the Task menu and the
  * model's own words disagreed. This is the one label both sides show.
+ *
+ * 2026-12-08: no longer a hand-typed string. The label comes from
+ * `nameFromId` in go-catalog.mjs, the same function that names a picker row
+ * when the provider's catalogue cannot be read, so the Task menu and the
+ * picker cannot drift apart. The catalogue's own name ("DeepSeek V4.1 Flash
+ * 1017") wins in the rows themselves; this constant is the offline fallback
+ * the menu text needs.
  */
-export const GO_DISPLAY_NAME = "DeepSeek V4.1 Flash";
+export const GO_DISPLAY_NAME = goTaskDisplayName();
+
+/** The Task menu's label for the Go model, from the id, never a typed name. */
+export function goTaskDisplayName(id = GO_TASK_MODEL) {
+  return nameFromId(id);
+}
 
 /**
  * ?91: the model string a Task hands to Cursor, in the one form Cursor's
@@ -317,7 +330,11 @@ export function taskModelMenu(snapshotFile) {
   const rows = sortForPicker(models.filter((m) => m && typeof m.id === "string" && /^claude-/.test(m.id)))
     .map((m) => `${label(m)} (${m.id}; ${usd(m.cost?.input)}/${usd(m.cost?.output)})`);
   // §100: the Go row always carries the model's own name; a stale bridge
-  // label must not leak back into the menu.
-  rows.push(`${GO_DISPLAY_NAME} (${GO_TASK_MODEL}; OpenCode; cheapest)`);
+  // label must not leak back into the menu. 2026-12-08: the name comes from
+  // the picker row the panel last wrote (`snapshot.labels`, which the row sync
+  // fills from the provider's catalogue), and the id from GO_TASK_MODEL. A
+  // provider rename therefore reaches this menu without a code change.
+  const goLabel = labels[GO_TASK_MODEL] || GO_DISPLAY_NAME;
+  rows.push(`${goLabel} (${GO_TASK_MODEL}; OpenCode; cheapest)`);
   return rows.join(", ");
 }

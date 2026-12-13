@@ -71,10 +71,15 @@ if (fs.existsSync(byokDb)) {
       result.byok = { wouldAdd: listed.models.map((m) => m.id).filter((id) => !have.has(id)), wouldHide: [...have].filter((id) => !listed.models.some((m) => m.id === id)) };
     } else {
       result.byok = syncByokRows(db, listed.models);
-      // §100: the Go row's label is the model's own name, not a bridge nickname.
+      // §100: the Go row keeps the model's own name, never a bridge nickname.
+      // 2026-12-08: that name is written by the row sync (go-model-rows.mjs)
+      // from the provider's catalogue, so this refresh no longer forces the
+      // offline fallback over it. Forcing it would replace "DeepSeek V4.1
+      // Flash 1017" with a shorter guess on every Claude refresh.
+      // Only a row that still carries an old bridge nickname is repaired.
       try {
-        db.prepare("update model_configs set display_name = ?, updated_at_ms = ? where model_id = ? and display_name <> ?")
-          .run(GO_DISPLAY_NAME, Date.now(), GO_TASK_MODEL, GO_DISPLAY_NAME);
+        db.prepare("update model_configs set display_name = ?, updated_at_ms = ? where model_id = ? and display_name in ('Pi Flash', 'Pi Flash Max')")
+          .run(GO_DISPLAY_NAME, Date.now(), GO_TASK_MODEL);
       } catch { /* an older store without the column */ }
     }
     const visible = db.prepare("select model_id, model_hash, display_name from model_configs where hidden = 0 order by sort_order desc").all();

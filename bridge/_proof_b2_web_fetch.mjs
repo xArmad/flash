@@ -22,7 +22,7 @@ function check(label, cond) {
 check("web_fetch_20250910 appears in apiRequestBody", /type:\s*"web_fetch_20250910"/.test(src));
 check(
   "only appended when body.tools has no web_fetch entry",
-  /hasWebFetch\s*=\s*body\.tools\.some/.test(src) && /if \(!hasWebFetch\)/.test(src),
+  /hasWebFetch\s*=\s*clientHas\("webfetch"\)/.test(src) && /if \(!hasWebFetch\)/.test(src),
 );
 
 const mod = await import("./claude-desktop.mjs");

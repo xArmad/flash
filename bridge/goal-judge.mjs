@@ -143,7 +143,7 @@ function save(next) {
  * reader looping at 1 ms). The deadline is longer than any scanner hold we have
  * seen and still short enough that a genuinely read-only file is refused fast.
  */
-function renameWithRetry(from, to, budgetMs = 5000) {
+function renameWithRetry(from, to, budgetMs = 8000) {
   const deadline = Date.now() + budgetMs;
   for (let attempt = 1; ; attempt += 1) {
     try {
@@ -154,6 +154,14 @@ function renameWithRetry(from, to, budgetMs = 5000) {
       if (!transient || Date.now() >= deadline) throw error;
       // A jittered backoff so two writers retrying at once do not collide in
       // lockstep forever, capped so the last tries still land inside the budget.
+      //
+      // 8 s, not 5 s and emphatically not 20 s. Measured on this machine: a save is
+      // normally ~65 ms, but an antivirus scanner holding the target open pushed one
+      // attempt to 3,043 ms, and a 5 s budget was exhausted about 1 run in 4 - a real
+      // lost config change. Defender real-time protection is on and the owner's
+      // config sits on a scanned path, so this is not a test-only hazard. 20 s was
+      // tried and rejected: a genuinely stuck lock then blocked a caller for 20 s,
+      // which is worse than a fast, clearly-worded refusal.
       const wait = Math.min(20 + attempt * 20 + Math.floor(Math.random() * 20), Math.max(1, deadline - Date.now()));
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, wait);
     }

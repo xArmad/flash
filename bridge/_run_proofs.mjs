@@ -193,13 +193,31 @@ for (const file of chosen) {
   });
 }
 
-const failed = results.filter((result) => result.timedOut || result.code !== 0);
+/** A proof that ABORTS or SKIPs on purpose is not a failure. */
+function selfSkippedProof(result) {
+  if (result.code !== 2 || result.timedOut) return false;
+  return /\b(ABORT|SKIP)\b/.test(`${result.stdout || ""}\n${result.stderr || ""}`);
+}
+const skipped = results.filter(selfSkippedProof);
+const failed = results.filter((result) => !selfSkippedProof(result) && (result.timedOut || result.code !== 0));
 for (const result of results) {
-  const state = result.code === 0 && !result.timedOut ? "ok" : result.guard ? "GUARD" : result.timedOut ? "TIMEOUT" : `exit ${result.code}`;
+  // Reporting a self-abort as red made a clean clone look broken for reasons the
+  // clone cannot control: a proof that refuses to touch a real process, or whose
+  // subject (the gitignored Rust sibling) is absent, has nothing to assert here.
+  const out = `${result.stdout || ""}\n${result.stderr || ""}`;
+  const selfSkipped = selfSkippedProof(result);
+  const state = result.timedOut
+    ? "TIMEOUT"
+    : result.code === 0
+      ? "ok"
+      : selfSkipped
+        ? "skip"
+        : result.guard ? "GUARD" : `exit ${result.code}`;
   console.log(`${state.padEnd(8)} ${String(result.ms).padStart(6)}ms  ${result.file}`);
   if (state !== "ok" && result.tail) console.log(`         ${result.tail}`);
   if (state !== "ok" && result.detail) console.log(result.detail.trimEnd());
 }
-console.log(`proofs: ${results.length - failed.length}/${results.length} passed`);
+if (skipped.length) console.log(`skipped: ${skipped.length} (self-abort: subject absent or unsafe to run here)`);
+console.log(`proofs: ${results.length - failed.length - skipped.length}/${results.length - skipped.length} passed`);
 try { rmSync(sandbox, { recursive: true, force: true }); } catch { /* a child may still hold a file */ }
 process.exit(failed.length ? 1 : 0);

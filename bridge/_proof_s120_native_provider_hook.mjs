@@ -18,7 +18,7 @@
  * list of adapters. The tokens checked here are the interface itself, so a new
  * file or adapter is caught without knowing its name.
  */
-import { readFileSync, readdirSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -28,6 +28,14 @@ const sourceRoot = process.env.PROOF_RUST_SOURCE_ROOT
   ? path.resolve(process.env.PROOF_RUST_SOURCE_ROOT)
   : path.join(repo, "cursor-byok", "server", "src");
 const mainSource = path.join(sourceRoot, "provider", "mod.rs");
+// This proof verifies the RUST sibling project (`cursor-byok`), which is gitignored
+// and therefore cannot exist in a clean checkout of this repository. Skipping is
+// honest: the subject is absent, not broken. A clone must not report red for a file
+// that was never in it. Point PROOF_RUST_SOURCE_ROOT at the project to run it.
+if (!existsSync(mainSource)) {
+  console.log(`SKIP ${path.basename(fileURLToPath(import.meta.url))}: no Rust source at ${sourceRoot} (the cursor-byok project is not part of this checkout)`);
+  process.exit(0);
+}
 
 const NATIVE = ["AnthropicProvider", "OpenAiChatProvider", "OpenAiResponsesProvider"];
 // Test doubles live below `#[cfg(test)]`, so N1 (which scans the whole tree)

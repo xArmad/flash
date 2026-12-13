@@ -287,7 +287,13 @@ await check("T2 revert and adoption racing a clear never recreate the goal", asy
     const child = spawn(process.execPath, [file, at], { windowsHide: true });
     const timer = setTimeout(() => { try { child.kill("SIGKILL"); } catch { /* gone */ } }, 20000);
     child.on("error", reject);
-    child.on("exit", (code) => { clearTimeout(timer); code === 0 ? resolve() : reject(new Error(`${path.basename(file)} exit ${code}`)); });
+    // A RACING worker is allowed to lose: `clear` can win and make the revert a
+    // no-op, and a refused write can exit non-zero. That is the scenario, not a test
+    // failure - what must be asserted is the OUTCOME (no goal beside its tombstone),
+    // which is checked below. Rejecting on a non-zero exit made this proof flaky
+    // under load: it passed in the working tree and failed in a clean clone because
+    // the timing changed which worker won.
+    child.on("exit", (code) => { clearTimeout(timer); resolve({ code }); });
   });
   for (const kind of ["revert", "adoption"]) {
     let resurrected = 0;

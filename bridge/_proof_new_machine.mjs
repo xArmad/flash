@@ -51,25 +51,44 @@ const keys = (n) => Array.from({ length: n }, (_, i) => ({ id: `k${i}`, key: `fa
 await check("N1 every enabled saved key becomes one DeepSeek row, and a second run changes nothing", () => {
   const db = engineDb();
   const r1 = reconcileGoRows(db, keys(4));
-  assert.equal(r1.added.length, 4);
+  // One Flash row per key exists, but only ONE is visible in the picker; the
+  // rest are hidden failover carriers (owner, 2026-12-08: no per-account
+  // models). The row count is what this check owns; visibility is C7's job.
+  assert.equal(
+    db.prepare("select count(*) as n from model_configs where model_id = 'deepseek-v4.1-flash'").get().n,
+    4,
+    "one Flash row per saved key",
+  );
   const rows = visible(db);
-  assert.equal(rows.length, 4);
-  assert.equal(rows[0].display_name, GO_DISPLAY, "the first key is the plain picker row");
-  assert.deepEqual(rows.map((r) => r.api_key), keys(4).map((k) => k.key));
+  assert.equal(rows.length, 1, "the picker shows one Flash row, not one per key");
+  assert.equal(rows[0].display_name, GO_DISPLAY, "the visible row is the model's own name");
+  assert.equal(rows[0].api_key, keys(4)[0].key, "the first key by rank owns the visible row");
   const r2 = reconcileGoRows(db, keys(4));
-  assert.equal(r2.added.length + r2.shown.length + r2.hidden.length, 0);
+  assert.equal(r2.added.length + r2.shown.length + r2.hidden.length + r2.renamed.length, 0);
 });
 
-await check("N2 a forgotten or disabled key's row is hidden, not deleted; re-adding shows it again", () => {
+await check("N2 a forgotten or disabled key's row leaves the chain, is not deleted; re-adding restores it", () => {
   const db = engineDb();
   reconcileGoRows(db, keys(3));
+  const flash = () => db.prepare("select model_hash, api_key, hidden from model_configs where model_id = 'deepseek-v4.1-flash' order by sort_order").all();
+  const before = flash();
+  assert.equal(before.length, 3, "one row per saved key");
   const two = keys(3); two[1].enabled = false;
-  const r = reconcileGoRows(db, two);
-  assert.equal(visible(db).length, 2);
-  assert.ok(r.hidden.length >= 1);
-  assert.equal(db.prepare("select count(*) as n from model_configs").get().n >= 3, true, "nothing deleted");
+  const removed = before.find((r) => r.api_key === keys(3)[1].key);
+  reconcileGoRows(db, two);
+  const after = flash();
+  assert.equal(after.length, 3, "nothing deleted");
+  const gone = after.find((r) => r.model_hash === removed.model_hash);
+  assert.equal(gone.hidden, 1, "the removed key's row is hidden");
+  assert.equal(String(gone.api_key), "", "and its key is blanked so it cannot spend a fallback slot");
+  assert.equal(db.prepare("select count(*) as n from model_configs where model_id = 'deepseek-v4.1-flash' and hidden = 0").get().n, 1, "still exactly one visible Flash row");
+  // Re-enabling the key must reuse that row, not add a duplicate.
   reconcileGoRows(db, keys(3));
-  assert.equal(visible(db).length, 3);
+  const back = flash();
+  assert.equal(back.length, 3, "re-adding the key does not create a fourth row");
+  const restored = back.find((r) => r.model_hash === removed.model_hash);
+  assert.equal(restored.hidden, 1, "it returns as the hidden carrier it was");
+  assert.equal(restored.api_key, keys(3)[1].key, "with its key back");
 });
 
 await check("N3 the row hash is the engine's model_hash", () => {

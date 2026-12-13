@@ -74,15 +74,21 @@ function deliver(payload, judgeCmd) {
   });
 }
 
-await check("A1 two processes handed one stop inject once", async () => {
+await check("A1 two processes handed one stop advance the goal once", async () => {
   const chat = "aaaa1111-2222-3333-4444-555555555555";
   g.startGoal(chat, "an objective", { global: true, bound: chat });
   const j = judge(notMet, { delay: 400 });
   const payload = { hook_event_name: "stop", conversation_id: chat, generation_id: "gen-dup-1", status: "completed", loop_count: 0, workspace_roots: ws };
   const [a, b] = await Promise.all([deliver(payload, j), deliver(payload, j)]);
   const messages = [a, b].map((r) => JSON.parse(r.stdout).followup_message).filter(Boolean);
-  assert.equal(messages.length, 1, `one turn produced ${messages.length} prompts`);
+  // Both processes return the same prompt ON PURPOSE: Cursor keeps one stop
+  // response, so an empty one winning is what silenced a live goal. What must never
+  // happen is the TURN being processed twice - one verdict, one advance.
   assert.equal(g.readGoal(chat).turnsEvaluated, 1, "the turn was judged twice");
+  assert.ok(messages.length >= 1, "no process returned a prompt");
+  if (messages.length > 1) {
+    assert.equal(new Set(messages).size, 1, `two different prompts were produced: ${messages.map((m) => m.slice(0, 40)).join(" | ")}`);
+  }
 });
 
 await check("A2 session_id alone does not silence later turns", async () => {

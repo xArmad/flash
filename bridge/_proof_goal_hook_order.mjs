@@ -83,15 +83,21 @@ check("O4 a waiting turn wins over the loop cap", () => {
   assert.match(g.readGoal(chat).skipReason, /waiting/);
 });
 
-check("O5 the loop cap is checked before the turn is claimed", () => {
+check("O5 a repeated loop_count never stops the goal", () => {
+  // Cursor's counter is NOT a budget. A live Secondman chat sat at exactly 25 for 88
+  // minutes receiving no judge at all - three "loop_count 25" skips, 0 prompts in the
+  // hour, 16 all day. This check used to assert that behaviour; it now asserts the
+  // opposite, because a counter the client stops incrementing must never be a stop.
   const chat = "order-loop";
   g.startGoal(chat, "objective", { global: true, bound: chat });
-  const out = h.runOnce({ conversationId: chat, payload: { status: "success", transcript: "real work", loop_count: h.MAX_FOLLOWUP_LOOPS, generation_id: "g4", workspace_roots: ws }, judgeCmd: notMet });
-  assert.equal(out.followup_message, "");
-  assert.match(g.readGoal(chat).skipReason, /loop_count/);
-  // That generation was never answered, so it remains answerable at the cap's edge.
-  const next = h.runOnce({ conversationId: chat, payload: { status: "success", transcript: "real work", loop_count: 0, generation_id: "g4", workspace_roots: ws }, judgeCmd: notMet });
-  assert.match(next.followup_message, /Continue working/, "a skipped generation was burned");
+  const payload = (gen) => ({ status: "success", transcript: "real work", loop_count: 25, generation_id: gen, workspace_roots: ws });
+  const first = h.runOnce({ conversationId: chat, payload: payload("g4"), judgeCmd: notMet });
+  assert.match(first.followup_message, /Continue working/, "a loop_count of 25 stopped a goal");
+  // And it keeps working on the next turn, still at 25.
+  const second = h.runOnce({ conversationId: chat, payload: payload("g5"), judgeCmd: notMet });
+  assert.match(second.followup_message, /Continue working/, "the second turn at loop_count 25 was stopped");
+  // The prompt LEDGER is the real bound, and it must be the thing that stops a run.
+  assert.ok(h.MAX_FOLLOWUPS_PER_HOUR > 0, "the hourly ledger cap must exist as the real bound");
 });
 
 check("O6 no goal and a foreign chat stay silent before any check", () => {

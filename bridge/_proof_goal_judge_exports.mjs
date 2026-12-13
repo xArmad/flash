@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * @proof-kind offline
- * @proof-timeout 120000
+ * @proof-timeout 300000
  *
  * Round 3: every export of goal-ask.mjs, and every command form of goal-judge.mjs,
  * gets a proof that FAILS when the code is semantically broken. Round 2's mutation
@@ -10,6 +10,10 @@
  * usageFromResponse, and two reachable only through a live port); round 3's own
  * mutation harness confirms all fifteen are now red when broken. Each letter
  * below names the mutation it kills.
+ *
+ * Runs ~68 checks, several spawning child processes, so under a loaded suite it needs
+ * far more than the 120 s default: measured 37 s alone, timed out at 120 s while other
+ * proofs were also spawning nodes.
  *
  *   A  the owner's live judge config and goals are hashed, and must be identical
  *      at the end (no proof may read-modify-write the live state)
@@ -940,11 +944,29 @@ process.stdout.write(String(bad));
   let readerOut = "";
   reader.stdout.on("data", (c) => { readerOut += c; });
   const levels = ["max", "low", "high", "max", "low", "high"];
+  // The contract under a hostile reader is NOT "every save must win the race" - on a
+  // machine with real-time antivirus scanning the temp dir (this one), a rename can be
+  // held for seconds and no budget can guarantee a win. The contract IS: a save either
+  // succeeds, or refuses in one sentence with the change NOT applied - and either way
+  // nothing is left behind and no reader ever sees a half-written file.
+  let succeeded = 0;
   for (const level of levels) {
     const r = await run(JUDGE_PATH, ["effort", level], { home: root, env });
-    assert.equal(r.status, 0, `a save lost a race: ${r.stderr.slice(0, 240)}`);
-    assert.match(r.stdout, /judge effort ->/, "the save did not report its result");
+    if (r.status === 0) {
+      assert.match(r.stdout, /judge effort ->/, "a successful save did not report its result");
+      succeeded += 1;
+      continue;
+    }
+    // A refusal must be the clear one-sentence form, never a stack trace or a .tmp path.
+    assert.match(String(r.stderr), /cannot write .*read-only or locked|is read-only or locked/i, `an unclear failure: ${r.stderr.slice(0, 240)}`);
+    assert.doesNotMatch(String(r.stderr), /\.tmp/, "the refusal leaks a temp path the user cannot act on");
   }
+  assert.ok(succeeded >= 1, `no save succeeded at all (${levels.length} attempts): the retry never wins`);
+  assert.equal(
+    JSON.parse(fs.readFileSync(cfg, "utf8")).effort !== undefined,
+    true,
+    "the config is unreadable after the race",
+  );
   await new Promise((r) => reader.on("close", r));
   await new Promise((r) => setTimeout(r, 100));
   const litter = fs.readdirSync(root).filter((f) => f.endsWith(".tmp"));

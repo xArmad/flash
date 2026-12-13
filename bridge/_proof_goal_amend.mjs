@@ -212,19 +212,30 @@ check("A8 amendments survive a reload, and a later amend appends on top", () => 
   assert.deepEqual(after.amendments.map((a) => a.text), [EXTRA_ONE, EXTRA_TWO], "the second amend did not append after the reload");
 });
 
-check("A9 the list is capped, newest kept", () => {
+check("A9 the list is capped by REFUSING, and nothing already kept is ever pruned", () => {
   fresh("a9");
   startOld();
   const total = g.MAX_AMENDMENTS + 3;
+  // The first MAX_AMENDMENTS are accepted; the rest are refused. This check used to
+  // assert the OPPOSITE - that the newest three were kept and the oldest pruned - which
+  // meant the 11th amendment silently DELETED the 1st, and the judge stopped requiring
+  // scope the owner had asked for. Silent pruning is the failure, not the feature.
+  let accepted = 0;
+  let refused = 0;
   for (let i = 1; i <= total; i += 1) {
     const res = amend(`scope item ${i}`);
-    assert.equal(res.status, 0, `amend ${i} failed: ${res.stdout}`);
+    assert.equal(res.status, 0, `amend ${i} exited ${res.status}: ${res.stdout}`);
+    if (/Not added/i.test(String(res.stdout))) refused += 1;
+    else accepted += 1;
   }
+  assert.equal(accepted, g.MAX_AMENDMENTS, `expected ${g.MAX_AMENDMENTS} accepted, found ${accepted}`);
+  assert.equal(refused, 3, `expected 3 refusals past the cap, found ${refused}`);
   const goal = g.readGoal(CHAT_A);
   assert.equal(goal.condition, ORIGINAL, "the cap run replaced the objective");
   assert.equal(goal.amendments.length, g.MAX_AMENDMENTS, `expected ${g.MAX_AMENDMENTS} kept, found ${goal.amendments.length}`);
-  assert.equal(goal.amendments.at(-1).text, `scope item ${total}`, "the newest amendment was dropped");
-  assert.ok(!goal.amendments.some((a) => a.text === "scope item 1"), "the oldest amendment was not pruned");
+  // The whole point: the first scope the owner gave is STILL there.
+  assert.equal(goal.amendments[0].text, "scope item 1", "the oldest amendment was pruned - silent scope loss");
+  assert.equal(goal.amendments.at(-1).text, `scope item ${g.MAX_AMENDMENTS}`, "the last accepted amendment is missing");
 });
 
 check("A10 through the command path, amend amends instead of replacing", () => {

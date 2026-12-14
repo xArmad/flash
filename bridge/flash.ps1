@@ -72,17 +72,32 @@ $proxyPort = if ($env:FLASH_PROXY_PORT) {
 # person or a cleanup script removes comes back at the next logon.
 function Ensure-SelfHealTask {
     try {
-        $task = Get-ScheduledTask -TaskName "FlashSelfHeal" -ErrorAction SilentlyContinue
-        if ($task -and $task.State -ne "Disabled") { return }
         $healScript = Join-Path $PSScriptRoot "flash-selfheal.ps1"
         if (-not (Test-Path -LiteralPath $healScript)) { return }
-        $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument ("-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"{0}`"" -f $healScript)
+        # Task Scheduler starting powershell.exe directly flashes a blank console
+        # window every run, once a minute, even with -WindowStyle Hidden (the
+        # console exists before PowerShell can hide it). wscript.exe is a GUI
+        # program, so `flash-selfheal-launch.vbs` starts PowerShell with no
+        # window at all. Owner 2026-12-14, a fresh install from GitHub: "this
+        # constant terminal that keeps opening and closing". A task registered
+        # by an older build still points at powershell.exe and is re-registered.
+        $launcher = Join-Path $PSScriptRoot "flash-selfheal-launch.vbs"
+        $useLauncher = Test-Path -LiteralPath $launcher
+        $task = Get-ScheduledTask -TaskName "FlashSelfHeal" -ErrorAction SilentlyContinue
+        $current = if ($task) { [string]$task.Actions[0].Execute } else { "" }
+        $windowless = $current -match "wscript\.exe$"
+        if ($task -and $task.State -ne "Disabled" -and ($windowless -or -not $useLauncher)) { return }
+        $action = if ($useLauncher) {
+            New-ScheduledTaskAction -Execute "wscript.exe" -Argument ("`"{0}`"" -f $launcher)
+        } else {
+            New-ScheduledTaskAction -Execute "powershell.exe" -Argument ("-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"{0}`"" -f $healScript)
+        }
         $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1)
         $logon = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
         $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 5) -Hidden
         $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
         Register-ScheduledTask -TaskName "FlashSelfHeal" -Action $action -Trigger @($trigger, $logon) -Settings $settings -Principal $principal -Force -Description "Restores Flash supervisor/host after any node.exe kill or crash, and points Cursor at the engine port." | Out-Null
-        Add-Content -Path (Join-Path $PSScriptRoot "flash-selfheal.log") -Value ("{0} re-registered the FlashSelfHeal task at logon" -f (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ"))
+        Add-Content -Path (Join-Path $PSScriptRoot "flash-selfheal.log") -Value ("{0} registered the FlashSelfHeal task ({1})" -f (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ"), $action.Execute)
     } catch { }
 }
 Ensure-SelfHealTask

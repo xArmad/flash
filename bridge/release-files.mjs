@@ -41,7 +41,9 @@ export const RELEASE_ENTRIES = Object.freeze([
 
 const TEXT = /\.(mjs|js|cjs|ts|ps1|py|cmd|json)$/i;
 const RELATIVE = /(?:\bfrom\s*|\bimport\s*\(\s*|\brequire\s*\(\s*)["'`](\.{1,2}\/[^"'`]+)["'`]/g;
-const QUOTED_NAME = /["'`]([A-Za-z0-9_.\-]+(?:[\\/][A-Za-z0-9_.\-]+)*\.(?:mjs|js|cjs|ps1|py|cmd|json))["'`]/g;
+// .vbs is named so a launcher a script starts (flash-selfheal-launch.vbs) ships:
+// it was left out once, and every fresh install flashed a console each minute.
+const QUOTED_NAME = /["'`]([A-Za-z0-9_.\-]+(?:[\\/][A-Za-z0-9_.\-]+)*\.(?:mjs|js|cjs|ps1|py|cmd|json|vbs))["'`]/g;
 
 export function gitTracked(root = REPO_ROOT, ref = "") {
   const args = ref ? ["ls-tree", "-r", "--name-only", ref] : ["ls-files", "--cached", "--others", "--exclude-standard"];

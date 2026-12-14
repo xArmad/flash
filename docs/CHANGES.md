@@ -1,5 +1,29 @@
 # Changes
 
+## 2026-12-14 - 242: a fresh install no longer flashes a blank PowerShell window every minute
+
+**Owner.** Flash installed from GitHub on a laptop: "this constant terminal that
+keeps opening and closing ... it's just blank/no output and it's a powershell".
+
+**Cause.** The `FlashSelfHeal` task runs every minute. `flash.ps1`
+`Ensure-SelfHealTask` registered it as `powershell.exe`, which shows a console
+even with `-WindowStyle Hidden`. The windowless launcher
+(`flash-selfheal-launch.vbs`, c46d6b5, 2026-12-04) was wired on this machine by
+hand only: `flash.ps1` never used it, and `release-files.mjs` did not follow
+`.vbs` names, so no install ever received it. Published `bridge/flash.ps1`
+(v1.0.328) still registered `powershell.exe`.
+
+**Change.** `Ensure-SelfHealTask` registers `wscript.exe` + the launcher, and
+re-registers an existing task that still points at `powershell.exe`, so a laptop
+that is already flashing is fixed the next time Flash starts. `release-files`
+follows quoted `.vbs` names.
+
+**Proof.** A throwaway task registered as `powershell.exe` read
+`wscript.exe "…\flash-selfheal-launch.vbs"` after `Ensure-SelfHealTask`, and a
+second run left it unchanged. `releaseFiles()` lists
+`bridge/flash-selfheal-launch.vbs`. `_proof_compact_release`,
+`_proof_new_machine` pass; reload preflight 0.
+
 ## 2026-12-14 - 241: one routing system for chats and the goal judge; two dead rows deleted
 
 **Owner.** "Why doesn't it just use the same system as reversecursor/flash, that

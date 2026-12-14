@@ -1,4 +1,4 @@
-﻿# Flash installer. One line in PowerShell:
+# Flash installer. One line in PowerShell:
 #
 #   irm https://github.com/xArmad/flash/releases/latest/download/install.ps1 | iex
 #

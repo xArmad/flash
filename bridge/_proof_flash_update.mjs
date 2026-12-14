@@ -163,6 +163,34 @@ await check("U6 no reload is started when Flash is off; the engine is replaced i
   assert.equal(read(root, "bridge/vendor/cursor-byok/cursor-byok-desktop.exe"), engine);
 });
 
+await check("U6b a running (locked) engine exe with Flash off is handed to the idle swap, not a failed install", async () => {
+  // Owner 2026-12-14, re-running the one-liner after closing Cursor:
+  // "Update failed: EPERM: operation not permitted, rename
+  //  '...cursor-byok-desktop.exe.flash-new' -> '...cursor-byok-desktop.exe'".
+  // The engine keeps running after Cursor closes; Windows refuses to overwrite
+  // a running exe. Hold the file open the way a running program does.
+  spawned.length = 0;
+  const next = { "bridge/claude-desktop.mjs": "x" };
+  const engine = "MZ newer engine";
+  const m = release("1.3.0", next, { engine: { sha256: sha(engine), url: "engine-url" } });
+  const root = install({ "bridge/claude-desktop.mjs": "old", "bridge/vendor/cursor-byok/cursor-byok-desktop.exe": "MZ running" });
+  const live = path.join(root, "bridge/vendor/cursor-byok/cursor-byok-desktop.exe");
+  const realRename = fs.renameSync;
+  fs.renameSync = (from, to) => {
+    if (path.resolve(to) === path.resolve(live)) throw Object.assign(new Error(`EPERM: operation not permitted, rename '${from}' -> '${to}'`), { code: "EPERM" });
+    return realRename(from, to);
+  };
+  let r;
+  try { r = await runUpdate({ root, apply: true, reload: false, ...opts(fakeGithub(m, next, { engine })) }); }
+  finally { fs.renameSync = realRename; }
+  assert.equal(r.ok, true, `the install failed: ${r.error}`);
+  assert.equal(r.applied, true);
+  assert.deepEqual(spawned.map((s) => s.script), ["_swap_engine_idle.mjs"], "the locked engine is swapped when idle");
+  assert.equal(fs.readFileSync(spawned[0].env.FLASH_ENGINE_SRC, "utf8"), engine, "the swap is handed the verified bytes");
+  assert.equal(read(root, "bridge/vendor/cursor-byok/cursor-byok-desktop.exe"), "MZ running", "the running exe is left alone");
+  assert.equal(fs.existsSync(`${live}.flash-new`), false, "no half-written temp is left beside the exe");
+});
+
 await check("U7 a manifest path that escapes bridge/ is refused", async () => {
   for (const bad of ["../evil.mjs", "bridge/../../evil.mjs", "C:/Windows/x.dll", "README.md"]) {
     assert.equal((() => { try { return validManifest({ v: 1, version: "1", tag: "v1", files: [{ path: bad, sha256: sha("x") }] }); } catch { return false; } })(), false, bad);

@@ -1265,7 +1265,13 @@ function activate(context) {
     }),
     vscode.commands.registerCommand("flash.toggle", () => switchFlash(!isOn(), item, panel ? refresh : null)),
     vscode.commands.registerCommand(RECLAIM_COMMAND, () => reclaimCursorRam()),
-    vscode.commands.registerCommand(UPDATE_COMMAND, () => updateNow({ interactive: true })),
+    vscode.commands.registerCommand(UPDATE_COMMAND, () => vscode.window.withProgress(
+      // Owner 2026-12-14: "i got no visual response or visual progress so i
+      // thought it was broken". The check downloads a manifest and maybe the
+      // engine (~70 MB): say so for as long as it runs.
+      { location: vscode.ProgressLocation.Notification, title: "Flash: checking for updates and downloading them\u2026", cancellable: false },
+      () => updateNow({ interactive: true }),
+    )),
     vscode.commands.registerCommand(REPORT_COMMAND, async () => {
       const result = await runDoctor({ report: true });
       const summary = doctorSummary(result);

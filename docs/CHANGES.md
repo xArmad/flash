@@ -1,5 +1,29 @@
 # Changes
 
+## 2026-12-14 - 245: re-running the installer no longer fails on a running engine; Check for Updates shows progress
+
+**Owner.** "i ran flash: check for updates and i got no visual response or visual
+progress so i thought it was broken", then, re-running the one-liner after closing
+Cursor (also as administrator): "Update failed: EPERM: operation not permitted,
+rename '...cursor-byok-desktop.exe.flash-new' -> '...cursor-byok-desktop.exe'".
+
+**Cause.** The engine runs on its own and keeps running after Cursor closes.
+`flash-update.mjs` replaced the engine exe in place whenever it was called with
+`--no-reload` (the installer does) or Flash was off, and Windows refuses to
+overwrite a running program. The palette command ran the updater with no
+notification at all until it finished.
+
+**Change.** A locked engine exe (EPERM/EBUSY/EACCES) is handed to the idle-gated
+swap with the verified bytes, the temp file is removed, and the install carries
+on. "Flash: Check for Updates" shows a progress notification while it runs.
+
+**Proof.** `_proof_flash_update` U6b holds the live exe locked (rename throws
+EPERM, the owner's exact message) with Flash off and `reload: false`: the old
+code fails with that EPERM, the new code succeeds, hands the swap the verified
+bytes, leaves the running exe untouched and no `.flash-new` behind. U9 fails
+locally only because `bridge/engine-handoff.json` is deleted in this working copy
+(a runtime file, not part of this change). Undefined names 0; extension parses.
+
 ## 2026-12-14 - 244: the public install runs again, and a new machine gets /goal
 
 **Owner.** Installing from GitHub on a laptop. The Clean install job had failed

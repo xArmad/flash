@@ -219,13 +219,26 @@ export async function runUpdate({
       else if (reloads.host) { spawnImpl(path.join(bridge, "_reload_slot_now.mjs"), [], {}); started.push("host"); }
     }
     if (engineFile) {
-      if (reload && flashOn) {
+      // Replace in place only when nothing runs the old exe. Windows refuses to
+      // overwrite a running program (EPERM), and the engine runs on its own,
+      // so closing Cursor does not stop it: the owner's re-install failed with
+      // "EPERM ... rename cursor-byok-desktop.exe.flash-new" (2026-12-14). A
+      // locked exe goes to the idle-gated swap, which stops the engine between
+      // turns, replaces the file and starts the new one.
+      let swapLater = reload && flashOn;
+      if (!swapLater) {
+        try {
+          replaceFile(path.join(root, ENGINE_REL), engineBytes);
+          fs.rmSync(engineFile, { force: true });
+        } catch (error) {
+          if (!["EPERM", "EBUSY", "EACCES"].includes(error?.code)) throw error;
+          try { fs.rmSync(`${path.join(root, ENGINE_REL)}.flash-new`, { force: true }); } catch { /* not there */ }
+          swapLater = true;
+        }
+      }
+      if (swapLater) {
         spawnImpl(path.join(bridge, "_swap_engine_idle.mjs"), ["--approved"], { FLASH_ENGINE_SRC: engineFile });
         started.push("engine");
-      } else {
-        // Flash is off: nothing is running the old exe, so it is replaced in place.
-        replaceFile(path.join(root, ENGINE_REL), engineBytes);
-        fs.rmSync(engineFile, { force: true });
       }
     }
     return { ...base, applied: true, current: manifest.version, reloads, started, reloadWindow: reloads.window };

@@ -20,9 +20,12 @@
 export const GO_BASE_URL = "https://opencode.ai/inference/go/openai/v1";
 export const GO_ENDPOINT = "/v1/chat/completions";
 
-/** Six hours: fresh enough that a provider rename lands the same day, quiet
- * enough that the once-a-minute row sync is not a once-a-minute network call. */
-export const CATALOG_TTL_MS = 6 * 60 * 60 * 1000;
+/** Fifteen minutes. Owner 2026-12-14: when OpenCode moved `deepseek-v4.1-flash`
+ * from the 1017 to the 1214 build he expected the picker to follow; six hours
+ * of cache meant a release-day rename could sit unseen for most of a working
+ * day. The read is one free GET, so 96 a day costs nothing, and the
+ * once-a-minute row sync still does not make a network call every minute. */
+export const CATALOG_TTL_MS = 15 * 60 * 1000;
 
 /** Brand spellings a plain title-case of the id would get wrong. Fixed words,
  * not model names: "DeepSeek" and "GPT" will not be renamed. */

@@ -219,6 +219,23 @@ await check("N1 the snapshot carries the sorted list with facts and the sync res
   assert.equal(readSnapshot(path.join(tmp, "missing.json")), null);
 });
 
+await check("M7 an Anthropic rename reaches the existing row in place; the hash stays; an empty name renames nothing", () => {
+  // Owner 2026-12-14: names follow the provider. Before this, syncByokRows
+  // only added and hid rows, so a renamed model kept its old label forever.
+  const before = db.prepare("select model_hash, display_name from model_configs where model_id = 'claude-haiku-5-5'").get();
+  assert.equal(before.display_name, "Haiku 5.5");
+  const live = listed.models.map((m) => (m.id === "claude-haiku-5-5" ? { ...m, displayName: "Claude Haiku 5.5 (1214)" } : m));
+  const r = syncByokRows(db, live, { now: 12 });
+  assert.deepEqual(r.renamed, ["claude-haiku-5-5"]);
+  const after = db.prepare("select model_hash, display_name, tooltip_data from model_configs where model_id = 'claude-haiku-5-5'").get();
+  assert.equal(after.display_name, "Haiku 5.5 (1214)");
+  assert.ok(after.tooltip_data.includes("Haiku 5.5 (1214)"), after.tooltip_data);
+  assert.equal(after.model_hash, before.model_hash, "rename keeps the hash");
+  assert.deepEqual(syncByokRows(db, live, { now: 13 }).renamed, [], "a second sync is a no-op");
+  const blank = live.map((m) => (m.id === "claude-haiku-5-5" ? { ...m, displayName: "" } : m));
+  assert.deepEqual(syncByokRows(db, blank, { now: 14 }).renamed, [], "no display name from Anthropic: keep the label");
+});
+
 await new Promise((r) => setTimeout(r, 50));
 db.close();
 server.close();

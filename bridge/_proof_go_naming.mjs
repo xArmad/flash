@@ -234,5 +234,51 @@ await check("C6 the Task menu's Go label comes from the picker row", () => {
   }
 });
 
+await check("C8 a checkpoint bump (1017 -> 1214) read from the provider renames the row in place and Cursor's tag follows", async () => {
+  // Owner 2026-12-14: "if the update does happen, i expect deepseek v4.1 flash
+  // 1017 turn into deepseek v4.1 flash 1214 in my model picker". Drive it the
+  // way production does: a /models server answering the Go shape, read by
+  // fetchGoCatalog, reconciled into a store that already holds the 1017 row.
+  const http = await import("node:http");
+  let name = "DeepSeek V4.1 Flash 1017";
+  let date = "2026-10-17";
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ object: "list", data: [{ id: "deepseek-v4.1-flash", name, release_date: date, last_updated: date,
+      limit: { context: 1_000_000, output: 384_000 }, modalities: { input: ["text", "image/png"] },
+      capabilities: { reasoning: { effort: ["low", "high", "max"] } } }] }));
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  try {
+    const base = `http://127.0.0.1:${server.address().port}/v1`;
+    const db = engineDb();
+    rows.reconcileGoRows(db, keys(3), { catalog: await catalogMod.fetchGoCatalog({ base, key: "fake-key" }) });
+    const before = db.prepare("select model_hash, display_name from model_configs where model_id = 'deepseek-v4.1-flash' order by hidden, sort_order").all();
+    assert.deepEqual([...new Set(before.map((r) => r.display_name))], ["DeepSeek V4.1 Flash 1017"]);
+    name = "DeepSeek V4.1 Flash 1214";
+    date = "2026-12-14";
+    const result = rows.reconcileGoRows(db, keys(3), { catalog: await catalogMod.fetchGoCatalog({ base, key: "fake-key" }) });
+    const after = db.prepare("select model_hash, display_name, tooltip_data, hidden from model_configs where model_id = 'deepseek-v4.1-flash' order by hidden, sort_order").all();
+    assert.equal(result.renamed.length, 3, "the visible row and both carriers took the new name");
+    assert.deepEqual(after.map((r) => r.model_hash), before.map((r) => r.model_hash), "same hashes: an open chat keeps its row");
+    assert.ok(after.every((r) => r.display_name === "DeepSeek V4.1 Flash 1214"), JSON.stringify(after));
+    assert.ok(after[0].tooltip_data.includes("2026-12-14") && !after[0].tooltip_data.includes("1017"), after[0].tooltip_data);
+    // model_catalog.rs recorded_snapshot: the 4-digit token before the date
+    // in the tooltip is the tag Cursor appends when the name lacks it. It must
+    // be 1214 now, never a leftover 1017.
+    const note = after[0].tooltip_data;
+    const at = note.search(/\d{4}-\d{2}-\d{2}/);
+    const tag = note.slice(0, at).split(/[^0-9]+/).reverse().find((t) => t.length === 4);
+    assert.equal(tag, "1214", `Cursor's snapshot tag from the tooltip: ${note}`);
+  } finally {
+    server.close();
+  }
+});
+
+await check("C9 the catalogue is re-read at least hourly, so a release-day rename lands the same hour", () => {
+  assert.ok(catalogMod.CATALOG_TTL_MS <= 60 * 60 * 1000, `CATALOG_TTL_MS is ${catalogMod.CATALOG_TTL_MS} ms`);
+  assert.ok(claude.CLAUDE_MODELS_REFRESH_MS <= 60 * 60 * 1000, `CLAUDE_MODELS_REFRESH_MS is ${claude.CLAUDE_MODELS_REFRESH_MS} ms`);
+});
+
 console.log(`naming: ${passed}/${passed + failed} passed`);
 process.exitCode = failed ? 1 : 0;

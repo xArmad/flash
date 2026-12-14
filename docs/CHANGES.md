@@ -1,5 +1,36 @@
 # Changes
 
+## 2026-12-14 - 239: model names follow the provider within the hour, for Claude too
+
+**Owner.** "if the update does happen, i expect deepseek v4.1 flash 1017 turn
+into deepseek v4.1 flash 1214 in my model picker". DeepSeek shipped 1214 today
+under the same OpenCode id `deepseek-v4.1-flash`; OpenCode Go's `/models` still
+said "1017" at 14:30Z on all five accounts (models.dev #16468 renames it).
+
+**What was true.** The Go rename already worked (row renamed in place, hash
+kept; Cursor re-reads AvailableModels about every 5 min, 176 times today).
+Three gaps: the Go catalogue was cached 6 h; the Claude sync never renamed an
+existing row (`syncByokRows` only added and hid); and nothing ran the Claude
+sync on its own since the slot went (snapshot last written 2026-12-08), so the
+Task menu's labels were stale too.
+
+**What changed.** Go catalogue TTL 15 min. `syncByokRows` renames a Claude row
+(name + tooltip) in place when Anthropic's `display_name` changes, never on a
+blank one. `_sync_claude_models.mjs` exports `syncClaudeModels()`; the provider
+host runs it at boot, every 30 min, and right after a Go row rename, so the
+picker and the Task menu change together. `/health.claudeModels` shows the
+last run.
+
+**Proof.** `_proof_go_naming` C8 drives a fake `/models` from 1017 to 1214:
+three rows renamed, hashes unchanged, Cursor's tooltip tag reads 1214. C9 and
+`_proof_s86` M7 fail on the old code and pass now. Offline proofs 134/135 (the
+known `_proof_api_body_depth` hang, same on the old code); undefined names 0;
+reload preflight 0.
+
+**Hops.** 1-5, 7 Left: no request path changed; a rename keeps the row hash,
+so an open chat keeps its row. 6 Left: the Claude sync reads the OAuth token,
+never writes it.
+
 ## 2026-12-12 - 238: releases build again; nothing had shipped since 2026-11-30
 
 **Why.** Two blocks in a row. The secret gate refused every push since

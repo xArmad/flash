@@ -41,6 +41,7 @@ import { createHash } from "node:crypto";
 import { appendFileSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { startClaudeTransport } from "./claude-desktop.mjs";
+import { CLAUDE_MODELS_REFRESH_MS } from "./claude-models.mjs";
 import { startGoogleTransport } from "./google-transport.mjs";
 import { HOT_RELOAD_MODULES } from "./hot-reload-modules.mjs";
 import { probeTransportHealth } from "./slot-health.mjs";
@@ -199,6 +200,7 @@ export function startProviderHost({
 
   let supervisorWasAlive = null;
   let lastRowSync = null;
+  let lastClaudeSync = null;
   let stopping = false;
   let booted = false;
   function noteSupervisor(state) {
@@ -229,6 +231,7 @@ export function startProviderHost({
           supervisor,
           busy: registry.snapshot(),
           goRows: lastRowSync,
+          claudeModels: lastClaudeSync,
         }));
         return;
       }
@@ -255,6 +258,30 @@ export function startProviderHost({
   // before that must still become a row.
   if (background) {
     let syncing = null;
+    // Owner 2026-12-14: model names follow the provider with nobody pressing a
+    // button. Anthropic's /v1/models (free) renames, adds and hides Claude
+    // rows; the timer that did this lived in the removed slot, so between
+    // 2026-12-08 and today the list was refreshed only by the panel button.
+    let claudeSyncing = null;
+    const syncClaude = () => {
+      if (claudeSyncing) return claudeSyncing;
+      claudeSyncing = (async () => {
+        try {
+          const { syncClaudeModels } = await import("./_sync_claude_models.mjs");
+          const result = await syncClaudeModels();
+          lastClaudeSync = { at: new Date().toISOString(), ok: result.ok, error: result.error || "", byok: result.byok || null };
+          const b = result.byok || {};
+          if (!result.ok) logLine(`claude models sync: ${result.error}`);
+          else if (b.added?.length || b.hidden?.length || b.renamed?.length) logLine(`claude models: +${b.added.length} hidden ${b.hidden.length} renamed ${b.renamed.length}`);
+        } catch (error) {
+          lastClaudeSync = { at: new Date().toISOString(), ok: false, error: String(error?.message || error) };
+          logLine(`claude models sync failed: ${lastClaudeSync.error}`);
+        } finally {
+          claudeSyncing = null;
+        }
+      })();
+      return claudeSyncing;
+    };
     const syncRows = () => {
       if (syncing) return syncing;
       syncing = (async () => {
@@ -262,6 +289,9 @@ export function startProviderHost({
           const [{ goKeysForRows }, { syncGoRows }] = await Promise.all([import("./go-accounts.mjs"), import("./go-model-rows.mjs")]);
           const result = await syncGoRows(await goKeysForRows(), { log: logLine });
           lastRowSync = { at: new Date().toISOString(), ...result };
+          // A renamed Go row must reach the Task menu's labels too; they are
+          // written by the Claude model sync from the visible rows.
+          if (result.renamed?.length || result.added?.length) void syncClaude();
         } catch (error) {
           lastRowSync = { at: new Date().toISOString(), ok: false, reason: String(error?.message || error) };
           logLine(`go rows sync failed: ${lastRowSync.reason}`);
@@ -275,6 +305,9 @@ export function startProviderHost({
     void syncRows();
     const rowTimer = setInterval(() => { void syncRows(); }, 60_000);
     if (typeof rowTimer.unref === "function") rowTimer.unref();
+    void syncClaude();
+    const claudeTimer = setInterval(() => { void syncClaude(); }, CLAUDE_MODELS_REFRESH_MS);
+    if (typeof claudeTimer.unref === "function") claudeTimer.unref();
   }
 
   // 2026-11-18: the host watched nothing. The supervisor adopts a detached

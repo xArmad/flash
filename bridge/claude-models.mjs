@@ -34,7 +34,9 @@ export const CLAUDE_NATIVE = Object.freeze({
   customHeaders: Object.freeze({ "x-session-affinity": "{{SessionId}}" }),
 });
 
-export const CLAUDE_MODELS_REFRESH_MS = 6 * 60 * 60 * 1000;
+/** Owner 2026-12-14: a rename must land the same hour, not the same day; the
+ * list is one free GET. */
+export const CLAUDE_MODELS_REFRESH_MS = 30 * 60 * 1000;
 const MODELS_URL = process.env.FLASH_ANTHROPIC_BASE
   ? `${String(process.env.FLASH_ANTHROPIC_BASE).replace(/\/+$/, "")}/v1/models?limit=100`
   : "https://api.anthropic.com/v1/models?limit=100";
@@ -140,7 +142,7 @@ export function syncByokRows(db, liveModels, { now = Date.now() } = {}) {
   // A new Claude row always points at the native engine. Cloning a transport
   // from an existing row let an old install create new models on a local
   // slot, where the bridge, not the native parent, ran the quality layer.
-  const existing = db.prepare("select model_id, hidden, sort_order, context_window_tokens, max_completion_tokens, anthropic_max_tokens, anthropic_thinking_effort from model_configs where model_id like 'claude-%'").all();
+  const existing = db.prepare("select model_id, hidden, sort_order, display_name, tooltip_data, context_window_tokens, max_completion_tokens, anthropic_max_tokens, anthropic_thinking_effort from model_configs where model_id like 'claude-%'").all();
   const byId = new Map(existing.map((r) => [r.model_id, r]));
   const liveIds = new Set(liveModels.map((m) => m.id));
   const sorted = sortForPicker(liveModels);
@@ -154,13 +156,22 @@ export function syncByokRows(db, liveModels, { now = Date.now() } = {}) {
   const setOrder = db.prepare("update model_configs set sort_order = ?, hidden = 0, updated_at_ms = ? where model_id = ?");
   const hide = db.prepare("update model_configs set hidden = 1, updated_at_ms = ? where model_id = ?");
   const repair = db.prepare("update model_configs set context_window_tokens = ?, max_completion_tokens = ?, anthropic_max_tokens = ?, anthropic_thinking_effort = ?, updated_at_ms = ? where model_id = ?");
-  const added = []; const hidden = []; const repaired = [];
+  // Owner 2026-12-14: a provider rename must reach the picker. Anthropic's
+  // display_name is the source; the row is renamed in place and keeps its
+  // hash, so an open chat that names the row still resolves it.
+  const rename = db.prepare("update model_configs set display_name = ?, tooltip_data = ?, updated_at_ms = ? where model_id = ?");
+  const added = []; const hidden = []; const repaired = []; const renamed = [];
   let order = 1; // 0 is the Flash row
   for (const m of sorted) {
     const label = pickerLabel(m.displayName, m.id);
+    const tooltip = `Claude via Flash. ${label}. Listed by Anthropic /v1/models.`;
     const facts = factsFor(m.id);
     const row = byId.get(m.id);
     if (row) {
+      if (m.displayName && (row.display_name !== label || row.tooltip_data !== tooltip)) {
+        rename.run(label, tooltip, now, m.id);
+        if (row.display_name !== label) renamed.push(m.id);
+      }
       if (row.context_window_tokens !== facts.contextWindow
           || row.max_completion_tokens !== facts.maxTokens
           || row.anthropic_max_tokens !== facts.maxTokens
@@ -176,7 +187,7 @@ export function syncByokRows(db, liveModels, { now = Date.now() } = {}) {
       const hash = byokModelHash({ requestUrl: CLAUDE_NATIVE.requestUrl, modelId: m.id, apiKey: CLAUDE_NATIVE.apiKey, displayName: label, endpoint: "", modelType: "anthropic" });
       insert.run(
         hash, order, label, "anthropic", CLAUDE_NATIVE.baseUrl, 0,
-        CLAUDE_NATIVE.apiKey, `Claude via Flash. ${label}. Listed by Anthropic /v1/models.`, m.id, null, "",
+        CLAUDE_NATIVE.apiKey, tooltip, m.id, null, "",
         0, "{}",
         1, JSON.stringify(CLAUDE_NATIVE.customHeaders),
         0, "{}",
@@ -190,7 +201,7 @@ export function syncByokRows(db, liveModels, { now = Date.now() } = {}) {
   for (const row of existing) {
     if (!liveIds.has(row.model_id) && !row.hidden) { hide.run(now, row.model_id); hidden.push(row.model_id); }
   }
-  return { added, hidden, repaired };
+  return { added, hidden, repaired, renamed };
 }
 
 /** "claude-fable-5-2" -> {family:"fable", major:5, minor:2, dated:false}; null for another shape. */

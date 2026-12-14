@@ -80,9 +80,21 @@ pub struct InferenceRegistry {
     inner: Arc<Inner>,
 }
 
+/// What `InferenceRegistry::ask` answered, and which row answered it.
+#[derive(Debug, serde::Serialize)]
+pub struct RoutedAnswer {
+    pub text: String,
+    pub route: Option<String>,
+    pub label: Option<String>,
+    pub usage: Usage,
+}
+
 struct Inner {
     store: Store,
     provider: Arc<dyn Provider>,
+    /// The adapter router underneath the route policy, so `ask` can run the
+    /// policy itself (with its own hold cap) instead of wrapping it twice.
+    raw_provider: Arc<dyn Provider>,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     route_health: Arc<crate::provider::RouteHealth>,
     /// Free usage/balance readings and the per-conversation pin (see
@@ -1982,6 +1994,7 @@ impl InferenceRegistry {
         let route_health = Arc::new(crate::provider::RouteHealth::new());
         let turns_in_flight = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let meters = Arc::new(crate::provider::Meters::new());
+        let raw_provider = provider.clone();
         let provider: Arc<dyn Provider> = Arc::new(
             PreEventRetryProvider::with_health(provider, store.clone(), route_health.clone())
                 .with_in_flight(turns_in_flight.clone())
@@ -1991,6 +2004,7 @@ impl InferenceRegistry {
             inner: Arc::new(Inner {
                 store,
                 provider,
+                raw_provider,
                 sessions: Mutex::new(HashMap::new()),
                 route_health,
                 meters,
@@ -2057,6 +2071,87 @@ impl InferenceRegistry {
 
     pub async fn contains(&self, request_id: &str) -> bool {
         self.inner.sessions.lock().await.contains_key(request_id)
+    }
+
+    /// One prompt through the SAME route policy a chat turn uses: the derived
+    /// account chain, the shared cooldown table and meters, the hand-over on a
+    /// quota refusal, the rescue divert. Owner, 2026-12-14: "Why doesn't it
+    /// just use the same system as reversecursor/flash, that way if we make a
+    /// change in 1 thing, they all get the same update". The goal judge used to
+    /// keep its own copy of the account loop and its own quota memory; it now
+    /// asks here, so a routing fix lands for chats and the judge at once.
+    ///
+    /// `hold_cap` bounds the exhaustion hold (a chat may wait up to fifteen
+    /// minutes for an account to reset; a caller with its own deadline must
+    /// not). Returns the answer text, the row that answered (by its picker
+    /// name), and that row's id.
+    pub async fn ask(
+        &self,
+        model_hash: &str,
+        prompt: String,
+        effort: Option<String>,
+        max_output_tokens: Option<u64>,
+        hold_cap: Duration,
+    ) -> Result<RoutedAnswer> {
+        let call_id = format!("routed-ask:{}", uuid::Uuid::new_v4());
+        let mut model = ModelSpec::new(model_hash);
+        model.max_output_tokens = max_output_tokens;
+        if let Some(effort) = effort.filter(|effort| !effort.trim().is_empty()) {
+            model.reasoning.effort = Some(effort.trim().to_ascii_lowercase());
+            model.reasoning.enabled = true;
+        }
+        let invocation = ModelInvocation {
+            call_id: call_id.clone(),
+            run_id: call_id.clone(),
+            conversation_id: call_id.clone(),
+            provider_call_index: 0,
+            request: ModelRequest {
+                prompt: PromptSpec { instructions: String::new(), tools: Vec::new() },
+                model,
+                history: vec![ProjectedMessage {
+                    message_id: "routed-ask:0".into(),
+                    role: Role::User,
+                    content: ProjectedContent::Parts(vec![ContentPart::Text { text: prompt }]),
+                }],
+            },
+        };
+        let cancellation = CancellationToken::new();
+        let _cancel_on_drop = cancellation.clone().drop_guard();
+        let hold = HoldTiming { cap: hold_cap.min(HoldTiming::PRODUCTION.cap), recheck: HoldTiming::PRODUCTION.recheck };
+        let in_flight = InFlightGuard::new(self.inner.turns_in_flight.clone());
+        let meter_client = reqwest::Client::builder().timeout(crate::provider::meter_timeout()).build().ok();
+        let mut stream = route_policy_stream(
+            self.inner.raw_provider.clone(),
+            self.inner.store.clone(),
+            self.inner.route_health.clone(),
+            self.inner.meters.clone(),
+            crate::provider::NetworkWait::hold_and_probe(),
+            meter_client,
+            invocation,
+            cancellation,
+            in_flight,
+            hold,
+        );
+        let mut text = String::new();
+        let mut usage = Usage::default();
+        let mut done = false;
+        while let Some(event) = stream.next().await {
+            match event? {
+                ModelEvent::TextDelta(delta) => text.push_str(&delta),
+                ModelEvent::Usage(more) => usage += more,
+                ModelEvent::Done(_) => done = true,
+                _ => {}
+            }
+        }
+        if !done {
+            return Err(Error::Provider("model stream ended without completion".into()));
+        }
+        let served = self.inner.store.answered_route(&call_id).await?;
+        let label = match &served {
+            Some(hash) => self.inner.store.model(hash).await?.map(|row| row.display_name),
+            None => None,
+        };
+        Ok(RoutedAnswer { text, route: served, label, usage })
     }
 
     /// Test seam: a subscription to an existing session's event stream.
@@ -8083,6 +8178,144 @@ mod tests {
     /// working provider does.
     struct AnsweringProvider {
         tool_call: bool,
+    }
+
+    /// Refuses the listed rows with a quota 402 and answers the rest, recording
+    /// every attempt in `llm_calls` the way the real recorder does, and the
+    /// effort each attempt carried.
+    struct RecordingQuotaProvider {
+        store: Store,
+        refuse: Vec<String>,
+        seen: Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>,
+    }
+
+    impl Provider for RecordingQuotaProvider {
+        fn stream(
+            &self,
+            invocation: ModelInvocation,
+            _cancellation: CancellationToken,
+        ) -> ProviderStream {
+            let store = self.store.clone();
+            let refused = self.refuse.contains(&invocation.request.model.model_id);
+            self.seen.lock().unwrap().push((
+                invocation.request.model.model_id.clone(),
+                invocation.request.model.reasoning.effort.clone(),
+            ));
+            Box::pin(try_stream! {
+                let call = crate::model::NewLlmCall {
+                    call_id: invocation.call_id.clone(),
+                    run_id: invocation.run_id.clone(),
+                    conversation_id: invocation.conversation_id.clone(),
+                    provider_call_index: 0,
+                    model_hash: invocation.request.model.model_id.clone(),
+                    provider_type: crate::model::ProviderType::OpenAiChat,
+                    provider_url: "https://opencode.ai/x".into(),
+                    request_type: crate::model::ProviderType::OpenAiChat,
+                    request_url: "https://opencode.ai/x".into(),
+                    model_id: "deepseek-v4.1-flash".into(),
+                    display_name: "row".into(),
+                    reasoning_effort: None,
+                    fast: false,
+                    message_count: 1,
+                    tool_count: 0,
+                    detailed: false,
+                };
+                store.start_llm_call(&call).await?;
+                if refused {
+                    store.finish_llm_call(&invocation.call_id, "error", None, 1, Some("provider"), Some("402")).await?;
+                    Err(Error::Provider(
+                        "OpenAI Chat 402 Payment Required: {\"error\":{\"message\":\"Your OpenCode Go limit is used up\"}}".into(),
+                    ))?;
+                }
+                yield ModelEvent::TextDelta("{\"met\": true}".into());
+                store.finish_llm_call(&invocation.call_id, "completed", Some("stop"), 1, None, None).await?;
+                yield ModelEvent::Done(crate::provider::FinishReason::Stop);
+            })
+        }
+    }
+
+    /// Owner 2026-12-14: one routing system for chats and the goal judge.
+    /// `ask` must walk the same derived chain a chat does: the first account
+    /// refuses with a quota 402, the turn hops to the next account, and the
+    /// answer names the row that actually answered.
+    #[tokio::test]
+    async fn ask_hops_accounts_like_a_chat_and_names_the_row_that_answered() {
+        let store = retry_test_store().await;
+        let first = store.create_model(&ordered_go("Flash 1214", 0)).await.unwrap();
+        let mut second_input = ordered_go("Flash 1214", 1001);
+        second_input.api_key = "second-key".into();
+        let second = store.create_model(&second_input).await.unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let raw: Arc<dyn Provider> = Arc::new(RecordingQuotaProvider {
+            store: store.clone(),
+            refuse: vec![first.model_hash.clone()],
+            seen: seen.clone(),
+        });
+        let registry = InferenceRegistry::new(store, raw, crate::api::cursor::beacon::RuntimeBeacon::headless());
+        let answer = registry
+            .ask(&first.model_hash, "judge this".into(), Some("High".into()), Some(64), Duration::from_millis(50))
+            .await
+            .expect("the second account answers");
+        assert_eq!(answer.text, "{\"met\": true}");
+        assert_eq!(answer.route.as_deref(), Some(second.model_hash.as_str()), "names the row that answered");
+        assert_eq!(answer.label.as_deref(), Some("Flash 1214"));
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(
+            seen.iter().map(|(row, _)| row.clone()).collect::<Vec<_>>(),
+            vec![first.model_hash.clone(), second.model_hash.clone()],
+            "the quota refusal must hop to the next account, as a chat turn does"
+        );
+        assert!(seen.iter().all(|(_, effort)| effort.as_deref() == Some("high")), "effort reaches every hop: {seen:?}");
+        // The refusal cooled the first account in the SHARED table: the next
+        // ask (or chat turn) skips it without spending a request on it.
+        let again = registry
+            .ask(&first.model_hash, "again".into(), None, None, Duration::from_millis(50))
+            .await
+            .unwrap();
+        assert_eq!(again.route.as_deref(), Some(second.model_hash.as_str()));
+        let calls = registry.inner.store.llm_calls(50).await.unwrap();
+        assert_eq!(
+            calls.iter().filter(|call| call.model_hash.as_deref() == Some(first.model_hash.as_str())).count(),
+            1,
+            "a cooling account is not asked again"
+        );
+    }
+
+    /// Every account out: `ask` waits no longer than the caller's cap and ends
+    /// with the chat's own named exhaustion message, never a hang.
+    #[tokio::test]
+    async fn ask_with_every_account_out_ends_within_its_cap_with_the_named_reason() {
+        let store = retry_test_store().await;
+        let only = store.create_model(&ordered_go("Flash 1214", 0)).await.unwrap();
+        let raw: Arc<dyn Provider> = Arc::new(RecordingQuotaProvider {
+            store: store.clone(),
+            refuse: vec![only.model_hash.clone()],
+            seen: Arc::new(std::sync::Mutex::new(Vec::new())),
+        });
+        let registry = InferenceRegistry::new(store, raw, crate::api::cursor::beacon::RuntimeBeacon::headless());
+        // First ask: the only account refuses; the provider's own reason comes
+        // back at once, exactly as the chat's last hop reports it.
+        let first = registry
+            .ask(&only.model_hash, "judge".into(), None, None, Duration::from_millis(200))
+            .await
+            .expect_err("no account can answer");
+        assert!(first.to_string().contains("limit is used up"), "{first}");
+        // Second ask: the account is now cooling in the SHARED table, so it is
+        // not called at all; the hold respects the caller's cap and ends with
+        // the chat's own named exhaustion message.
+        let started = std::time::Instant::now();
+        let error = registry
+            .ask(&only.model_hash, "judge".into(), None, None, Duration::from_millis(200))
+            .await
+            .expect_err("no account can answer");
+        assert!(started.elapsed() < Duration::from_secs(10), "the hold ignored its cap: {:?}", started.elapsed());
+        let message = error.to_string();
+        assert!(
+            message.contains(crate::provider::ALL_ROUTES_COOLING_PREFIX),
+            "the chat's own exhaustion message, got: {message}"
+        );
+        let calls = registry.inner.store.llm_calls(50).await.unwrap();
+        assert_eq!(calls.len(), 1, "a cooling account is never called again");
     }
 
     impl Provider for AnsweringProvider {

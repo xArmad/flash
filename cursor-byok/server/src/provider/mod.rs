@@ -43,9 +43,9 @@ pub(crate) use route_health::{
     absolute_local, format_route_failure, is_fail_fast, is_upstream_fault, label_for, relative,
     unix_now_ms, RouteHealth, RouteSlot,
 };
-// The prefix is what the tests assert a terminal message starts with; the
-// runtime path builds the message through `format_route_failure`.
-#[cfg(test)]
+// The prefix every "every account is cooling" terminal starts with: the tests
+// assert it, and `/__byok-api__/api/routed-ask` reads it to tell the goal judge
+// the whole provider is out (not one account).
 pub(crate) use route_health::ALL_ROUTES_COOLING_PREFIX;
 pub(crate) use failure::{
     classify_failure, decide, earliest_reset, is_quota_refusal, log_terminal, redact_secrets,

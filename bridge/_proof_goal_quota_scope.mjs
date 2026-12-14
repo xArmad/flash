@@ -128,19 +128,31 @@ check("Q5 the recorded failure names the rows that were tried", () => {
 });
 
 await checkAsync("Q3 goal-ask carries the distinction across the process boundary", async () => {
-  // A model that cannot exist makes the real row loop fail without touching quota.
-  const r = spawnSync(process.execPath, ["--no-warnings", path.join(HERE, "goal-ask.mjs"), "--deepseek", "--model", "definitely-not-a-model-xyz"], {
+  // The engine reports "every account cooling" as all_routes_cooling; one
+  // account's refusal is not that. Both shapes must cross the boundary intact.
+  const { fakeEngine, refused, runNode } = await import("./_fake_engine.mjs");
+  const e = await fakeEngine(({ res, n }) => (n === 1
+    ? refused(res, "OpenAI Chat 404: model definitely-not-a-model-xyz not found")
+    : refused(res, "no configured route can serve this request: every account cooling", { allCooling: true })));
+  const once = () => runNode(["--no-warnings", path.join(HERE, "goal-ask.mjs"), "--deepseek", "--model", "definitely-not-a-model-xyz"], {
     input: "say ok",
-    encoding: "utf8",
-    cwd: HERE,
-    timeout: 180000,
+    env: e.env,
   });
-  assert.equal(r.status, 2, `the judge did not fail as expected (status ${r.status})`);
-  const line = String(r.stderr || "").match(/goal-ask verdict: (\{[^\n]*\})/);
-  assert.ok(line, `no structured verdict crossed the boundary: ${String(r.stderr).slice(0, 200)}`);
-  const facts = JSON.parse(line[1]);
-  assert.equal(facts.allQuota, false, "a model that never existed was reported as quota exhaustion");
-  assert.equal(typeof facts.rows, "number", "the row count did not cross the boundary");
+  const facts = (r) => {
+    assert.equal(r.status, 2, `the judge did not fail as expected (status ${r.status}): ${String(r.stderr).slice(0, 200)}`);
+    const line = String(r.stderr || "").match(/goal-ask verdict: (\{[^\n]*\})/);
+    assert.ok(line, `no structured verdict crossed the boundary: ${String(r.stderr).slice(0, 200)}`);
+    return JSON.parse(line[1]);
+  };
+  try {
+    const missing = facts(await once());
+    assert.equal(missing.allQuota, false, "a model that never existed was reported as quota exhaustion");
+    assert.equal(typeof missing.rows, "number", "the row count did not cross the boundary");
+    const cooling = facts(await once());
+    assert.equal(cooling.allQuota, true, "every account cooling did not read as the provider being out");
+  } finally {
+    await e.close();
+  }
 });
 
 fs.rmSync(box, { recursive: true, force: true });

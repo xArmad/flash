@@ -47,12 +47,6 @@ export const EFFORTS = ["low", "high", "max"];
 /** The largest delay AbortSignal.timeout() and undici accept (2^31-1 ms). */
 const MAX_TIMER_MS = 2147483647;
 
-/**
- * Rows that answered 402/429 recently are demoted so a row we just watched fail is
- * not tried before a row we have not. The memory is PERSISTED (see
- * `loadRecentQuotaFailures`): an in-process map was always empty because every judge
- * call is a fresh node, so the dead accounts were tried first on every single attempt.
- */
 export function judgeEffort(value) {
   const level = String(value ?? "").trim().toLowerCase();
   if (!level) return "";
@@ -63,14 +57,11 @@ export function judgeEffort(value) {
 }
 
 /**
- * The total wall time the judge may spend, across every row, and the most one
- * row may take. Per-row alone made the bound N rows x timeout (4 x 60 s = 240 s,
- * measured), while the hook that spawns us kills the whole judge at
- * FLASH_GOAL_JUDGE_TIMEOUT_MS (default 120 s) - so a slow morning lost the
- * verdict instead of reporting a failure. FLASH_GOAL_ROW_TIMEOUT_MS bounds a
- * single row so one dead row cannot spend the whole budget and leave the
- * healthy rows untried. The total keeps a margin for process start, the
- * response read and the exit, and applies once, across every surface.
+ * The total wall time the judge may spend. The hook that spawns us kills the
+ * whole judge at FLASH_GOAL_JUDGE_TIMEOUT_MS (default 120 s), so the budget
+ * keeps a margin for process start, the response read and the exit.
+ * FLASH_GOAL_ROW_TIMEOUT_MS bounds one Claude transport target so a hanging
+ * first target cannot leave the second untried.
  */
 export function judgeBudgetMs() {
   const outer = timerMs(process.env.FLASH_GOAL_JUDGE_TIMEOUT_MS, 120000);
@@ -141,11 +132,6 @@ function loosePattern(form) {
   return new RegExp(atoms.join("\\s*"), "g");
 }
 
-/** The row's own OpenAI Chat endpoint: <base_url without trailing slash>/chat/completions. */
-export function rowUrl(baseUrl) {
-  return `${String(baseUrl).replace(/\/+$/, "")}/chat/completions`;
-}
-
 /** The answer text, whether it is a string or an array of content blocks. */
 export function messageText(content) {
   if (typeof content === "string") return content;
@@ -192,292 +178,80 @@ export function candidates() {
 }
 
 /**
- * Call the DeepSeek row through the engine's external API (/byok/v1/chat/completions).
- * The switch lives in Flash's engine settings (`external_api: {enabled, api_key}`),
- * read by the engine itself; this never touches any other setting.
+ * Ask a DeepSeek row through the engine's own route policy
+ * (`POST /__byok-api__/api/routed-ask`): the same account chain, cooldown table,
+ * meters and hand-over a chat turn uses.
  *
- *   FLASH_GOAL_DS=1  turns the judge to DeepSeek
- *   FLASH_GOAL_DS_KEY (optional) uses a specific engine API key
+ * Owner, 2026-12-14: "Why doesn't it just use the same system as
+ * reversecursor/flash, that way if we make a change in 1 thing, they all get
+ * the same update". This used to read the engine database, call each OpenCode
+ * account itself and keep its own "recently out of quota" file: a second copy
+ * of the routing that drifted (it tried four dead accounts first on every call
+ * until it grew its own memory). Now there is one copy, in the engine.
  *
- * Why it may answer 402 while the interactive chat works: the DeepSeek row's
- * upstream (opencode.ai) enforces its own Go limit and balance per account,
- * separately from Cursor's inference route. A 402 is the provider, not Flash.
+ * Guarded by the engine's external-API key (Flash settings). `outcomes` /
+ * `allQuota` keep the hook's contract: `allQuota` is true only when the engine
+ * reports that every account of the chain is cooling.
  */
-export async function askDeepSeek({ prompt, model = process.env.FLASH_GOAL_DS_MODEL || "deepseek-v4.1-flash", endpoint = "", effort = "", rows: injected = null } = {}) {
+export async function askDeepSeek({ prompt, model = process.env.FLASH_GOAL_DS_MODEL || "deepseek-v4.1-flash", effort = "", engine = "" } = {}) {
   let level;
   try { level = judgeEffort(effort || process.env.FLASH_GOAL_DS_EFFORT || ""); }
   catch (error) { return { ok: false, error: safeError(error) }; }
-  // The /byok route collapses every OpenCode row into ONE public id (models.rs
-  // dedupes "{group}/{model_id}"), so it always uses the first row - the one that
-  // is rate-limited. Call each row's own key instead, exactly the way the engine
-  // does: <base_url without trailing /v1>/chat/completions, Bearer <row key>,
-  // and x-opencode-session. This is the same account rotation the chat gets.
-  const found = injected ? { rows: injected } : await openCodeRows(model);
-  const rows = found.rows;
-  if (!rows.length) {
-    return { ok: false, error: `no OpenCode DeepSeek rows usable: ${found.why || "none configured"}` };
+  const base = engine || engineBase();
+  const key = await engineExternalKey(base);
+  if (!key) {
+    return { ok: false, error: "the engine's external API is off or has no key; turn it on in Flash's settings" };
   }
-  const secrets = rows.map((row) => row.apiKey);
-  const { budget, row: rowCap } = judgeBudgetMs();
-  const deadline = Date.now() + budget;
-  const tried = [];
-  // Per-row outcome, so a caller can tell "one account is out of quota" from "the
-  // whole provider is". A live pause reported the DeepSeek PROVIDER exhausted after
-  // 43 s while two other accounts were healthy and had simply not been reached yet;
-  // the owner was told nothing could work when most of it could.
-  const outcomes = [];
-  // Order the rows so recently-exhausted accounts are tried LAST.
-  //
-  // This must survive the process boundary. Every judge call is a fresh `node`, so an
-  // in-memory Map started empty on every attempt and the four dead accounts were tried
-  // first every single time - the live log showed exactly that: "tried hJYj=402,
-  // KOzG=429, iIlY=429, Ay6O=429 of 5 accounts", with the one working account (rank 5)
-  // never reached. The memory is therefore written to a small file beside the judge
-  // config and read back on the next call.
-  const ordered = orderRowsByHealth(rows, loadRecentQuotaFailures());
-  for (const [index, row] of ordered.entries()) {
-    const left = deadline - Date.now();
-    if (left <= 0) break; // the whole judge is out of time; the last row owns the report
-    // A fair share of what is left, so one dead row cannot spend the budget and
-    // leave a healthy row untried; rowCap still bounds a single row.
-    const rowsLeft = rows.length - index;
-    const share = Math.max(1000, Math.floor(left / rowsLeft));
-    const rowMs = Math.max(1000, Math.min(rowCap, share, left));
-    let url;
-    try { url = endpoint || rowUrl(row.baseUrl); }
-    catch (error) { tried.push(`${row.label}: ${safeError(error, secrets)}`); continue; }
-    const body = JSON.stringify({
-      model: row.modelId,
-      max_tokens: Number(process.env.FLASH_GOAL_MAX_TOKENS) || 1500,
-      messages: [{ role: "user", content: prompt }],
-      ...(level ? { reasoning_effort: level, thinking: { type: "enabled" } } : {}),
+  const { budget } = judgeBudgetMs();
+  // The engine may hold the request while every account cools; leave the
+  // judge time to read the answer and exit inside the hook's own timeout.
+  const holdMs = Math.max(0, budget - 5000);
+  const url = `${base}/__byok-api__/api/routed-ask`;
+  try {
+    const r = await fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${key}` },
+      body: JSON.stringify({
+        model,
+        prompt,
+        ...(level ? { effort: level } : {}),
+        max_tokens: Number(process.env.FLASH_GOAL_MAX_TOKENS) || 1500,
+        hold_ms: holdMs,
+      }),
+      signal: AbortSignal.timeout(budget),
     });
-    let answer = "";
-    try {
-      // A key copied with a stray byte makes fetch refuse the header, and the
-      // refusal repeats the key. The key is never sent, so skip the row without
-      // letting Node's message through.
-      if (/[\r\n\0]/.test(String(row.apiKey))) throw new Error("stored key has whitespace and cannot be a header");
-      const r = await fetch(url, {
-        method: "POST",
-        headers: { "content-type": "application/json", authorization: `Bearer ${row.apiKey}`, "x-opencode-session": `flash-goal-${Date.now()}` },
-        body,
-        signal: AbortSignal.timeout(rowMs),
-      });
-      const text = await r.text();
-      if (!r.ok) {
-        tried.push(`${row.label}: ${r.status}${errorText(text, secrets) ? ` ${errorText(text, secrets)}` : ""}`);
-        // Classify this row's failure so the caller can tell a single dead account
-        // from a genuinely exhausted provider.
-        outcomes.push({ tail: String(row.apiKey).slice(-4), status: r.status, quota: r.status === 402 || r.status === 429 });
-        // Remember a quota refusal across CALLS, not just within this process. Every
-        // judge call is a fresh node, so an in-memory map was always empty and the four
-        // dead accounts were tried first on every attempt - the working account at rank
-        // 5 was consistently never reached. Persisted to a tiny file beside the judge
-        // config, with a short window so a recovered account returns quickly.
-        if (r.status === 402 || r.status === 429) noteQuotaFailure(String(row.apiKey));
-        // 401/403 means that key is unusable; 402/429 means it is out of quota.
-        // Either way the next row may answer, so keep going.
-        //
-        // The judge uses ONLY the configured model. There is deliberately no model
-        // fallback: the owner restricted opencode to deepseek-v4.1-flash (and, while
-        // it is free, subq-savant-1.4), and switching to another model spends a
-        // budget they did not choose. A refused model is a failure to report.
-        continue;
-      }
-      let parsed;
-      try { parsed = JSON.parse(text); } catch { tried.push(`${row.label}: HTTP ${r.status} but not JSON`); continue; }
-      if (!Array.isArray(parsed?.choices)) { tried.push(`${row.label}: HTTP ${r.status} with no choices`); continue; }
-      answer = messageText(parsed?.choices?.[0]?.message?.content);
-      if (answer.trim()) {
-        return { ok: true, url, row: row.label, answer, effort: level || "(provider default)", tokens: Number(parsed?.usage?.total_tokens) || 0 };
-      }
-      tried.push(`${row.label}: empty answer`);
-    } catch (error) {
-      tried.push(`${row.label}: ${safeError(error, secrets)}`);
+    const text = await r.text();
+    let body = null;
+    try { body = JSON.parse(text); } catch { /* reported below */ }
+    if (!r.ok) {
+      const reason = safeError(new Error(String(body?.error || text || `HTTP ${r.status}`)), [key]);
+      const allQuota = body?.all_routes_cooling === true;
+      return {
+        ok: false,
+        error: `no OpenCode row answered (${reason})`,
+        outcomes: [{ tail: "engine", status: r.status, quota: allQuota }],
+        rows: 1,
+        allQuota,
+      };
     }
-  }
-  // Every attempted row's outcome, plus the totals the hook needs to tell
-  // "every account is out" (pause, truthfully) from "some are out and the budget
-  // ran out before the rest" (not a quota event - the judge simply ran out of time).
-  return {
-    ok: false,
-    error: `no OpenCode row answered (${tried.join(", ") || "out of time"})`,
-    outcomes,
-    rows: rows.length,
-    allQuota: rows.length > 0 && outcomes.length === rows.length && outcomes.every((o) => o.quota),
-  };
-}
-
-/**
- * Order rows so a row with KNOWN headroom is tried first.
- *
- * The engine publishes per-route meters, but a meter carries only a ROUTE HASH
- * and a row carries only an account key - there is no shared identifier, so a
- * row cannot be matched to its meter. Reordering on the dead-route COUNT would
- * rotate rows blindly, which is a guess, and a guess here can put a working
- * account behind a dead one.
- *
- * What we CAN do without a guess: learn from this process's own recent calls.
- * A row that just answered 402/429 is demoted behind every row that has not
- * failed recently. That is evidence we produced ourselves, not a cross-
- * reference we invented. Within a tier the configured order is kept.
- *
- * `recentQuota` maps apiKey -> timestamp of the last quota failure. Process
- * local and best-effort: an empty map is exactly the configured order.
- */
-/**
- * Where the "recently out of quota" memory lives.
- *
- * It MUST be the same directory the goal records use, or the memory is written
- * somewhere the judge never reads. Live failure: it resolved to `~/.flash` while the
- * state lived in `bridge/state`, so the ordering it recorded was never consulted.
- */
-function quotaMemoryPath() {
-  const goalDir = process.env.FLASH_GOAL_DIR || path.join(path.dirname(fileURLToPath(import.meta.url)), "state", "goals");
-  return path.join(path.dirname(goalDir), "goal-quota-memory.json");
-}
-
-/**
- * How long a quota refusal keeps an account demoted. Long enough to survive the gap
- * between turns (a real chat resumed 15 minutes after its accounts failed and the
- * 10-minute window had already expired, so the dead accounts led the queue again).
- * Still short enough that a top-up or a reset puts the account straight back.
- */
-const QUOTA_MEMORY_MS = 60 * 60 * 1000;
-
-/** The remembered failures, apiKey -> timestamp. Never throws. */
-export function loadRecentQuotaFailures() {
-  const map = new Map();
-  try {
-    const raw = JSON.parse(fs.readFileSync(quotaMemoryPath(), "utf8"));
-    const stale = Date.now() - QUOTA_MEMORY_MS;
-    for (const [key, at] of Object.entries(raw || {})) {
-      const n = Number(at);
-      if (Number.isFinite(n) && n > stale) map.set(key, n);
-    }
-  } catch { /* no memory yet, or unreadable: the configured order is correct */ }
-  return map;
-}
-
-/** Remember one account's quota refusal, across processes. Best-effort by design. */
-export function noteQuotaFailure(apiKey) {
-  if (!apiKey) return;
-  try {
-    const file = quotaMemoryPath();
-    const now = Date.now();
-    const stale = now - QUOTA_MEMORY_MS;
-    let current = {};
-    try { current = JSON.parse(fs.readFileSync(file, "utf8")) || {}; } catch { /* start fresh */ }
-    const next = {};
-    // Drop entries outside the window so the file cannot grow and a recovered account
-    // stops being demoted.
-    for (const [key, at] of Object.entries(current)) {
-      const n = Number(at);
-      if (Number.isFinite(n) && n > stale) next[key] = n;
-    }
-    next[String(apiKey)] = now;
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, JSON.stringify(next), "utf8");
-  } catch { /* a memory that cannot be written must not break a judge call */ }
-}
-
-function orderRowsByHealth(rows, recentQuota = null) {
-  if (!recentQuota || recentQuota.size === 0) return rows;
-  const stale = Date.now() - QUOTA_MEMORY_MS;
-  const hot = (row) => {
-    const at = recentQuota.get(String(row.apiKey));
-    return typeof at === "number" && at > stale;
-  };
-  // Accounts we have never seen fail go FIRST, in their configured order; accounts we
-  // just watched fail go last. That is the whole rule, and it is what stops the four
-  // dead accounts from being tried ahead of the one with headroom on every call.
-  return [...rows.filter((r) => !hot(r)), ...rows.filter((r) => hot(r))];
-}
-
-/** A provider's own error sentence, when it sent one, with keys removed. */
-function errorText(text, secrets) {
-  try {
-    const parsed = JSON.parse(text);
-    const message = parsed?.error?.message || parsed?.message || "";
-    return safeError(new Error(String(message)), secrets).slice(0, 120);
-  } catch {
-    return "";
-  }
-}
-
-/**
- * Every OpenCode DeepSeek row with its own key, read once from the engine's
- * database in read-only mode (the connection is opened on the file, no copy:
- * the database is tens of gigabytes). Sorted so a row with obvious headroom is
- * tried first when route-health is readable; otherwise configured order.
- *
- * Returns { rows, why }: an empty `rows` with a `why` is a real diagnosis (no
- * file, a busy/locked database, a table the engine has not created yet) instead
- * of the old bare "no rows configured", which sent the hook down the wrong path.
- * FLASH_BYOK_DB overrides the path for proofs, so no real engine file is opened.
- */
-export async function openCodeRows(model = "deepseek-v4.1-flash") {
-  const rows = [];
-  const db = process.env.FLASH_BYOK_DB || path.join(os.homedir(), ".cursor-byok-v3", "cursor-byok.db");
-  if (!fs.existsSync(db)) return { rows, why: `engine database not found at ${db}` };
-  let s;
-  try {
-    const { DatabaseSync } = await import("node:sqlite");
-    // `timeout` is sqlite's busy timeout: a live engine holding the WAL used to
-    // surface as SQLITE_BUSY and read as "no rows configured".
-    s = new DatabaseSync(db, { readOnly: true, timeout: 5000 });
-    const found = s
-      .prepare("select display_name, model_id, api_key, base_url from model_configs where model_id like ? and base_url like '%opencode%' order by sort_order")
-      .all(`%${model.replace(/^.*\//, "")}%`);
-    const seen = new Set();
-    for (const r of found) {
-      const key = String(r.api_key || "");
-      if (!key || seen.has(key)) continue; // the same account appears twice
-      seen.add(key);
-      rows.push({ label: String(r.display_name || "OpenCode"), modelId: String(r.model_id), apiKey: key, baseUrl: String(r.base_url) });
-    }
+    const answer = String(body?.text || "");
+    if (!answer.trim()) return { ok: false, error: "no OpenCode row answered (empty answer)", outcomes: [], rows: 1, allQuota: false };
+    const tokens = Number(body?.usage?.total_tokens) || (Number(body?.usage?.input_tokens) || 0) + (Number(body?.usage?.output_tokens) || 0);
+    return { ok: true, url, row: String(body?.label || body?.route || "engine"), answer, effort: level || "(provider default)", tokens };
   } catch (error) {
-    return { rows, why: `engine database unreadable: ${safeError(error, []).slice(0, 120)}` };
-  } finally {
-    try { s?.close(); } catch { /* already closed */ }
+    return { ok: false, error: `no OpenCode row answered (${safeError(error, [key])})`, outcomes: [], rows: 1, allQuota: false };
   }
-  if (!rows.length) return { rows, why: `no OpenCode rows match ${model} in the engine database` };
-  return { rows };
 }
 
-/**
- * The DeepSeek rows with headroom, healthiest first, as public model ids the
- * /byok route accepts. Reads the engine's own route-health meters; a row at its
- * monthly limit is skipped, a row with a balance problem is skipped.
- */
-export async function healthyRows(base = "http://127.0.0.1:55613") {
-  try {
-    const r = await fetch(`${base}/__byok-api__/api/route-health`, { signal: AbortSignal.timeout(5000) });
-    if (!r.ok) return [];
-    const j = await r.json();
-    const meters = Array.isArray(j.meters) ? j.meters : [];
-    const rows = meters
-      .filter((m) => m?.route && /^[0-9a-f]{16}$/.test(m.route))
-      .map((m) => {
-        const monthly = (m.windows || []).find((w) => w.name === "monthly");
-        const blocked = m.available === false || (monthly && monthly.status === "rate-limited") || (monthly && monthly.percent >= 100);
-        const pct = monthly ? Number(monthly.percent) : Number(m.tightest_percent ?? 100);
-        return { route: m.route, blocked, pct: Number.isFinite(pct) ? pct : 100 };
-      })
-      .filter((row) => !row.blocked && row.pct < 100)
-      .sort((a, b) => a.pct - b.pct);
-    return rows.map((row) => ({ publicId: `OpenCode/deepseek-v4.1-flash`, route: row.route, pct: row.pct, why: `row ${row.route} at ${row.pct}%` }));
-  } catch {
-    return [];
-  }
+/** The engine's local API base. FLASH_GOAL_DS_PORT points a proof at a fake. */
+export function engineBase() {
+  return `http://127.0.0.1:${Number(process.env.FLASH_GOAL_DS_PORT) || 55613}`;
 }
 
 /** The engine's external-API key, read through the engine's control route. */
-export async function engineExternalKey() {
-  const port = Number(process.env.FLASH_GOAL_DS_PORT) || 55613;
+export async function engineExternalKey(base = engineBase()) {
   try {
-    const r = await fetch(`http://127.0.0.1:${port}/__byok-api__/api/settings/external-api`, {
+    const r = await fetch(`${base}/__byok-api__/api/settings/external-api`, {
       signal: AbortSignal.timeout(5000),
     });
     if (!r.ok) return "";
@@ -597,7 +371,6 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToP
     ? await askDeepSeek({
       prompt,
       model: arg("--model", process.env.FLASH_GOAL_DS_MODEL || "deepseek-v4.1-flash"),
-      endpoint: arg("--url", ""),
       // The hook passes --effort; without this the stored effort was silently
       // dropped and every call used the provider default. FLASH_GOAL_DS_EFFORT
       // stays the fallback the /judge command uses.
@@ -619,10 +392,16 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToP
       })}\n`);
     } catch { /* optional */ }
     process.stderr.write(`goal-ask: ${result.error}\n`);
-    process.exit(2);
+    // Not process.exit(): on Windows, exiting while undici is still closing the
+    // keep-alive socket to the engine aborts Node in libuv
+    // (`!(handle->flags & UV_HANDLE_CLOSING)`, exit 3221226505), so the hook
+    // read a crash instead of exit 2. Every timer here is unref'd or settled,
+    // so the process ends as soon as the socket is closed.
+    process.exitCode = 2;
+  } else {
+    try { process.stderr.write(`goal-ask usage: ${JSON.stringify({ tokens: result.tokens || 0 })}\n`); } catch { /* optional */ }
+    process.stdout.write(`${result.answer}\n`);
   }
-  try { process.stderr.write(`goal-ask usage: ${JSON.stringify({ tokens: result.tokens || 0 })}\n`); } catch { /* optional */ }
-  process.stdout.write(`${result.answer}\n`);
 }
 
 

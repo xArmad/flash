@@ -15,8 +15,8 @@
  *   R5  an invalid stored effort is not sent by the hook (sanitised, per request)
  *   R6  a save survives a Windows sharing violation and leaves no temp file
  *
- * Every letter is driven against a local stub; no engine, no internet, no
- * quota. The owner's live config and goals are never read or written: all state
+ * Every letter is driven against a local stub or the fake engine
+ * (_fake_engine.mjs); no real engine, no internet, no quota. The owner's live config and goals are never read or written: all state
  * goes to a temp FLASH_GOAL_DIR / FLASH_GOAL_JUDGE_STATE / fake home.
  *
  * R4 names the stub's own port in FLASH_GUARD_PORTS: under `_run_proofs --offline`
@@ -31,7 +31,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { fakeEngine, refused } from "./_fake_engine.mjs";
 import { fileURLToPath } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -47,17 +47,9 @@ const check = async (name, fn) => {
   catch (e) { fail += 1; console.log(`FAIL ${name}: ${e.message}`); }
 };
 
-/** A temp home with a fake engine database, so no real 93 GB file is opened. */
-function fakeHome(rows) {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "judge-r2-home-"));
-  const dir = path.join(home, ".cursor-byok-v3");
-  fs.mkdirSync(dir, { recursive: true });
-  const s = new DatabaseSync(path.join(dir, "cursor-byok.db"));
-  s.exec("create table model_configs (display_name text, model_id text, api_key text, base_url text, sort_order integer)");
-  const ins = s.prepare("insert into model_configs values (?,?,?,?,?)");
-  rows.forEach((r, i) => ins.run(r.label, r.modelId || "deepseek-v4.1-flash", r.apiKey, r.baseUrl, i));
-  s.close();
-  return home;
+/** A temp home, so nothing the judge writes can reach the owner's. */
+function fakeHome() {
+  return fs.mkdtempSync(path.join(os.tmpdir(), "judge-r2-home-"));
 }
 
 function stub(handler) {
@@ -123,9 +115,11 @@ function longestFragment(text, key) {
   for (const [keyName, key] of Object.entries(keys)) {
     for (const [styleName, wrap] of Object.entries(styles)) {
       await check(`R1 ${keyName} echoed back with ${styleName} is redacted`, async () => {
-        const s = await stub(({ res }) => { res.writeHead(401); res.end(JSON.stringify({ error: { message: `Incorrect API key provided: ${wrap(key)}` } })); });
-        const home = fakeHome([{ label: "Echo", apiKey: key, baseUrl: `${s.base}/opencode` }]);
-        const r = await run(ASK, ["--deepseek", "--model", "deepseek-v4.1-flash"], { home });
+        // The key the judge holds is the engine's; an error echoing it back,
+        // wrapped any way, must not survive.
+        const s = await fakeEngine(({ res }) => refused(res, `OpenAI Chat 401: Incorrect API key provided: ${wrap(key)}`), { external: { enabled: true, api_key: key } });
+        const home = fakeHome();
+        const r = await run(ASK, ["--deepseek", "--model", "deepseek-v4.1-flash"], { home, env: s.env, input: "hi" });
         const out = `${r.stdout}${r.stderr}`.replace(/\(node:\d+\).*?\n/g, "");
         const leaked = longestFragment(out, key);
         await s.close();
@@ -140,17 +134,12 @@ function longestFragment(text, key) {
 await check("R2 a wrapped key never reaches the goal record or event log", async () => {
   const box = fs.mkdtempSync(path.join(os.tmpdir(), "judge-r2-leak-"));
   const home = path.join(box, "home");
-  const dir = path.join(home, ".cursor-byok-v3");
-  fs.mkdirSync(dir, { recursive: true });
+  fs.mkdirSync(home, { recursive: true });
   const goals = path.join(box, "state", "goals");
   fs.mkdirSync(goals, { recursive: true });
   const chat = "r2-leak-chat";
   const wrapped = KEY.match(/.{1,18}/g).join("\n");
-  const s = await stub(({ res }) => { res.writeHead(401); res.end(JSON.stringify({ error: { message: `Incorrect API key provided: ${wrapped}` } })); });
-  const db = new DatabaseSync(path.join(dir, "cursor-byok.db"));
-  db.exec("create table model_configs (display_name text, model_id text, api_key text, base_url text, sort_order integer)");
-  db.prepare("insert into model_configs values (?,?,?,?,?)").run("Echo", "deepseek-v4.1-flash", KEY, `${s.base}/opencode`, 0);
-  db.close();
+  const s = await fakeEngine(({ res }) => refused(res, `OpenAI Chat 401: Incorrect API key provided: ${wrapped}`), { external: { enabled: true, api_key: KEY } });
   fs.writeFileSync(path.join(box, "state", "goal-judge.json"), JSON.stringify({ judge: "deepseek", model: "deepseek-v4.1-flash", effort: "high" }) + "\n");
   fs.writeFileSync(path.join(goals, `${chat}.json`), JSON.stringify({
     conversationId: chat, condition: "the tests pass", objective: "make the tests pass", status: "active",
@@ -161,16 +150,13 @@ await check("R2 a wrapped key never reaches the goal record or event log", async
     conversation_id: chat, status: "success", generation_id: "gen-r2-leak", loop_count: 0,
     workspace_roots: ["C:\\Users\\armad\\Documents\\reversecursor"],
   });
-  const hook = await run(path.join(HERE, "goal-hook-entry.mjs"), [], { home, env: { FLASH_GOAL_DIR: goals }, input: payload });
+  const hook = await run(path.join(HERE, "goal-hook-entry.mjs"), [], { home, env: { ...s.env, FLASH_GOAL_DIR: goals }, input: payload });
   await s.close();
   const leaked = [];
   (function walk(d) {
     for (const e of fs.readdirSync(d, { withFileTypes: true })) {
       const full = path.join(d, e.name);
       if (e.isDirectory()) { walk(full); continue; }
-      // The fake engine database legitimately holds the key: it is the store the
-      // judge read it from, not an output. Only the goal state is under audit.
-      if (full.includes(`${path.sep}.cursor-byok-v3${path.sep}`)) continue;
       const text = fs.readFileSync(full, "utf8");
       const n = longestFragment(text, KEY);
       if (n >= 8) leaked.push(`${path.relative(box, full)}: ${n} chars`);
@@ -254,21 +240,24 @@ await check("R5 an invalid stored effort is not sent by the hook", async () => {
   const goals = path.join(box, "state", "goals");
   fs.mkdirSync(goals, { recursive: true });
   fs.writeFileSync(path.join(box, "state", "goal-judge.json"), JSON.stringify({ judge: "deepseek", model: "deepseek-v4.1-flash", effort: "medium" }) + "\n");
-  const home = fakeHome([]); // no rows: the run must fail on ROWS, not on effort
+  const home = fakeHome(); // no engine on this port: the run must fail on the ENGINE, not on effort
   const { askJudge } = await import("./goal-hook.mjs");
   const oldDir = process.env.FLASH_GOAL_DIR;
   const oldHome = process.env.USERPROFILE;
+  const oldPort = process.env.FLASH_GOAL_DS_PORT;
   process.env.FLASH_GOAL_DIR = goals;
   process.env.USERPROFILE = home;
+  process.env.FLASH_GOAL_DS_PORT = "9";
   let message = "";
   try { askJudge("judge this", undefined); } catch (e) { message = e.message; }
   finally {
     if (oldDir === undefined) delete process.env.FLASH_GOAL_DIR; else process.env.FLASH_GOAL_DIR = oldDir;
     if (oldHome === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = oldHome;
+    if (oldPort === undefined) delete process.env.FLASH_GOAL_DS_PORT; else process.env.FLASH_GOAL_DS_PORT = oldPort;
   }
   fs.rmSync(box, { recursive: true, force: true });
   fs.rmSync(home, { recursive: true, force: true });
-  assert.ok(message.length > 0, "the judge was expected to fail with no rows");
+  assert.ok(message.length > 0, "the judge was expected to fail with no engine");
   assert.ok(!/effort must be one of/.test(message), `the hook still sent the invalid effort: ${message.slice(0, 160)}`);
 });
 

@@ -2,16 +2,15 @@
 /**
  * @proof-kind switch
  *
- * The DeepSeek judge must use Flash's own accounts, and must rotate past a key
- * that is out of quota — the exact failure that made six probes look identical.
+ * The DeepSeek judge asks the engine's own route policy, so it gets the same
+ * account chain, cooldowns and hand-over a chat turn gets (owner, 2026-12-14:
+ * "if we make a change in 1 thing, they all get the same update").
  *
- *   D1  the rows are read per KEY (duplicates from the same account collapse)
- *   D2  the URL is built from the row's base_url without doubling /v1
- *   D3  a row answering 402/429 is skipped and a later row is used
- *   D4  the verdict parser reads the OpenAI Chat shape and keeps usage
- *   D5  live: at least one OpenCode row answers and a verdict comes back
- *
- * D5 makes one real request; it is skipped when the network or a key is absent.
+ *   D1  offline: the judge sends exactly one ask to the engine's routed-ask
+ *       route and reads the answer and the row that gave it
+ *   D2  offline: the judge source contains no account loop of its own
+ *   D3  live: the real engine answers a verdict, naming a picker row; runs only
+ *       outside the suite's network guard and spends one small request
  *
  * Usage: node bridge/_proof_goal_deepseek.mjs
  */
@@ -19,61 +18,52 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { answered, fakeEngine } from "./_fake_engine.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const src = fs.readFileSync(path.join(HERE, "goal-ask.mjs"), "utf8");
 
 let pass = 0;
 let fail = 0;
-const check = (name, fn) => {
-  try { fn(); pass += 1; console.log(`PASS ${name}`); } catch (e) { fail += 1; console.log(`FAIL ${name}: ${e.message}`); }
+const check = async (name, fn) => {
+  try { await fn(); pass += 1; console.log(`PASS ${name}`); } catch (e) { fail += 1; console.log(`FAIL ${name}: ${e.message}`); }
 };
 
-check("D1 rows are deduped by key, not by display name", () => {
-  assert.match(src, /const seen = new Set\(\);/, "no key dedupe");
-  assert.match(src, /if \(!key \|\| seen\.has\(key\)\) continue;/, "duplicates are not skipped");
+await check("D1 one ask to the engine, and the answering row is reported", async () => {
+  const e = await fakeEngine(({ res }) => answered(res, "DS-PROOF", { label: "DeepSeek V4.1 Flash 1214" }));
+  try {
+    const { askDeepSeek } = await import(`./goal-ask.mjs?d1=${Date.now()}`);
+    const res = await askDeepSeek({ prompt: "Reply with exactly: DS-PROOF", effort: "high", engine: e.base });
+    assert.equal(res.ok, true, res.error);
+    assert.equal(res.answer, "DS-PROOF");
+    assert.equal(res.row, "DeepSeek V4.1 Flash 1214");
+    assert.equal(e.asks.length, 1);
+    assert.equal(e.asks[0].body.effort, "high");
+  } finally {
+    await e.close();
+  }
 });
 
-check("D2 the URL does not double the /v1 segment", () => {
-  // Ask the module itself: every row URL must end in exactly one /v1/chat/completions.
-  const row = { baseUrl: "https://opencode.ai/inference/go/openai/v1", modelId: "deepseek-v4.1-flash", apiKey: "k", label: "x" };
-  const url = `${String(row.baseUrl).replace(/\/+$/, "")}/chat/completions`;
-  assert.equal(url, "https://opencode.ai/inference/go/openai/v1/chat/completions");
-  assert.equal((url.match(/\/v1\//g) || []).length, 1, "the /v1 segment is repeated");
-  // goal-ask must not append "/v1/chat/completions" blindly; it must build the
-  // URL from the row's base_url (which already ends in /v1).
-  assert.ok(src.includes("/chat/completions`"), "goal-ask does not build the row URL");
-  assert.ok(!src.includes("/v1/chat/completions`"), "goal-ask appends /v1 again");
-});
-
-check("D3 a 402/429 row is skipped and the next is tried", () => {
-  assert.match(src, /if \(!r\.ok\) \{/, "no non-2xx handling");
-  assert.match(src, /continue;/, "it does not continue to the next row");
-  assert.match(src, /tried\.push/, "skipped rows are not recorded");
-});
-
-check("D4 OpenAI Chat shape and usage are read", () => {
-  assert.match(src, /choices\?\.\[0\]\?\.message\?\.content/);
-  assert.match(src, /usage\?\.total_tokens/);
+await check("D2 goal-ask has no account loop of its own", async () => {
+  const src = fs.readFileSync(path.join(HERE, "goal-ask.mjs"), "utf8");
+  for (const forbidden of ["model_configs", "x-opencode-session", "goal-quota-memory", "DatabaseSync"]) {
+    assert.ok(!src.includes(forbidden), `goal-ask still contains ${forbidden}`);
+  }
 });
 
 await (async () => {
   if (process.env.FLASH_GOAL_SKIP_LIVE === "1") {
-    console.log("SKIP D5 live probe disabled by FLASH_GOAL_SKIP_LIVE");
+    console.log("SKIP D3 live probe disabled by FLASH_GOAL_SKIP_LIVE");
     return;
   }
-  const { askDeepSeek } = await import("./goal-ask.mjs");
-  const res = await askDeepSeek({ prompt: "Reply with exactly: DS-PROOF", effort: "high" });
-  if (res.ok && /DS-PROOF/i.test(res.answer)) { pass += 1; console.log(`PASS D5 live: answered by ${res.row} (${res.tokens} tokens, effort ${res.effort})`); return; }
-  // The offline suite installs a network guard that blocks every outbound call
-  // (FLASH_NET_GUARD). Inside it a live probe cannot pass, and that is the
-  // suite's design, not a judge failure - report it as skipped, never as a pass.
+  const { askDeepSeek } = await import(`./goal-ask.mjs?d3=${Date.now()}`);
+  const res = await askDeepSeek({ prompt: 'Reply with one JSON object and nothing else: {"met": true, "impossible": false, "reason": "DS-PROOF"}', effort: "high" });
+  if (res.ok && /DS-PROOF/i.test(res.answer)) { pass += 1; console.log(`PASS D3 live: answered by ${res.row} (${res.tokens} tokens, effort ${res.effort})`); return; }
   if (/FLASH_NET_GUARD/.test(String(res.error))) {
-    console.log("SKIP D5 live probe cannot run under the suite's network guard (run this proof alone for the live check)");
+    console.log("SKIP D3 live probe cannot run under the suite's network guard (run this proof alone for the live check)");
     return;
   }
   fail += 1;
-  console.log(`FAIL D5 live: ${res.error}`);
+  console.log(`FAIL D3 live: ${res.error}`);
 })();
 
 console.log(`goal deepseek: ${pass}/${pass + fail} passed`);

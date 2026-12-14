@@ -57,6 +57,7 @@ fn router_with_proxy(
         .route("/__byok-api__/healthz", get(health))
         .route("/__byok-api__/api/beacon", get(beacon_state))
         .route("/__byok-api__/api/route-health", get(route_health))
+        .route("/__byok-api__/api/routed-ask", post(routed_ask))
         .route("/__byok-api__/api/flash-status", get(flash_status))
         .route("/__byok-api__/api/engine-state", get(engine_state))
         .route("/agent.v1.AgentService/RunSSE", post(run_sse_handler))
@@ -209,6 +210,166 @@ fn router_with_proxy(
 
 async fn health() -> StatusCode {
     StatusCode::NO_CONTENT
+}
+
+#[derive(Debug, Deserialize)]
+struct RoutedAskRequest {
+    /// A row hash, or a provider model id (`deepseek-v4.1-flash`): the id
+    /// resolves to the visible row the picker shows for it, so a caller never
+    /// needs to know a hash and a rename never breaks it.
+    model: String,
+    prompt: String,
+    #[serde(default)]
+    effort: Option<String>,
+    #[serde(default)]
+    max_tokens: Option<u64>,
+    /// The caller's own deadline for an all-accounts-out hold. Capped at the
+    /// chat's fifteen minutes; default 60 s.
+    #[serde(default)]
+    hold_ms: Option<u64>,
+}
+
+/// One prompt through the chat's own route policy (`InferenceRegistry::ask`).
+/// Guarded by the external-API key, like `/byok`.
+async fn routed_ask(
+    State(registry): State<TransportRegistry>,
+    Extension(inference): Extension<inference::InferenceRegistry>,
+    headers: HeaderMap,
+    axum::Json(request): axum::Json<RoutedAskRequest>,
+) -> Response<Body> {
+    let json = |status: StatusCode, value: serde_json::Value| {
+        let mut response = Response::new(Body::from(value.to_string()));
+        *response.status_mut() = status;
+        response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        response
+    };
+    let store = registry.store();
+    let settings = match store.external_api_settings().await {
+        Ok(settings) => settings,
+        Err(error) => return json(StatusCode::INTERNAL_SERVER_ERROR, serde_json::json!({"error": error.to_string()})),
+    };
+    let supplied = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .unwrap_or_default();
+    if !settings.enabled || settings.api_key.is_empty() || supplied.as_bytes() != settings.api_key.as_bytes() {
+        return json(StatusCode::UNAUTHORIZED, serde_json::json!({"error": "external API key required"}));
+    }
+    let rows = match store.models().await {
+        Ok(rows) => rows,
+        Err(error) => return json(StatusCode::INTERNAL_SERVER_ERROR, serde_json::json!({"error": error.to_string()})),
+    };
+    let wanted = request.model.trim();
+    let row = rows.iter().find(|row| row.model_hash == wanted).or_else(|| {
+        let mut same_id: Vec<_> = rows
+            .iter()
+            .filter(|row| row.model_id == wanted && !row.api_key.trim().is_empty())
+            .collect();
+        same_id.sort_by_key(|row| (row.hidden, row.sort_order));
+        same_id.into_iter().next()
+    });
+    let Some(row) = row else {
+        return json(StatusCode::NOT_FOUND, serde_json::json!({"error": format!("no configured row serves {wanted}")}));
+    };
+    let hold = std::time::Duration::from_millis(request.hold_ms.unwrap_or(60_000));
+    match inference
+        .ask(&row.model_hash, request.prompt, request.effort, request.max_tokens, hold)
+        .await
+    {
+        Ok(answer) => json(StatusCode::OK, serde_json::json!({
+            "text": answer.text,
+            "route": answer.route,
+            "label": answer.label,
+            "requested": row.model_hash,
+            "usage": answer.usage,
+        })),
+        Err(error) => {
+            let keys: Vec<&str> = rows.iter().map(|row| row.api_key.as_str()).collect();
+            let message = redact_row_keys(&crate::provider::redact_secrets(&error.to_string()), &keys);
+            let exhausted = message.contains(crate::provider::ALL_ROUTES_COOLING_PREFIX);
+            json(
+                if exhausted { StatusCode::TOO_MANY_REQUESTS } else { StatusCode::BAD_GATEWAY },
+                serde_json::json!({"error": message, "all_routes_cooling": exhausted, "requested": row.model_hash}),
+            )
+        }
+    }
+}
+
+/// A provider may echo the key it was sent, wrapped or spaced. The caller of
+/// `routed-ask` never holds a provider key, so the engine (which does) removes
+/// every configured key from the message: exact, percent-encoded, base64, and
+/// with any whitespace or zero-width characters between its characters.
+fn redact_row_keys(message: &str, keys: &[&str]) -> String {
+    use base64::Engine as _;
+    let ignorable = |c: char| c.is_whitespace() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{feff}');
+    let mut text = message.to_owned();
+    for key in keys.iter().map(|key| key.trim()).filter(|key| key.chars().count() >= 8) {
+        for form in [
+            key.to_owned(),
+            url::form_urlencoded::byte_serialize(key.as_bytes()).collect::<String>(),
+            base64::engine::general_purpose::STANDARD.encode(key),
+        ] {
+            text = text.replace(&form, "[redacted]");
+        }
+        let wanted: Vec<char> = key.chars().collect();
+        let chars: Vec<char> = text.chars().collect();
+        let mut out = String::with_capacity(text.len());
+        let mut index = 0;
+        while index < chars.len() {
+            let (mut at, mut matched) = (index, 0);
+            while at < chars.len() && matched < wanted.len() {
+                if chars[at] == wanted[matched] {
+                    matched += 1;
+                    at += 1;
+                } else if matched > 0 && ignorable(chars[at]) {
+                    at += 1;
+                } else {
+                    break;
+                }
+            }
+            if matched == wanted.len() {
+                out.push_str("[redacted]");
+                index = at;
+            } else {
+                out.push(chars[index]);
+                index += 1;
+            }
+        }
+        text = out;
+    }
+    text
+}
+
+#[cfg(test)]
+mod routed_ask_tests {
+    use super::redact_row_keys;
+
+    #[test]
+    fn a_provider_key_echoed_in_any_wrapping_never_leaves_the_engine() {
+        let key = "sk-opencode-go-9f2c1e7a4b8d0c3e5f6a7b8c9d0e1f2a3b4c";
+        let wraps = [
+            key.to_owned(),
+            format!("Bearer {key}"),
+            key.chars().collect::<Vec<_>>().chunks(4).map(|c| c.iter().collect::<String>()).collect::<Vec<_>>().join("\n"),
+            key.chars().collect::<Vec<_>>().chunks(5).map(|c| c.iter().collect::<String>()).collect::<Vec<_>>().join(" "),
+            key.chars().collect::<Vec<_>>().chunks(6).map(|c| c.iter().collect::<String>()).collect::<Vec<_>>().join("\u{200b}"),
+            url::form_urlencoded::byte_serialize(key.as_bytes()).collect::<String>(),
+            {
+                use base64::Engine as _;
+                base64::engine::general_purpose::STANDARD.encode(key)
+            },
+        ];
+        for wrapped in wraps {
+            let message = format!("OpenAI Chat 401: Incorrect API key provided: {wrapped}. Retry.");
+            let out = redact_row_keys(&message, &[key, "short"]);
+            let squashed: String = out.chars().filter(|c| !c.is_whitespace() && *c != '\u{200b}').collect();
+            assert!(!squashed.contains(&key[3..20]), "a key fragment survived: {out}");
+            assert!(out.contains("[redacted]"), "{out}");
+            assert!(out.starts_with("OpenAI Chat 401") && out.ends_with("Retry."), "the message around the key must stay: {out}");
+        }
+        assert_eq!(redact_row_keys("nothing here", &[key]), "nothing here");
+    }
 }
 
 /// The same verdict the beacon's own thread serves, so an owner or proof can

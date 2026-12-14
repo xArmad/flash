@@ -9,10 +9,9 @@
  *   node bridge/goal-judge.mjs effort <low|high|max> DeepSeek reasoning effort
  *   node bridge/goal-judge.mjs --probe               one live call, printed
  *
- * Why DeepSeek goes through the engine: the engine owns the 4-account OpenCode
- * rotation (model_fallbacks 2d8a->3850->b921->DeepSeek Direct, plus a rescue
- * route), so the judge inherits the same failover the chat uses. A direct
- * upstream call would land on one account and ignore that.
+ * Why DeepSeek goes through the engine: the engine owns the OpenCode account
+ * chain (`InferenceRegistry::ask`, the same route policy a chat turn uses), so
+ * the judge inherits every routing change the chat gets, with no copy here.
  *
  * Why effort defaults to "high": DeepSeek enables thinking by default at
  * effort high, and "high" maps to the same level as medium/xhigh, while "max"
@@ -37,8 +36,20 @@ const VALID_EFFORT = ["low", "high", "max"];
 
 const JUDGES = {
   claude: { label: "Claude Haiku 5.5 (Flash transport :8771)", env: {} },
-  deepseek: { label: "DeepSeek V4.1 Flash (engine external API)", env: { FLASH_GOAL_DS: "1", FLASH_GOAL_DS_MODEL: "deepseek-v4.1-flash" } },
+  deepseek: { label: "DeepSeek (the chat's own OpenCode routing)", env: { FLASH_GOAL_DS: "1", FLASH_GOAL_DS_MODEL: "deepseek-v4.1-flash" } },
 };
+
+/**
+ * The picker's own name for the judge's model, read from the provider host's
+ * snapshot (written by the model sync from the visible rows). A label typed
+ * here went stale the day OpenCode moved Flash from 1017 to 1214.
+ */
+function pickerName(modelId) {
+  const accounts = process.env.FLASH_CLAUDE_ACCOUNTS || path.join(HERE, "claude-accounts");
+  const snapshot = readJson(process.env.FLASH_CLAUDE_MODELS_SNAPSHOT || path.join(accounts, "claude-models.json"));
+  const name = snapshot?.labels?.[modelId];
+  return typeof name === "string" && name.trim() ? name.trim() : "";
+}
 
 function readJson(file, fallback = null) {
   try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return fallback; }
@@ -230,10 +241,10 @@ if (!arg || arg === "show") {
   const ext = await engineExternalApi();
   console.log(JSON.stringify({
     ...cfg,
-    label: JUDGES[cfg.judge].label,
+    label: pickerName(cfg.model) ? `${pickerName(cfg.model)} · ${JUDGES[cfg.judge].label}` : JUDGES[cfg.judge].label,
     because: cfg.judge === "claude"
       ? "Claude Haiku through Flash's transport; counts against your Claude usage"
-      : "DeepSeek through the engine's external API, so the 4-account OpenCode rotation applies; counts against the OpenCode row",
+      : "DeepSeek through the engine's own route policy: the same account chain, cooldowns and hand-over a chat uses",
     engineExternalApi: ext,
     effortChoices: cfg.judge === "deepseek" ? ["low", "high", "max", "(empty = provider default)"] : [],
     commands: {

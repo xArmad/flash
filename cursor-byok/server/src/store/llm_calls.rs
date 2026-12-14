@@ -347,6 +347,22 @@ impl Store {
         Ok(serde_json::from_str(&raw).ok())
     }
 
+    /// The row that finished the given call: a hand-over records each hop
+    /// under the base id plus a `:fallback`/`:net-wait` suffix, and exactly
+    /// the attempt that answered ends `completed`.
+    pub async fn answered_route(&self, base_call_id: &str) -> Result<Option<String>> {
+        let row = sqlx::query(
+            "SELECT model_hash FROM llm_calls
+             WHERE (call_id = ? OR call_id LIKE ? ESCAPE '\\') AND status = 'completed'
+             ORDER BY created_at_ms DESC, rowid DESC LIMIT 1",
+        )
+        .bind(base_call_id)
+        .bind(format!("{}:%", base_call_id.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")))
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.and_then(|row| row.try_get::<Option<String>, _>("model_hash").ok().flatten()))
+    }
+
     pub async fn llm_calls(&self, limit: i64) -> Result<Vec<LlmCallSummary>> {
         let rows = sqlx::query("SELECT * FROM llm_calls ORDER BY created_at_ms DESC LIMIT ?")
             .bind(limit.clamp(1, 500))

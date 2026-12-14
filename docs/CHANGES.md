@@ -1,5 +1,60 @@
 # Changes
 
+## 2026-12-14 - 241: one routing system for chats and the goal judge; two dead rows deleted
+
+**Owner.** "Why doesn't it just use the same system as reversecursor/flash, that
+way if we make a change in 1 thing, they all get the same update" and, of the two
+hidden keyless rows "(Go 3)"/"(Go 4)": "delete them".
+
+**What was true.** The goal judge (`goal-ask.mjs`) kept a second copy of account
+routing: it read `model_configs` straight from the 90 GB engine database, called
+each OpenCode account itself, and kept its own "recently out of quota" file
+(`goal-quota-memory.json`). Every routing fix had to be made twice, and the copy
+had already drifted twice (four dead accounts tried first on every call until the
+memory file; the memory file written where the judge never read it). The engine's
+`/byok` API was not an alternative: `NativeForwarder` sends to one row with no
+hand-over.
+
+**What changed.**
+- Engine: `InferenceRegistry::ask` runs one prompt through the chat's own
+  `route_policy_stream`: the same derived account chain, the SHARED cooldown table
+  and meters, the quota hand-over, the rescue divert. Only the exhaustion hold is
+  capped by the caller. `POST /__byok-api__/api/routed-ask` (external-API key)
+  takes a model id or row hash and returns the text, the row that answered and its
+  picker name, or the chat's own "no configured route" message with
+  `all_routes_cooling`. `Store::answered_route` names the row from `llm_calls`.
+  Provider keys echoed in an error are removed in the engine (`redact_row_keys`).
+  `ALL_ROUTES_COOLING_PREFIX` is no longer test-only (the release build needs it).
+- `goal-ask.mjs`: `askDeepSeek` is one request to that route. Deleted: the row
+  loop, `openCodeRows`, `healthyRows`, `rowUrl`, the quota memory and its file.
+  `process.exit(2)` became `process.exitCode = 2`: exiting while undici closed the
+  engine socket crashed Node in libuv on Windows (exit 3221226505, seen in
+  `_proof_goal_judge_provider` P2/P3), so the hook read a crash, not a failure.
+- Judge names: `goal-judge.mjs show` and the extension's judge picker read the
+  picker's own name from the snapshot labels, so 1017 -> 1214 reached them too.
+- Rows: deleted `3850b3d58cea8ab3` "(Go 3)" and `bf2495819b974325` "(Go 4)"
+  (hidden, keyless, no conversation lane; last call 2026-12-13 03:32Z, an error),
+  and removed them from `model_fallbacks` and `model_rescues` in one transaction.
+
+**Proof.** Rust `ask_hops_accounts_like_a_chat_and_names_the_row_that_answered`
+and `ask_with_every_account_out_ends_within_its_cap_with_the_named_reason` pass,
+and both FAIL when `ask` calls the adapter without the route policy (red run in
+this session); `a_provider_key_echoed_in_any_wrapping_never_leaves_the_engine`
+passes. Judge proofs now drive a fake engine (`_fake_engine.mjs`) instead of
+source regexes and a fake database: provider 18/18, exports 62/62, round2 17/17,
+switch 5/5, no-secret-leak 6/6, quota scope 5/5, judge command 13/13 (C13: the
+1017 -> 1214 rename reaches the judge menu). `_proof_goal_quota_memory`/`_window`
+deleted with the code they proved. Undefined names 0; reload preflight 0; release
+build (`custom-protocol`) exit 0. Engine lib suite 516/516 (1 ignored). Offline
+proofs 133/134; the one is `_proof_api_body_depth`, the known hang on this PC.
+
+**Hops.** 1 Left: the judge sends one request per turn and Cursor never sees it.
+2 Closed: `ask` holds the same in-flight guard as a chat, so the idle-gated engine
+swap waits for a judge call too. 3 Left: no queued state; a dead judge process
+leaves nothing behind. 4 Left: no tool calls. 5 Closed: each ask has its own
+`routed-ask:<uuid>` conversation id, so it can never pin to or land on a chat. 6
+Left: no account file is written. 7 Left: no UI control added.
+
 ## 2026-12-14 - 240: a cut through an emoji no longer locks a chat out
 
 **Owner.** "This chat keeps failing, fix what's making it stuck" (Cursor:

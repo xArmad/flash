@@ -17,9 +17,30 @@ const { spawn } = require("child_process");
  */
 
 const JUDGES = {
-  deepseek: { label: "DeepSeek V4.1 Flash", model: "deepseek-v4.1-flash", effort: "high" },
-  claude: { label: "Claude Haiku 5.5", model: "claude-haiku-5-5", effort: "" },
+  deepseek: { label: "DeepSeek", model: "deepseek-v4.1-flash", effort: "high" },
+  claude: { label: "Claude Haiku", model: "claude-haiku-5-5", effort: "" },
 };
+
+/**
+ * The picker's own name for a model id, from the snapshot the provider host
+ * writes from the visible rows (`claude-accounts/claude-models.json` labels).
+ * One source: when OpenCode renamed Flash 1017 to 1214, the picker changed and
+ * a name typed here would not have. Falls back to the provider family.
+ */
+function modelLabel(modelId, { readFile = (p) => fs.readFileSync(p, "utf8") } = {}) {
+  try {
+    const accounts = process.env.FLASH_CLAUDE_ACCOUNTS || path.join(flashRoot(), "bridge", "claude-accounts");
+    const snapshot = JSON.parse(readFile(path.join(accounts, "claude-models.json")));
+    const name = snapshot?.labels?.[modelId];
+    if (typeof name === "string" && name.trim()) return name.trim();
+  } catch { /* no snapshot yet */ }
+  return "";
+}
+
+function judgeLabel(judge, modelId, deps) {
+  const j = JUDGES[judge] || JUDGES.claude;
+  return modelLabel(modelId || j.model, deps) || j.label;
+}
 const EFFORTS = {
   low: "Fastest and cheapest; fine for clear-cut conditions.",
   high: "Provider default. Best balance for judging; recommended.",
@@ -59,9 +80,8 @@ function writeConfig(next, { mkdir = fs.mkdirSync, writeFile = fs.writeFileSync 
 }
 
 /** One line describing the judge, for a Quick Pick row or a toast. */
-function summarize(cfg) {
-  const j = JUDGES[cfg.judge] || JUDGES.claude;
-  return `${j.label} · ${cfg.model}${cfg.effort ? ` · ${cfg.effort}` : ""}`;
+function summarize(cfg, deps) {
+  return `${judgeLabel(cfg.judge, cfg.model, deps)} · ${cfg.model}${cfg.effort ? ` · ${cfg.effort}` : ""}`;
 }
 
 /** Run the judge's own probe so the choice is proven, not assumed. */
@@ -109,19 +129,21 @@ async function pickJudge(values = {}, options = {}) {
   if (typeof showQuickPick !== "function") throw new Error("showQuickPick is required");
   const read = values.readConfig || readConfig;
   const cfg = read();
+  // Injected by a proof; production reads the picker's own snapshot.
+  const labels = values.readLabels ? { readFile: values.readLabels } : undefined;
 
   const items = [
     {
       action: "judge",
       value: "deepseek",
-      label: "$(zap) DeepSeek V4.1 Flash",
+      label: `$(zap) ${judgeLabel("deepseek", JUDGES.deepseek.model, labels)}`,
       description: cfg.judge === "deepseek" ? "active" : "OpenCode accounts, rotates on its own",
-      detail: "Uses Flash's four OpenCode keys; no Claude usage. Recommended.",
+      detail: "Routed exactly like a chat: same OpenCode accounts, cooldowns and hand-over. No Claude usage. Recommended.",
     },
     {
       action: "judge",
       value: "claude",
-      label: "$(sparkle) Claude Haiku 5.5",
+      label: `$(sparkle) ${judgeLabel("claude", JUDGES.claude.model, labels)}`,
       description: cfg.judge === "claude" ? "active" : "counts against your Claude usage",
       detail: "Through Flash's transport. Fine when OpenCode rows are all busy.",
     },
@@ -145,16 +167,16 @@ async function pickJudge(values = {}, options = {}) {
       detail: `For a model the provider rows do not cover (judge ${cfg.judge}).`,
     },
     { action: "probe", label: "$(beaker) Test the judge", detail: "Make one real call and report which row answered." },
-    { action: "show", label: "$(info) Show current judge", description: summarize(cfg) },
+    { action: "show", label: "$(info) Show current judge", description: summarize(cfg, labels) },
   ];
 
   const picked = await showQuickPick(items, {
     title: "Flash: Goal judge",
-    placeHolder: `Current: ${summarize(cfg)}`,
+    placeHolder: `Current: ${summarize(cfg, labels)}`,
   });
   if (!picked || picked.action === "separator") return { action: null, config: cfg };
 
-  if (picked.action === "show") return { action: "show", config: cfg, says: summarize(cfg) };
+  if (picked.action === "show") return { action: "show", config: cfg, says: summarize(cfg, labels) };
   if (picked.action === "probe") return { action: "probe", config: cfg };
   if (picked.action === "model") return { action: "model", config: cfg };
 
@@ -162,11 +184,11 @@ async function pickJudge(values = {}, options = {}) {
   if (picked.action === "judge") {
     const defaults = JUDGES[picked.value];
     const next = write({ judge: picked.value, model: defaults.model, effort: defaults.effort });
-    return { action: "judge", config: next, says: summarize(next) };
+    return { action: "judge", config: next, says: summarize(next, labels) };
   }
   if (picked.action === "effort") {
     const next = write({ ...cfg, effort: picked.value });
-    return { action: "effort", config: next, says: summarize(next) };
+    return { action: "effort", config: next, says: summarize(next, labels) };
   }
   return { action: null, config: cfg };
 }
@@ -222,6 +244,7 @@ module.exports = {
   configFile,
   readConfig,
   writeConfig,
+  modelLabel,
   summarize,
   probe,
   pickJudge,

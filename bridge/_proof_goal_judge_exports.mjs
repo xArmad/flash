@@ -5,11 +5,12 @@
  *
  * Round 3: every export of goal-ask.mjs, and every command form of goal-judge.mjs,
  * gets a proof that FAILS when the code is semantically broken. Round 2's mutation
- * pass measured 9 of the 15 goal-ask exports with no covering proof (rowUrl,
- * candidates, openCodeRows, healthyRows, engineExternalKey, answerFromResponse,
- * usageFromResponse, and two reachable only through a live port); round 3's own
- * mutation harness confirms all fifteen are now red when broken. Each letter
- * below names the mutation it kills.
+ * pass measured 9 of the then 15 goal-ask exports with no covering proof.
+ * 2026-12-14: account routing moved into the engine (one system for chats and
+ * the judge), so the judge's own row loop, database reader and quota memory are
+ * gone, and their letters (F, L, the row parts of G0/H/J) went with them. The
+ * DeepSeek letters now drive a fake engine; the engine's own Rust tests prove
+ * the account hop. Each letter below names the mutation it kills.
  *
  * Runs ~68 checks, several spawning child processes, so under a loaded suite it needs
  * far more than the 120 s default: measured 37 s alone, timed out at 120 s while other
@@ -21,20 +22,19 @@
  *   C  EFFORTS / judgeEffort        (mutant: drop "max" from EFFORTS)
  *   D  judgeBudgetMs                (mutant: return the raw fractional budget)
  *   E  safeError, end to end        (mutant: delete the loose-redaction pass)
- *   F  openCodeRows                 (mutant: stop de-duplicating by key)
  *   G  answerFromResponse / usageFromResponse / messageText (mutant: ignore deltas)
- *   G0 healthyRows / engineExternalKey (mutant: never mark a row blocked)
- *   H  candidates / rowUrl          (mutant: drop the second transport target)
+ *   G0 engineExternalKey / engineBase (mutant: return a key with the API off)
+ *   H  candidates                   (mutant: drop the second transport target)
  *   I  ask, Claude path             (mutant: give the first target the whole budget)
- *   J  askDeepSeek row failover     (mutant: accept an empty answer)
+ *   J  askDeepSeek through the engine (mutant: accept an empty answer)
  *   K  goal-judge.mjs, every command form, corrupt config, unknown fields,
  *      read-only config, concurrent atomic saves
- *   L  the engine database is read-only, never copied, leaves no temp file
+ *   L  goal-ask reads no engine database and keeps no routing state of its own
  *
- * Every server is a loopback stub on a random port. At most two real provider
- * calls are permitted for the whole audit; this proof makes zero: every request
- * goes to a local stub, and FLASH_GUARD_PORTS names those ports so the suite's
- * network guard treats them as the proof's own.
+ * Every server is a loopback stub on a random port, which the suite's network
+ * guard allows (it blocks only Flash's live ports and non-loopback hosts). At
+ * most two real provider calls are permitted for the whole audit; this proof
+ * makes zero.
  *
  * Usage: node bridge/_proof_goal_judge_exports.mjs
  */
@@ -46,7 +46,7 @@ import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { answered, fakeEngine, refused } from "./_fake_engine.mjs";
 import { pathToFileURL } from "node:url";
 
 const HERE = path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1"));
@@ -128,20 +128,10 @@ function box(tag = "box") {
   return dir;
 }
 
-/** A temp HOME with a fake engine database, so the real 93 GB file is never opened. */
-function fakeHome(rows = [], { table = true } = {}) {
+/** A temp HOME, so nothing the judge might write can reach the owner's. */
+function fakeHome() {
   const home = box("home");
-  const dir = path.join(home, ".cursor-byok-v3");
-  fs.mkdirSync(dir, { recursive: true });
-  const db = path.join(dir, "cursor-byok.db");
-  const s = new DatabaseSync(db);
-  if (table) {
-    s.exec("create table model_configs (display_name text, model_id text, api_key text, base_url text, sort_order integer)");
-    const ins = s.prepare("insert into model_configs values (?,?,?,?,?)");
-    rows.forEach((r, i) => ins.run(r.label ?? "OpenCode", r.modelId || "deepseek-v4.1-flash", r.apiKey, r.baseUrl, i));
-  }
-  s.close();
-  return { home, db, dir };
+  return { home };
 }
 
 const servers = [];
@@ -166,7 +156,6 @@ function stub(handler) {
   }));
 }
 
-const openAiBody = (content, extra = {}) => JSON.stringify({ choices: [{ message: { content } }], usage: { total_tokens: 11 }, ...extra });
 
 /**
  * Every child inherits a preload that records any open of the live judge config.
@@ -275,17 +264,20 @@ fs.readFileSync(${JSON.stringify(watched)}, "utf8");`;
   assert.equal(liveMark, "", "the self-test wrote the live marker");
 });
 
-await check("B all 15 goal-ask exports exist and are callable", async () => {
+await check("B all 13 goal-ask exports exist and are callable, and the routing copies are gone", async () => {
   const mod = await freshAsk();
   const expected = {
     EFFORTS: "object", judgeEffort: "function", judgeBudgetMs: "function", safeError: "function",
-    rowUrl: "function", messageText: "function", candidates: "function", askDeepSeek: "function",
-    openCodeRows: "function", healthyRows: "function", engineExternalKey: "function", ask: "function",
+    messageText: "function", candidates: "function", askDeepSeek: "function", engineBase: "function",
+    engineExternalKey: "function", ask: "function",
     probeJudge: "function", answerFromResponse: "function", usageFromResponse: "function",
   };
   const missing = Object.keys(expected).filter((k) => typeof mod[k] !== expected[k]);
   assert.deepEqual(missing, [], `missing or wrong: ${missing.join(", ")}`);
-  assert.equal(Object.keys(mod).filter((k) => k in expected).length, 15);
+  assert.equal(Object.keys(mod).filter((k) => k in expected).length, 13);
+  for (const gone of ["rowUrl", "openCodeRows", "healthyRows", "loadRecentQuotaFailures", "noteQuotaFailure"]) {
+    assert.equal(mod[gone], undefined, `${gone} is a second copy of the engine's routing and must not come back`);
+  }
 });
 
 /* ----------------------------------------------------------------- C: effort */
@@ -350,19 +342,19 @@ await check("D no environment value can produce a timer AbortSignal rejects", as
   console.log(`       budget table: ${table.length} combinations, default budget=${d.budget}ms row=${d.row}ms (hook cap 120000ms)`);
 });
 
-await check("D the whole judge finishes inside its own budget with 12 dead rows", async () => {
-  const s = await stub(() => { /* never answers */ });
-  const rows = Array.from({ length: 12 }, (_, i) => ({ label: `Dead${i + 1}`, apiKey: `k${i}`, baseUrl: `${s.base}/opencode` }));
-  const { home } = fakeHome(rows);
+await check("D the whole judge finishes inside its own budget when the engine hangs", async () => {
+  const e = await fakeEngine(({ hold }) => hold());
+  servers.push({ close: () => e.close(), closeAllConnections: () => {} });
+  const { home } = fakeHome();
   const r = await run(ASK_PATH, ["--deepseek", "--model", "deepseek-v4.1-flash"], {
     home,
     input: "hi",
-    env: { FLASH_GOAL_JUDGE_TIMEOUT_MS: "3000", FLASH_GOAL_ROW_TIMEOUT_MS: "3000" },
+    env: { ...e.env, FLASH_GOAL_JUDGE_TIMEOUT_MS: "3000", FLASH_GOAL_ROW_TIMEOUT_MS: "3000" },
     timeout: 30000,
   });
-  await s.close();
+  await e.close();
   assert.equal(r.status, 2, `a bounded judge must fail, got ${r.status}: ${r.stderr.slice(0, 200)}`);
-  assert.ok(r.ms < 3000, `12 dead rows ran ${r.ms} ms past the 3000 ms budget`);
+  assert.ok(r.ms < 3000, `a hanging engine ran ${r.ms} ms past the 3000 ms budget`);
 });
 
 /* ------------------------------------------------- E: redaction, end to end */
@@ -391,13 +383,13 @@ for (const [keyName, key] of Object.entries(SECRETS)) {
   for (const [wrapName, wrap] of Object.entries(WRAPS)) {
     await check(`E ${keyName} echoed back with ${wrapName} never reaches output or the goal record`, async () => {
       const quoted = wrap(key);
-      const s = await stub(({ res }) => {
-        res.writeHead(401, { "content-type": "application/json" });
-        res.end(JSON.stringify({ error: { message: `Incorrect API key provided: ${quoted}` } }));
-      });
-      const { home } = fakeHome([{ label: "Echo", apiKey: key, baseUrl: `${s.base}/opencode` }]);
-      const r = await run(ASK_PATH, ["--deepseek", "--model", "deepseek-v4.1-flash"], { home, input: "hi" });
-      await s.close();
+      // The engine itself redacts provider keys (handlers.rs redact_row_keys,
+      // Rust-tested); this proves the judge's own last line of defence: an
+      // error carrying a key-shaped secret, wrapped, never reaches output.
+      const e = await fakeEngine(({ res }) => refused(res, `OpenAI Chat 401: Incorrect API key provided: ${quoted}`), { external: { enabled: true, api_key: key } });
+      const { home } = fakeHome();
+      const r = await run(ASK_PATH, ["--deepseek", "--model", "deepseek-v4.1-flash"], { home, input: "hi", env: e.env });
+      await e.close();
       const out = `${r.stdout}${r.stderr}`;
       const forms = { plain: key, bearer: `Bearer ${key}`, encoded: encodeURIComponent(key), base64: Buffer.from(key).toString("base64") };
       for (const [formName, form] of Object.entries(forms)) {
@@ -416,21 +408,13 @@ for (const [keyName, key] of Object.entries(SECRETS)) {
 
 await check("E a wrapped key never reaches the goal record or the event log", async () => {
   const root = box("leak");
-  const { home } = fakeHome([]);
+  const { home } = fakeHome();
   const goals = path.join(root, "state", "goals");
   fs.mkdirSync(goals, { recursive: true });
   const chat = "round3-leak-chat";
   const key = SECRETS["an sk- key"];
   const wrapped = key.match(/.{1,18}/g).join("\n");
-  const s = await stub(({ res }) => {
-    res.writeHead(401, { "content-type": "application/json" });
-    res.end(JSON.stringify({ error: { message: `Incorrect API key provided: ${wrapped}` } }));
-  });
-  const { db } = fakeHome([{ label: "Echo", apiKey: key, baseUrl: `${s.base}/opencode` }]);
-  // The fake home above created its own DB; point the run at this stub's rows.
-  const engineDir = path.join(home, ".cursor-byok-v3");
-  fs.mkdirSync(engineDir, { recursive: true });
-  fs.copyFileSync(db, path.join(engineDir, "cursor-byok.db"));
+  const e = await fakeEngine(({ res }) => refused(res, `OpenAI Chat 401: Incorrect API key provided: ${wrapped}`), { external: { enabled: true, api_key: key } });
   fs.writeFileSync(path.join(root, "state", "goal-judge.json"), JSON.stringify({ judge: "deepseek", model: "deepseek-v4.1-flash", effort: "high" }) + "\n");
   fs.writeFileSync(path.join(goals, `${chat}.json`), JSON.stringify({
     conversationId: chat, condition: "the tests pass", objective: "make the tests pass", status: "active",
@@ -441,15 +425,13 @@ await check("E a wrapped key never reaches the goal record or the event log", as
     conversation_id: chat, status: "success", generation_id: "gen-round3-leak", loop_count: 0,
     workspace_roots: [root],
   });
-  const hook = await run(HOOK_ENTRY, [], { home, env: { FLASH_GOAL_DIR: goals }, input: payload });
-  await s.close();
+  const hook = await run(HOOK_ENTRY, [], { home, env: { ...e.env, FLASH_GOAL_DIR: goals }, input: payload });
+  await e.close();
   const leaked = [];
   const walk = (dir) => {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) { walk(full); continue; }
-      // The fake engine database is the store the judge read the key FROM.
-      if (full.includes(`${path.sep}.cursor-byok-v3${path.sep}`)) continue;
       const text = fs.readFileSync(full, "utf8");
       const frag = longestFragment(text, key);
       const forms = [key, encodeURIComponent(key), Buffer.from(key).toString("base64")].filter((f) => text.includes(f));
@@ -457,8 +439,9 @@ await check("E a wrapped key never reaches the goal record or the event log", as
     }
   };
   walk(root);
+  walk(home);
   const record = JSON.parse(fs.readFileSync(path.join(goals, `${chat}.json`), "utf8"));
-  assert.match(String(record.lastReason || ""), /evaluation failed/, "the hook did not record the judge failure");
+  assert.match(String(record.lastReason || ""), /evaluation failed/, `the hook did not record the judge failure: ${hook.stderr.slice(0, 200)}`);
   assert.deepEqual(leaked, [], `a key fragment reached: ${leaked.join(", ")}`);
 });
 
@@ -475,121 +458,15 @@ await check("E safeError prefers the error's own message over a bare cause code,
   assert.equal(safeError(new Error("a\n\n\tb")), "a b");
 });
 
-/* --------------------------------------------------------- F: openCodeRows */
+/* --------------------------------------- G0: engineExternalKey / engineBase */
 
-await check("F openCodeRows explains every empty result instead of crashing", async () => {
-  const { openCodeRows } = await freshAsk();
-  const dir = box("rows");
-  const cases = [];
-  cases.push(["missing database", path.join(dir, "nope.db"), /engine database not found/]);
-  const junk = path.join(dir, "junk.db");
-  fs.writeFileSync(junk, "not sqlite ".repeat(40));
-  cases.push(["a file that is not a database", junk, /engine database unreadable/]);
-  const noTable = path.join(dir, "notable.db");
-  new DatabaseSync(noTable).close();
-  cases.push(["a database with no model_configs table", noTable, /engine database unreadable: no such table/]);
-  const empty = path.join(dir, "empty.db");
-  const s0 = new DatabaseSync(empty);
-  s0.exec("create table model_configs (display_name text, model_id text, api_key text, base_url text, sort_order integer)");
-  s0.close();
-  cases.push(["a table with zero rows", empty, /no OpenCode rows match/]);
-  for (const [name, db, why] of cases) {
-    process.env.FLASH_BYOK_DB = db;
-    const r = await openCodeRows("deepseek-v4.1-flash");
-    assert.deepEqual(r.rows, [], `${name} returned rows`);
-    assert.match(String(r.why), why, `${name}: unclear diagnosis ${JSON.stringify(r.why)}`);
-    assert.equal(typeof r.rows.length, "number");
-  }
-  delete process.env.FLASH_BYOK_DB;
-});
-
-await check("F duplicate keys collapse, an empty key is skipped, and no key is printed", async () => {
-  const { openCodeRows } = await freshAsk();
-  const dup = "sk-DUPLICATE-0123456789abcdef";
-  const odd = "sk-CTRL-\u0007-0123456789abcdef";
-  const { db } = fakeHome([
-    { label: "First", apiKey: dup, baseUrl: "https://opencode.ai/a" },
-    { label: "Second", apiKey: dup, baseUrl: "https://opencode.ai/b" },
-    { label: "Empty key", apiKey: "", baseUrl: "https://opencode.ai/c" },
-    { label: "Null key", apiKey: null, baseUrl: "https://opencode.ai/d" },
-    { label: "Control", apiKey: odd, baseUrl: "https://opencode.ai/e" },
-    { label: "Not opencode", apiKey: "sk-OTHER-0123456789abcdef", baseUrl: "https://api.example/v1" },
-  ]);
-  process.env.FLASH_BYOK_DB = db;
-  try {
-    const r = await openCodeRows("deepseek-v4.1-flash");
-    assert.equal(r.rows.length, 2, `expected the duplicate to collapse and empties to be skipped, got ${r.rows.length}`);
-    assert.equal(r.rows[0].label, "First", "the first row of a duplicate pair must win");
-    assert.equal(r.rows[0].apiKey, dup);
-    assert.equal(r.rows[1].apiKey, odd, "the control-character key was dropped or altered");
-    assert.ok(!r.rows.some((row) => row.apiKey === "sk-OTHER-0123456789abcdef"), "a non-opencode base_url was included");
-    // The diagnosis must never print a key.
-    assert.ok(!JSON.stringify(r.why || "").includes("sk-"), "why printed a key");
-    assert.ok(!JSON.stringify(r.why || "").includes(dup));
-  } finally { delete process.env.FLASH_BYOK_DB; }
-});
-
-await check("F a locked engine database is reported as locked, not as 'no rows'", async () => {
-  const { openCodeRows } = await freshAsk();
-  const { db } = fakeHome([{ label: "Locked", apiKey: "sk-LOCKED-0123456789abcdef", baseUrl: "https://opencode.ai/x" }]);
-  const holder = new DatabaseSync(db);
-  holder.exec("begin exclusive");
-  process.env.FLASH_BYOK_DB = db;
-  let r;
-  try { r = await openCodeRows("deepseek-v4.1-flash"); }
-  finally { try { holder.exec("rollback"); } catch { /* gone */ } holder.close(); delete process.env.FLASH_BYOK_DB; }
-  assert.deepEqual(r.rows, []);
-  assert.match(String(r.why), /locked|busy|unreadable/i, `a locked database said: ${r.why}`);
-});
-
-/* --------------------------------------- G0: healthyRows / engineExternalKey */
-
-await check("G0 healthyRows returns only rows with headroom, healthiest first", async () => {
-  const ROUTE = (n) => n.toString(16).padStart(16, "0");
-  const meters = [
-    { route: ROUTE(1), available: true, windows: [{ name: "monthly", percent: 40, status: "ok" }] },
-    { route: ROUTE(2), available: true, windows: [{ name: "monthly", percent: 5, status: "ok" }] },
-    { route: ROUTE(3), available: false, windows: [{ name: "monthly", percent: 10, status: "ok" }] },
-    { route: ROUTE(4), available: true, windows: [{ name: "monthly", percent: 100, status: "ok" }] },
-    { route: ROUTE(5), available: true, windows: [{ name: "monthly", percent: 30, status: "rate-limited" }] },
-    { route: ROUTE(6), available: true, windows: [{ name: "monthly", percent: 99, status: "ok" }] },
-    { route: "not-a-16-hex-route", available: true, windows: [{ name: "monthly", percent: 1, status: "ok" }] },
-    { route: ROUTE(7), available: true, windows: [], tightest_percent: 12 },
-    { route: ROUTE(8), available: true, windows: [], tightest_percent: "garbage" },
-  ];
-  const s = await stub(({ res }) => res.end(JSON.stringify({ meters })));
-  const { healthyRows } = await freshAsk();
-  const rows = await healthyRows(s.base);
-  await s.close();
-  const routes = rows.map((row) => row.route);
-  assert.deepEqual(routes, [ROUTE(2), ROUTE(7), ROUTE(1), ROUTE(6)], `wrong rows or order: ${JSON.stringify(routes)}`);
-  // The rate-limited, unavailable, full, unknown-shape and bad-route rows are gone.
-  for (const bad of [ROUTE(3), ROUTE(4), ROUTE(5)]) assert.ok(!routes.includes(bad), `${bad} has no headroom but was offered`);
-  assert.ok(!routes.includes(ROUTE(8)), "a row with an unreadable percentage was offered");
-  assert.deepEqual(rows.map((row) => row.pct), [5, 12, 40, 99]);
-  // Every offered row carries the public id the /byok route accepts.
-  for (const row of rows) {
-    assert.equal(row.publicId, "OpenCode/deepseek-v4.1-flash");
-    assert.ok(Number.isFinite(row.pct) && row.pct < 100, `row ${row.route} offered at ${row.pct}%`);
-  }
-});
-
-await check("G0 healthyRows is empty, not a throw, when the engine is unreachable or the body is junk", async () => {
-  const { healthyRows } = await freshAsk();
-  const bad = await stub(({ res }) => { res.writeHead(500); res.end("nope"); });
-  assert.deepEqual(await healthyRows(bad.base), [], "a 500 from route-health returned rows");
-  await bad.close();
-  const junk = await stub(({ res }) => res.end(JSON.stringify({ meters: "not an array" })));
-  assert.deepEqual(await healthyRows(junk.base), [], "a non-array meters field returned rows");
-  await junk.close();
-  const none = await stub(({ res }) => res.end(JSON.stringify({})));
-  assert.deepEqual(await healthyRows(none.base), [], "a body with no meters returned rows");
-  await none.close();
-  // A closed port: connection refused must read as "no healthy rows".
-  assert.deepEqual(await healthyRows(DEAD_ENGINE), [], "an unreachable engine returned rows");
-  // And the guard agrees that port is not a live Flash port, so this proof can
-  // run under the suite without touching one.
-  assert.equal(guardVerdict({ host: "127.0.0.1", port: GUARD_PORT }), null, "the dead-engine port is a live slot port");
+await check("G0 engineBase names the engine's local port, and FLASH_GOAL_DS_PORT moves it", async () => {
+  const { engineBase } = await freshAsk();
+  delete process.env.FLASH_GOAL_DS_PORT;
+  assert.equal(engineBase(), "http://127.0.0.1:55613");
+  process.env.FLASH_GOAL_DS_PORT = "4321";
+  try { assert.equal(engineBase(), "http://127.0.0.1:4321"); }
+  finally { delete process.env.FLASH_GOAL_DS_PORT; }
 });
 
 await check("G0 engineExternalKey returns the key only when the external API is on", async () => {
@@ -658,7 +535,7 @@ await check("G messageText joins blocks, ignores non-text parts and never throws
   }
 });
 
-/* --------------------------------------------------- H: candidates/rowUrl */
+/* -------------------------------------------------------- H: candidates */
 
 await check("H candidates prefers FLASH_GOAL_API_URL and always keeps both local transports", async () => {
   const { candidates } = await freshAsk();
@@ -671,14 +548,6 @@ await check("H candidates prefers FLASH_GOAL_API_URL and always keeps both local
     assert.equal(list.length, 3, "both local transports must remain as fallbacks");
     assert.deepEqual(list.slice(1), ["http://127.0.0.1:8766/v1/messages", "http://127.0.0.1:8771/v1/messages"]);
   } finally { delete process.env.FLASH_GOAL_API_URL; }
-});
-
-await check("H rowUrl appends exactly one /chat/completions", async () => {
-  const { rowUrl } = await freshAsk();
-  assert.equal(rowUrl("https://opencode.ai/inference/go/openai/v1"), "https://opencode.ai/inference/go/openai/v1/chat/completions");
-  assert.equal(rowUrl("https://opencode.ai/inference/go/openai/v1/"), "https://opencode.ai/inference/go/openai/v1/chat/completions");
-  assert.equal(rowUrl("https://x/v1/"), "https://x/v1/chat/completions");
-  assert.equal(rowUrl("https://x/v1///"), "https://x/v1/chat/completions");
 });
 
 /* ------------------------------------------------------------- I: Claude ask */
@@ -734,60 +603,44 @@ await check("I ask returns tokens from the stream", async () => {
   assert.equal(result.tokens, 10, `tokens=${result.tokens}`);
 });
 
-/* ------------------------------------------------- J: DeepSeek row failover */
+/* ------------------------------------------- J: DeepSeek through the engine */
 
-await check("J a rate-limited first row hands over to the second and reports both", async () => {
-  const s = await stub(({ n, res }) => {
-    if (n === 1) { res.writeHead(429); res.end(JSON.stringify({ error: { message: "rate limit reached" } })); return; }
-    res.end(openAiBody('{"met": true, "reason": "second row"}'));
-  });
-  const { home } = fakeHome([
-    { label: "Limited", apiKey: "sk-LIMITED-0123456789", baseUrl: `${s.base}/opencode` },
-    { label: "Healthy", apiKey: "sk-HEALTHY-0123456789", baseUrl: `${s.base}/opencode` },
-  ]);
-  const r = await run(ASK_PATH, ["--deepseek", "--model", "deepseek-v4.1-flash", "--effort", "high"], { home, input: "hi" });
-  const bodies = s.bodies;
-  await s.close();
+await check("J the judge asks the engine once, with the stored effort, and reports the row that answered", async () => {
+  const e = await fakeEngine(({ res }) => answered(res, '{"met": true, "reason": "second row"}', { label: "DeepSeek V4.1 Flash 1214", route: "b9211897b00b0c1a" }));
+  const { home } = fakeHome();
+  const r = await run(ASK_PATH, ["--deepseek", "--model", "deepseek-v4.1-flash", "--effort", "high"], { home, input: "hi", env: e.env });
+  await e.close();
   assert.equal(r.status, 0, r.stderr);
-  assert.equal(s.hits.length, 2, `expected two attempts, saw ${s.hits.length}`);
-  assert.equal(bodies[0]?.reasoning_effort, "high", "the first row did not carry the stored effort");
-  assert.equal(bodies[1]?.reasoning_effort, "high", "the second row did not carry the stored effort");
+  assert.equal(e.asks.length, 1, `the judge must ask the engine exactly once, saw ${e.asks.length}`);
+  assert.equal(e.asks[0].body.effort, "high", "the stored effort did not reach the engine");
+  assert.equal(e.asks[0].body.model, "deepseek-v4.1-flash");
   assert.match(r.stdout, /second row/);
-  fs.rmSync(home, { recursive: true, force: true });
+  assert.match(r.stderr, /goal-ask usage: \{"tokens":7\}/);
 });
 
-await check("J an answer with no choices, non-JSON, and an empty string are all failures", async () => {
-  const bodies = [
-    JSON.stringify({ choices: [] }),
-    JSON.stringify({ choices: null }),
-    "<html>proxy error</html>",
-    JSON.stringify({ choices: [{ message: { content: "   " } }] }),
-    JSON.stringify({ choices: [{ message: null }] }),
+await check("J an empty answer, a non-JSON body and a 200 with no text are all failures", async () => {
+  const replies = [
+    (res) => answered(res, "   "),
+    (res) => { res.writeHead(200, { "content-type": "text/html" }); res.end("<html>proxy error</html>"); },
+    (res) => { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ route: "x" })); },
+    (res) => { res.writeHead(500, { "content-type": "text/html" }); res.end("<html>boom</html>"); },
   ];
-  for (const body of bodies) {
-    const s = await stub(({ res }) => res.end(body));
-    const { home } = fakeHome([{ label: "Odd", apiKey: "sk-ODD-0123456789abcdef", baseUrl: `${s.base}/opencode` }]);
-    const r = await run(ASK_PATH, ["--deepseek", "--model", "deepseek-v4.1-flash"], { home, input: "hi" });
-    await s.close();
-    fs.rmSync(home, { recursive: true, force: true });
-    assert.equal(r.status, 2, `a ${JSON.stringify(body).slice(0, 40)} body was reported as success`);
+  for (const [i, reply] of replies.entries()) {
+    const e = await fakeEngine(({ res }) => reply(res));
+    const { home } = fakeHome();
+    const r = await run(ASK_PATH, ["--deepseek", "--model", "deepseek-v4.1-flash"], { home, input: "hi", env: e.env });
+    await e.close();
+    assert.equal(r.status, 2, `reply ${i} was reported as success`);
     assert.equal(r.stdout, "", "a failure printed something on stdout");
     assert.match(r.stderr, /no OpenCode row answered/, r.stderr.slice(0, 200));
   }
 });
 
-await check("J an injection in the stored key is refused before it is sent", async () => {
-  const sent = [];
-  const s = await stub(({ req, res, state }) => { sent.push(req.headers.authorization); res.end(openAiBody("leak")); });
-  const key = "sk-INJECT-0123456789\nx-evil: 1";
-  const { home } = fakeHome([{ label: "Injected", apiKey: key, baseUrl: `${s.base}/opencode` }]);
-  const r = await run(ASK_PATH, ["--deepseek", "--model", "deepseek-v4.1-flash"], { home, input: "hi" });
-  await s.close();
-  fs.rmSync(home, { recursive: true, force: true });
+await check("J an engine that is down is a clear failure, never a hang", async () => {
+  const { home } = fakeHome();
+  const r = await run(ASK_PATH, ["--deepseek", "--model", "deepseek-v4.1-flash"], { home, input: "hi", env: { FLASH_GOAL_DS_PORT: String(GUARD_PORT) } });
   assert.equal(r.status, 2);
-  assert.equal(s.hits.length, 0, "the row was contacted with an injected header");
-  assert.ok(!`${r.stdout}${r.stderr}`.includes("sk-INJECT"), "the key reached output");
-  assert.match(r.stderr, /whitespace and cannot be a header/, r.stderr.slice(0, 200));
+  assert.match(r.stderr, /external API is off/, r.stderr.slice(0, 200));
 });
 
 /* ------------------------------------------------------- K: goal-judge CLI */
@@ -976,58 +829,12 @@ process.stdout.write(String(bad));
   assert.ok(levels.includes(stored.effort), `the final file holds ${JSON.stringify(stored.effort)}`);
 });
 
-/* ------------------------------------------- L: the 90 GB engine database */
+/* ----------------------------------------- L: no second copy of the routing */
 
-await check("L openCodeRows reads the database in place, read-only, with no copy or temp", async () => {
-  const { openCodeRows } = await freshAsk();
-  const { db, dir } = fakeHome([{ label: "Real", apiKey: "sk-REAL-0123456789abcdef", baseUrl: "https://opencode.ai/x" }]);
-  // Make it look like a multi-gigabyte file: 64 MB of appended pages. A copy
-  // would be visible as a second file and take measurable time.
-  fs.appendFileSync(db, Buffer.alloc(64 * 1024 * 1024));
-  const stat = fs.statSync(db);
-  const hashOf = (file) => {
-    const fd = fs.openSync(file, "r");
-    const buf = Buffer.alloc(1024 * 1024);
-    const hash = crypto.createHash("sha256");
-    let read = 0;
-    // Hash the head and tail: enough to catch a rewrite without reading 64 MB twice.
-    for (const position of [0, Math.max(0, stat.size - buf.length)]) {
-      const n = fs.readSync(fd, buf, 0, buf.length, position);
-      hash.update(buf.subarray(0, n));
-    }
-    fs.closeSync(fd);
-    return hash.digest("hex");
-  };
-  const before = { files: fs.readdirSync(dir).sort(), mtime: stat.mtimeMs, hash: hashOf(db) };
-  process.env.FLASH_BYOK_DB = db;
-  let result;
-  const started = Date.now();
-  try { result = await openCodeRows("deepseek-v4.1-flash"); }
-  finally { delete process.env.FLASH_BYOK_DB; }
-  const elapsed = Date.now() - started;
-  const after = fs.statSync(db);
-  assert.equal(result.rows.length, 1, JSON.stringify(result.why));
-  assert.equal(result.rows[0].apiKey, "sk-REAL-0123456789abcdef");
-  assert.deepEqual(fs.readdirSync(dir).sort(), before.files, "the engine folder changed (a copy or sidecar was left)");
-  assert.equal(after.mtimeMs, before.mtime, "the database was written");
-  assert.equal(hashOf(db), before.hash, "the database contents changed");
-  assert.ok(elapsed < 2000, `reading a 64 MB database took ${elapsed} ms, which suggests a copy`);
-
-  // A write through the handle the module uses must be impossible.
-  const probe = new DatabaseSync(db, { readOnly: true, timeout: 1000 });
-  assert.throws(() => probe.exec("insert into model_configs values ('x','deepseek-v4.1-flash','sk-x','u',9)"), /readonly|read-only/i);
-  probe.close();
-  fs.rmSync(path.dirname(dir), { recursive: true, force: true });
-});
-
-await check("L the module opens the engine database read-only and never copies it", async () => {
+await check("L goal-ask reads no engine database and keeps no routing state of its own", async () => {
   const src = fs.readFileSync(ASK_PATH, "utf8");
-  const open = /new DatabaseSync\(\s*db\s*,\s*\{([^}]*)\}/.exec(src);
-  assert.ok(open, "DatabaseSync is not opened on `db`");
-  assert.match(open[1], /readOnly:\s*true/, "the database is not opened read-only");
-  assert.match(open[1], /timeout:\s*\d+/, "the open has no sqlite busy timeout");
-  for (const forbidden of ["copyFileSync", "createReadStream", ".backup(", "writeFileSync(db", "VACUUM INTO"]) {
-    assert.ok(!src.includes(forbidden), `goal-ask still uses ${forbidden} on the database`);
+  for (const forbidden of ["node:sqlite", "DatabaseSync", "cursor-byok.db", "model_configs", "goal-quota-memory", "x-opencode-session", "opencode.ai"]) {
+    assert.ok(!src.includes(forbidden), `goal-ask still contains ${forbidden}: account routing belongs to the engine`);
   }
 });
 

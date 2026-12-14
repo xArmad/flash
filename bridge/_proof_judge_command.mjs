@@ -17,6 +17,8 @@
  *   C10 a Claude judge is offered no effort row (it has no reasoning level)
  *   C11 a DeepSeek judge is offered all three efforts
  *   C12 "Test the judge" runs goal-ask for the CHOSEN judge, with a prompt on stdin
+ *   C13 the judge's name is the picker's own name for the model, so the 1017 ->
+ *       1214 rename reaches the judge menu with no edit here
  *
  * Usage: node bridge/_proof_judge_command.mjs
  */
@@ -39,12 +41,17 @@ const checkAsync = async (name, fn) => {
   try { await fn(); pass += 1; console.log(`PASS ${name}`); } catch (e) { fail += 1; console.log(`FAIL ${name}: ${e.message}`); }
 };
 
+/** The picker's names, as the provider host's snapshot publishes them. */
+let pickerNames = { "deepseek-v4.1-flash": "DeepSeek V4.1 Flash 1214", "claude-haiku-5-5": "Haiku 5.5" };
+const readLabels = () => JSON.stringify({ labels: pickerNames });
+
 /** A recorder standing in for the settings file. */
 function store(initial = { judge: "deepseek", model: "deepseek-v4.1-flash", effort: "high" }) {
   const state = { ...initial };
   const writes = [];
   return {
     writes,
+    readLabels,
     current: () => ({ ...state }),
     readConfig: () => ({ judge: state.judge, model: state.model, effort: state.effort }),
     writeConfig: (next) => { writes.push({ ...next }); Object.assign(state, next); return { ...next, at: "proof" }; },
@@ -63,7 +70,7 @@ await checkAsync("C1 the picker lists providers, efforts, model, probe and show"
   // switched to Claude, whose picker correctly offers no effort rows).
   await judge.pickJudge(store(), { showQuickPick: async (items) => { seen = items; return null; } });
   const text = JSON.stringify(seen);
-  for (const must of ["DeepSeek V4.1 Flash", "Claude Haiku 5.5", "Change model id", "Test the judge", "Show current judge"]) {
+  for (const must of ["DeepSeek V4.1 Flash 1214", "Haiku 5.5", "Change model id", "Test the judge", "Show current judge"]) {
     assert.ok(text.includes(must), `missing row: ${must}`);
   }
   // Effort rows are offered for DeepSeek only; a Claude store correctly omits them.
@@ -211,6 +218,23 @@ await checkAsync("C12 Test the judge runs goal-ask for the CHOSEN judge with a p
   assert.ok(args.includes("deepseek-v4.1-flash"), "the chosen model is not passed");
   assert.ok(!args.includes("--probe"), "goal-ask has no --probe flag");
   assert.equal(env.FLASH_GOAL_DS_EFFORT, "max", "the chosen effort is not passed to goal-ask");
+});
+
+await checkAsync("C13 the judge menu takes the picker's name, so a provider rename reaches it", async () => {
+  const labelsFor = async () => {
+    let seen = null;
+    await judge.pickJudge(store(), { showQuickPick: async (items) => { seen = items; return null; } });
+    return seen.find((i) => i.value === "deepseek").label;
+  };
+  pickerNames = { "deepseek-v4.1-flash": "DeepSeek V4.1 Flash 1017" };
+  assert.match(await labelsFor(), /DeepSeek V4\.1 Flash 1017$/);
+  pickerNames = { "deepseek-v4.1-flash": "DeepSeek V4.1 Flash 1214" };
+  assert.match(await labelsFor(), /DeepSeek V4\.1 Flash 1214$/, "the rename did not reach the judge menu");
+  pickerNames = {};
+  assert.match(await labelsFor(), /DeepSeek$/, "with no snapshot the menu must fall back to the provider family, not a stale typed name");
+  const source = fs.readFileSync(path.join(HERE, "flash-switch", "judge.js"), "utf8");
+  assert.ok(!/V4\.1 Flash/.test(source), "judge.js types a checkpoint name again");
+  pickerNames = { "deepseek-v4.1-flash": "DeepSeek V4.1 Flash 1214", "claude-haiku-5-5": "Haiku 5.5" };
 });
 
 console.log(`judge command: ${pass}/${pass + fail} passed`);

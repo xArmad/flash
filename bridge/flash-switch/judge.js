@@ -211,7 +211,7 @@ async function judgeCommand(ui = {}, options = {}) {
   const showWarningMessage = ui.showWarningMessage || (() => Promise.resolve());
   let choice;
   try {
-    choice = await pickJudge({ readConfig: ui.readConfig, writeConfig: ui.writeConfig }, { showQuickPick: ui.showQuickPick });
+    choice = await pickJudge({ readConfig: ui.readConfig, writeConfig: ui.writeConfig, readLabels: ui.readLabels }, { showQuickPick: ui.showQuickPick });
   } catch (error) {
     await showWarningMessage(`Flash could not open the judge picker: ${(error && error.message) || error}`);
     return { ok: false };

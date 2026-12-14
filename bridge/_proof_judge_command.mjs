@@ -125,12 +125,13 @@ await checkAsync("C6 show and probe report without writing", async () => {
     showQuickPick: async (items) => items.find((i) => i.label.includes(label)),
     readConfig: s.readConfig,
     writeConfig: s.writeConfig,
+    readLabels: s.readLabels,
     showInformationMessage: async (t) => said.push(t),
     showWarningMessage: async (t) => said.push(`WARN ${t}`),
   });
   await judge.judgeCommand(ui("Show current judge"));
   assert.equal(s.writes.length, 0);
-  assert.ok(said.some((t) => /DeepSeek V4\.1 Flash/.test(t)), said.join(" | "));
+  assert.ok(said.some((t) => /DeepSeek V4\.1 Flash 1214/.test(t)), said.join(" | "));
 });
 
 await checkAsync("C7 a failing probe reports why and does not claim success", async () => {

@@ -174,6 +174,13 @@ function Install-Flash {
     # Turn Flash on so the first Cursor start is already routed, then check
     # everything that decides whether it works and say what is wrong.
     New-Item -ItemType File -Force -Path (Join-Path $bridge "flash.on") | Out-Null
+    # /goal: the menu entry (~/.cursor/commands/goal.md) and the Stop hook that
+    # judges each turn (~/.cursor/hooks.json). Nothing installed either on a new
+    # machine, so /goal was missing and a goal never got judged there. Both
+    # scripts merge, never overwrite, and are safe to run on every install.
+    Say "Installing /goal"
+    & node --no-warnings (Join-Path $bridge "_install_goal_command.mjs") | Out-Null
+    & node --no-warnings (Join-Path $bridge "_install_goal_user_hooks.mjs") | Out-Null
     Say "Starting Flash"
     & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $bridge "flash.ps1") on | Out-Null
     Say "Checking the install"

@@ -1,5 +1,34 @@
 # Changes
 
+## 2026-12-14 - 244: the public install runs again, and a new machine gets /goal
+
+**Owner.** Installing from GitHub on a laptop. The Clean install job had failed
+on every release since 2026-12-06.
+
+**Cause 1, the one-liner.** `d4f24bd` (2026-12-06) saved `bridge/install.ps1`
+with a UTF-8 byte-order mark. `irm` reads a release asset as Latin-1, so the
+mark became "ï»¿" on the first `#` and `iex` failed on line 1: "The term 'ï»¿#'
+is not recognized" (runs 49321879295, 49343923432, 49387205037). Measured in
+Windows PowerShell against a local server sending the file as GitHub does: the
+committed file failed exactly so; the fixed file runs past line 1. New offline
+`_proof_install_one_liner` fails on the old file, passes now. Fixed in 3a847de.
+
+**Cause 2, what the install never set up.** With line 1 fixed, run 49389439673
+reached the checks: E5 expected four visible DeepSeek rows (the picker has shown
+one plus hidden backups since 2026-12-08); `/goal` and its Stop hook were never
+installed on a new machine (the installer did not run `_install_goal_command` or
+`_install_goal_user_hooks`); the doctor only read the repo's
+`.cursor/hooks.json`, not the user file Cursor loads in every workspace.
+
+**Change.** The installer runs both goal scripts (they merge, never overwrite).
+The doctor accepts the hook from either file. E5 checks one visible row and
+three hidden backups with keys. The "Skill descriptions" patch failing on the
+runner's newer Cursor is reported, not changed.
+
+**Proof.** Release list ships both goal scripts; doctor on this PC: goal-command
+and goal-engine ok; `_proof_goal_command`, `_portable`, `_install_one_liner`,
+`_judge_command_install` pass. The next Clean install run is the outside check.
+
 ## 2026-12-14 - 243: Flash controls: adding a key shows it, OpenCode rows can be removed
 
 **Owner.** On a laptop install with four OpenCode accounts: "i keep clicking add

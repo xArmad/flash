@@ -80,16 +80,25 @@ await check("E4", "Cursor settings.json points at the proxy", async () => {
   return doc["http.proxy"];
 });
 
-await check("E5", "four OpenCode keys become four DeepSeek picker rows", async () => {
+await check("E5", "four OpenCode keys become one DeepSeek picker row plus three hidden backups", async () => {
   await waitFor(async () => (await fetch("http://127.0.0.1:8766/health", { signal: AbortSignal.timeout(3000) })).ok, 90_000, "provider host not answering");
   for (let i = 1; i <= 4; i += 1) await post("/control/go-add", { label: `Go ${i}`, key: `e2e-fake-opencode-key-${i}-${"x".repeat(24)}` });
   const { DatabaseSync } = await import("node:sqlite");
   const db = path.join(os.homedir(), ".cursor-byok-v3", "cursor-byok.db");
-  const count = await waitFor(() => {
+  // Since 2026-12-08 the picker shows ONE row per model; every other account is
+  // a hidden row with its own key that the engine still routes to (go-model-rows
+  // desiredGoRows). This check asserted four visible rows, and the one-liner
+  // failed on line 1 before it ever ran, so the stale count went unseen.
+  const rows = await waitFor(() => {
     const d = new DatabaseSync(db, { readOnly: true });
-    try { const n = d.prepare("select count(*) as n from model_configs where model_id='deepseek-v4.1-flash' and hidden=0 and base_url like '%opencode.ai%'").get().n; return n >= 4 ? n : 0; } finally { d.close(); }
+    try {
+      const r = d.prepare("select sum(hidden=0) as shown, sum(hidden=1) as carriers from model_configs where model_id='deepseek-v4.1-flash' and base_url like '%opencode.ai%' and length(api_key) > 0").get();
+      return Number(r.shown) + Number(r.carriers) >= 4 ? r : null;
+    } finally { d.close(); }
   }, 90_000, "DeepSeek rows did not appear");
-  return `${count} rows`;
+  assert(Number(rows.shown) === 1, `the picker shows ${rows.shown} DeepSeek rows, expected exactly one`);
+  assert(Number(rows.carriers) === 3, `${rows.carriers} hidden backup rows, expected three`);
+  return "1 visible, 3 hidden backups";
 });
 
 await check("E6", "selecting an account never needs ~/.pi", async () => {

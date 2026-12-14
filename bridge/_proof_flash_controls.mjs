@@ -14,7 +14,7 @@ await applyMessage({ type: "use", id: "desktop" }, {
 await applyMessage({ type: "go-key", key: "" }, {
   postControl: async () => { throw new Error("empty key must not be sent"); },
   restartSlot: async () => { throw new Error("empty key must not restart"); },
-});
+}).then(() => { throw new Error("an empty key must be refused"); }, (e) => assert.match(e.message, /Paste the OpenCode key/));
 let restarted = false;
 await applyMessage({ type: "go-key", key: "new-personal-key" }, {
   postControl: async (path, body) => calls.push({ path, body }),
@@ -24,7 +24,7 @@ assert.deepEqual(calls, [
   { path: "/control/use", body: { id: "desktop" } },
   { path: "/control/go-key", body: { label: undefined, key: "new-personal-key" } },
 ]);
-assert.equal(restarted, true);
+assert.equal(restarted, false, "a saved key no longer restarts the host");
 
 let watched = false;
 await applyMessage({ type: "login" }, {

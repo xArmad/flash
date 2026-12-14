@@ -434,16 +434,25 @@ controlPlan = () => ({ ok: false, status: 500, body: "not-json" });
 await assert.rejects(control.postControl("/control/go-add", {}), /Flash control failed \(500\)/);
 results.controlErrors = ["did not answer", "not running", "without a readable reply", "500"];
 
-// 8. Add key and Change key both keep the restart the plan requires ------
+// 8. Add key: saved through the control server, and NO host restart -------
+// Owner 2026-12-14: "it just swallows that information and it disappears".
+// The restart killed the page's own control server mid-click, so the panel
+// painted "Flash controls are not running" and never showed the new row. The
+// provider host derives the DeepSeek row from the saved key by itself.
 let restarts = 0;
+const sent = [];
 const deps = {
-  postControl: async () => ({}),
+  postControl: async (p, body) => { sent.push({ p, body }); return {}; },
   restartSlot: async () => { restarts += 1; },
 };
 await control.applyMessage({ type: "go-add", label: "OpenCode", key: "a-key-of-enough-length" }, deps);
-assert.equal(restarts, 1, "the owner's Add key keeps the restart the plan names");
 await control.applyMessage({ type: "go-key", key: "a-key-of-enough-length" }, deps);
-assert.equal(restarts, 2, "go-key keeps the restart it always asked for");
+assert.equal(restarts, 0, "adding a key must not restart the host the page is talking to");
+assert.deepEqual(sent.map((s) => s.p), ["/control/go-add", "/control/go-key"]);
+await assert.rejects(control.applyMessage({ type: "go-add", label: "x", key: "" }, deps), /Paste the OpenCode key/);
+assert.equal(sent.length, 2, "an empty key is refused before anything is sent");
+await control.applyMessage({ type: "go-forget", id: "go2" }, deps);
+assert.deepEqual(sent.at(-1), { p: "/control/go-forget", body: { id: "go2" } });
 results.addKeyRestarts = restarts;
 
 // a payload that is not a list must not take the panel down

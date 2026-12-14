@@ -54,6 +54,7 @@ function runPage(html) {
     els.push({
       tag: m[1].toLowerCase(), attrs, dataset, id: attrs.id || "", name: attrs.name || "", value: attrs.value || "", type: attrs.type || "",
       checked: "checked" in attrs, disabled: "disabled" in attrs, textContent: "", label, index: m.index, listeners: {},
+      placeholder: attrs.placeholder || "", focus() {},
       classList: { add() {}, remove() {}, contains: (c) => (` ${attrs.class || ""} `).includes(` ${c} `) },
       addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); },
       closest: () => ({ classList: { add() {} } }),
@@ -173,6 +174,35 @@ await check("C8 an out-of-credit key says it is rechecked and comes back by itse
   c.active = "sub1";
   const key = visible(rowOf(panelHtml({ on: true, control: c, error: "", nonce: "n0" }), "claude:key1"));
   assert.match(key, /Anthropic says this key is out of credit\. Flash asks again every 5 minutes and brings it back by itself/);
+});
+
+await check("C9 an OpenCode row has Remove, asks twice, and sends go-forget (owner: 'i don't see an option to do that')", () => {
+  const html = page();
+  const p = runPage(html);
+  const remove = p.els.find((e) => e.dataset.forget === "go1");
+  assert.ok(remove, "the OpenCode row has no Remove button");
+  p.click(remove);
+  assert.deepEqual(p.posted, [], "the first click only arms the button");
+  p.click(remove);
+  assert.deepEqual(p.posted, [{ type: "go-forget", id: "go1" }]);
+});
+
+await check("C10 Add key: the button says it is working, the key leaves the input, an empty key is not sent", () => {
+  const p = runPage(page());
+  const key = p.els.find((e) => e.id === "go-key");
+  const label = p.els.find((e) => e.id === "go-label");
+  const save = p.els.find((e) => e.id === "go-save");
+  key.value = "";
+  p.click(save);
+  assert.deepEqual(p.posted, [], "an empty key was sent");
+  assert.equal(save.disabled, false, "an empty key must not lock the button");
+  label.value = "OpenCode 5";
+  key.value = "oc_sk_fake_0123456789";
+  p.click(save);
+  assert.deepEqual(p.posted, [{ type: "go-add", label: "OpenCode 5", key: "oc_sk_fake_0123456789" }]);
+  assert.equal(save.disabled, true, "the button did not show it is working");
+  assert.match(save.textContent, /Adding/);
+  assert.equal(key.value, "", "the key stayed in the input");
 });
 
 console.log(`§89 controls page: ${results.filter(Boolean).length}/${results.length} passed`);

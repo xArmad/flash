@@ -514,9 +514,11 @@ function accountBlock(kind, account, { active, showMeters, pick = "", locked = f
        <button class="icon" data-kind="${kind}" data-rank="down" data-id="${escapeHtml(account.id)}" title="Later in the backup order" aria-label="Move down" ${dis}>↓</button>`;
   // §89: removal is per row and asks twice (the script turns the first click
   // into "Click again to remove"). The page-level "Forget selected" acted on
-  // whichever radio was ticked, next to "Sign in".
-  const removeButton = kind === "claude" && !isLive
-    ? `<button class="link danger" data-forget="${escapeHtml(account.id)}" title="Delete this saved account from Flash" ${dis}>Remove</button>`
+  // whichever radio was ticked, next to "Sign in". Owner 2026-12-14: "i want
+  // to delete accounts that i don't want in there but i don't see an option to
+  // do that" — OpenCode rows had no Remove at all; they get the same one.
+  const removeButton = !isLive
+    ? `<button class="link danger" data-forget="${escapeHtml(account.id)}" data-kind="${kind}" title="Delete this saved account from Flash" ${dis}>Remove</button>`
     : "";
   // §69d: one radio per row. §89: it shows the owner's PICK (`pick`), not the
   // account serving this minute (`active`): a limit moves the turn for a while,
@@ -1359,7 +1361,7 @@ function panelHtml({ on, control, error, nonce, skillCap, supervisor, engine = n
     document.querySelectorAll("input[name=go-account]").forEach((i) => i.addEventListener("change", () => { rowBusy(i); vscode.postMessage({ type: "go-use", id: i.value }); }));
     // §89: Remove asks twice; the first click arms the button for four seconds.
     document.querySelectorAll("button[data-forget]").forEach((b) => b.addEventListener("click", () => {
-      if (b.dataset.armed === "1") { working(b, "Removing\u2026"); vscode.postMessage({ type: "forget", id: b.dataset.forget }); return; }
+      if (b.dataset.armed === "1") { working(b, "Removing\u2026"); vscode.postMessage({ type: b.dataset.kind === "go" ? "go-forget" : "forget", id: b.dataset.forget }); return; }
       b.dataset.armed = "1"; b.classList.add("armed"); b.textContent = "Click again to remove";
       setTimeout(() => { b.dataset.armed = ""; b.classList.remove("armed"); b.textContent = "Remove"; }, 4000);
     }));
@@ -1367,7 +1369,16 @@ function panelHtml({ on, control, error, nonce, skillCap, supervisor, engine = n
     document.querySelectorAll("input[name^=route-]").forEach((i) => i.addEventListener("change", () => vscode.postMessage({ type: "routing", kind: i.name.slice(6), mode: i.value })));
     document.querySelectorAll("button[data-rank]").forEach((b) => b.addEventListener("click", () => vscode.postMessage({ type: "rank", kind: b.dataset.kind, id: b.dataset.id, direction: b.dataset.rank })));
     const goSave = document.getElementById("go-save");
-    if (goSave) goSave.addEventListener("click", () => vscode.postMessage({ type: "go-add", label: document.getElementById("go-label").value, key: document.getElementById("go-key").value }));
+    // Owner 2026-12-14: "it just swallows that information and it disappears".
+    // The button now says it is working, the key leaves the input at once (it
+    // is never re-rendered), and the extension paints the outcome in the page.
+    if (goSave) goSave.addEventListener("click", () => {
+      const keyEl = document.getElementById("go-key");
+      if (!keyEl.value.trim()) { keyEl.focus(); keyEl.placeholder = "Paste the key first"; return; }
+      working(goSave, "Adding\u2026");
+      vscode.postMessage({ type: "go-add", label: document.getElementById("go-label").value, key: keyEl.value });
+      keyEl.value = "";
+    });
     // §84: the key input is cleared as soon as it is sent; the panel never
     // re-renders a secret (the server only ever holds the last four characters).
     const claudeApiSave = document.getElementById("claude-api-save");
@@ -1401,17 +1412,16 @@ async function applyMessage(message, deps) {
     return;
   }
   if (message.type === "forget") return deps.postControl("/control/forget", { id: message.id });
+  if (message.type === "go-forget") return deps.postControl("/control/go-forget", { id: message.id });
   if (message.type === "go-key" || message.type === "go-add") {
-    if (!message.key) return;
-    await deps.postControl(message.type === "go-add" ? "/control/go-add" : "/control/go-key", { label: message.label, key: message.key });
-    // Owner plan 2026-10-26, "The extension is the control for the whole
-    // product": adding an OpenCode key from the panel still calls the same
-    // restart, and removing it was explicitly refused. This is the owner's
-    // click, not an agent shell: the panel may replace the slot. A live agent
-    // still may not (bridge/self-gate.mjs), so the reply it is writing is safe
-    // from itself, not from the owner.
-    if (deps.restartSlot) return deps.restartSlot();
-    return undefined;
+    if (!message.key) throw new Error("Paste the OpenCode key first.");
+    // No restart. The provider host turns a saved key into a DeepSeek row by
+    // itself (go-accounts changed() -> go-model-rows syncGoRows), and restarting
+    // it is what made the page lose its own server mid-click: the panel went to
+    // "Flash controls are not running" and the new row never painted (owner,
+    // 2026-12-14: "it just swallows that information"). The add is complete
+    // when /control lists the row, which the caller checks.
+    return deps.postControl(message.type === "go-add" ? "/control/go-add" : "/control/go-key", { label: message.label, key: message.key });
   }
   // §84: a Claude API key is read from disk by the transport on the next
   // request, so adding one needs no slot restart (unlike a Go key, whose

@@ -1079,6 +1079,7 @@ function activate(context) {
       case "routing": return "Saved.";
       case "rank": return "Backup order saved.";
       case "forget": return "Account removed from Flash.";
+      case "go-forget": return `Removed ${labelOf("go", message.id)} from Flash.`;
       case "claude-api-add": return "API key saved.";
       case "go-add": case "go-key": return "OpenCode key saved.";
       case "claude-models-refresh": return "Model list refreshed.";
@@ -1176,12 +1177,32 @@ function activate(context) {
             if (restarted !== 0) vscode.window.showWarningMessage("The key was saved. The running chat did not restart.");
           },
         });
+        // An add is done when the list says so, not when the POST returned:
+        // the page names the new row, or says plainly that it is missing.
+        if (message?.type === "go-add" || message?.type === "go-key") {
+          const before = new Set((lastGoodControl?.go || []).map((row) => row.id));
+          const fresh = await getControl(globalThis.fetch, "/control?fresh=1");
+          cacheControl(fresh);
+          const added = (fresh?.go || []).find((row) => !before.has(row.id));
+          if (!added) throw new Error("the key was sent but no new OpenCode row is listed. Is this key already saved?");
+          setNotice({ kind: "ok", text: `Added ${added.label} (\u00b7\u00b7\u00b7${added.tail}). DeepSeek can use it now.` });
+          await refresh();
+          return;
+        }
         setNotice({ kind: "ok", text: doneText(message) });
       } catch (error_) {
         const text = error_ instanceof Error ? error_.message : String(error_);
         // §89: the reason stays in the page (20 s) as well as the toast
         setNotice({ kind: "warn", text: `That did not work: ${text}` });
-        vscode.window.showWarningMessage(text);
+        // A dead control server is the one failure the owner can act on from
+        // here: offer the fix instead of a bare "not running" toast.
+        if (/not running|did not answer/i.test(text)) {
+          vscode.window.showWarningMessage(`${text} Your change was not saved.`, "Start Flash").then((pick) => {
+            if (pick === "Start Flash") switchFlash(true, item, refresh).catch(() => {});
+          });
+        } else {
+          vscode.window.showWarningMessage(text);
+        }
       }
       await refresh();
     });

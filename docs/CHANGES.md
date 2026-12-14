@@ -1,5 +1,45 @@
 # Changes
 
+## 2026-12-14 - 243: Flash controls: adding a key shows it, OpenCode rows can be removed
+
+**Owner.** On a laptop install with four OpenCode accounts: "i keep clicking add
+account and then it just swallows that information and it disappears like as if
+it accepted the input but it's not being shown in the flash controls ... no
+feedback", "i want to delete accounts ... i don't see an option to do that", and
+the notification "Flash controls are not running. The engine may have stopped."
+
+**Causes, from the code.**
+- Add key restarted the provider host after saving (`applyMessage` called
+  `restartSlot`). The host IS the control server the panel reads (:8771), so the
+  page's own refresh hit a dead port: "Flash controls are not running", and the
+  new row never painted. The restart was a leftover from the slot era, when a
+  worker read a shared login file; the host now derives the DeepSeek row from the
+  saved key itself (`go-accounts` changed() -> `syncGoRows`) and nothing reads a
+  cached key.
+- The Add button gave no sign of work and left the key in the input; an empty
+  key was silently dropped.
+- `accountBlock` drew Remove only for Claude rows (`kind === "claude"`), though
+  `/control/go-forget` existed.
+
+**Change.** No restart on add. The extension re-reads `/control` after an add
+and says "Added <name> (···tail). DeepSeek can use it now.", or names the
+failure ("no new OpenCode row is listed. Is this key already saved?"). The button
+reads "Adding…", the key leaves the input at once, an empty key is refused in the
+page. OpenCode rows get the same two-click Remove (`go-forget`). A "not running"
+failure toast says the change was not saved and offers "Start Flash".
+
+**Proof.** `_proof_s89_controls` C9 (OpenCode Remove, two clicks, go-forget) and
+C10 (Adding…, key cleared, empty key not sent) fail on the old code and pass now
+(10/10). End to end on a sandbox through `control.js` against the real control
+server: 4 rows -> add -> 5 rows ("OpenCode 5 ···ZZZZ") -> remove -> 4. Offline
+proofs touched: s89, s74 control security, new machine, goal judge (5/5) pass;
+undefined names 0; reload preflight 0. `_proof_flash_switch_host` (not offline)
+was already failing on HEAD at line 346, before this change; its add-key block is
+updated to the no-restart rule.
+
+**Reaches the laptop** with the next release; the extension loads it on a Cursor
+window reload.
+
 ## 2026-12-14 - 242: a fresh install no longer flashes a blank PowerShell window every minute
 
 **Owner.** Flash installed from GitHub on a laptop: "this constant terminal that

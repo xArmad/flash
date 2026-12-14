@@ -1,5 +1,37 @@
 # Changes
 
+## 2026-12-14 - 240: a cut through an emoji no longer locks a chat out
+
+**Owner.** "This chat keeps failing, fix what's making it stuck" (Cursor:
+"The server failed 4 times", request 06b7fab5).
+
+**What was true.** `claude-wire.log`: from 16:11:14Z every request of the
+~600k-token chat got 400 `The request body is not valid JSON: lone leading
+surrogate in hex escape at line 1 column 1044998`, 30 in a row, the same
+column every time. The previous request (16:11:07) was 1.98M chars; the
+failing ones were 1.37M, so stale-elide had just jumped (it fires near 600k
+tokens) and cut old tool output by UTF-16 index (head 500 / tail 250). A cut
+through an emoji leaves half a surrogate pair; `JSON.stringify` writes it as
+`\ud83d`, which Anthropic refuses. The cut depends only on the history, so
+every retry and every new message sent identical bytes: stuck for good.
+body-fit, tool-result caps and prompt trims cut strings the same way.
+
+**What changed.** `bridge/wire-json.mjs` `stringifyWireBody`: every string with
+a lone surrogate becomes `toWellFormed()` (U+FFFD) at serialization. All three
+places `claude-desktop.mjs` serializes the outgoing body use it, so every
+truncator, present or future, is covered at one point. Valid text is left
+unchanged byte for byte, so the prompt cache is unaffected.
+
+**Proof.** `_proof_wire_lone_surrogate.mjs`: a stale-elide cut and a body-fit
+cut through an emoji; plain stringify emits the lone escape (3 FAIL on the old
+serializer), with the fix there are none, and a valid body is byte-identical
+(7/7). Offline suite 135/136; the one failure, `_proof_api_body_depth`, also
+times out with `claude-desktop.mjs` reverted to HEAD (60 s, both runs), so it
+was already failing. `_proof_s63` C2 updated to the new serializer call.
+
+Hop map: 1 (Cursor resends) Closed: the same history now serializes valid.
+2-7 Left: serialization only, no turn, account or switch logic touched.
+
 ## 2026-12-14 - 239: model names follow the provider within the hour, for Claude too
 
 **Owner.** "if the update does happen, i expect deepseek v4.1 flash 1017 turn

@@ -34,6 +34,7 @@ import { unprotectTextAsync } from "./claude-secret.mjs";
 import { AUTH_PATH as DEFAULT_OAUTH_AUTH, CLAUDE_COOKIE_DB, LOCAL_STATE_PATH, isStoredOAuthUsable, importFreshClaudeOAuth } from "./claude-oauth-cache.mjs";
 import { readRequestBody } from "./body-read.mjs";
 import { fitBodyToLimit } from "./body-fit.mjs";
+import { stringifyWireBody } from "./wire-json.mjs";
 import { sizeCensus } from "./size-census.mjs";
 import { offloadImages, usesFiles, isFileRefusal, FILES_BETA } from "./image-offload.mjs";
 import { offloadCache, makeUploader } from "./image-offload-store.mjs";
@@ -2134,7 +2135,7 @@ export async function openApiCompletion(anthropicBody, sessionId = "", auth = nu
   } catch (error) {
     process.stderr.write(`claude-desktop body-fit skipped: ${String(error?.message || error).slice(0, 160)}\n`);
   }
-  let serializedBody = JSON.stringify(body);
+  let serializedBody = stringifyWireBody(body);
   let response;
   let lastDetail = "";
   for (let attempt = 0; attempt <= MAX_API_RETRIES + 1; attempt += 1) {
@@ -2191,7 +2192,7 @@ export async function openApiCompletion(anthropicBody, sessionId = "", auth = nu
       body.messages = preElideMessages;
       preElideMessages = null;
       elideStats = null;
-      serializedBody = JSON.stringify(body);
+      serializedBody = stringifyWireBody(body);
       process.stderr.write(`claude-desktop §63 elide disabled after thinking-binding 400: ${lastDetail.replace(/\s+/g, " ").slice(0, 600)}\n`);
       continue;
     }
@@ -2208,7 +2209,7 @@ export async function openApiCompletion(anthropicBody, sessionId = "", auth = nu
         const refit = fitBodyToLimit(body);
         if (refit.changed) body.messages = refit.body.messages;
       } catch {}
-      serializedBody = JSON.stringify(body);
+      serializedBody = stringifyWireBody(body);
       process.stderr.write(`claude-desktop image-offload file refused; resending inline: ${lastDetail.replace(/\s+/g, " ").slice(0, 300)}\n`);
       continue;
     }

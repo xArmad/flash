@@ -94,7 +94,7 @@ const src = readFileSync(path.join(here, "claude-desktop.mjs"), "utf8");
 check("C1 claude-desktop imports elideStale", /import \{ elideStale, shouldElideForWindow \} from "\.\/stale-elide\.mjs"/.test(src));
 const iDedupe = src.indexOf("dedupeContext(body.messages)");
 const iElide = src.indexOf("elideStale(body.messages)");
-const iSerialize = src.indexOf("let serializedBody = JSON.stringify(body)");
+const iSerialize = src.indexOf("let serializedBody = stringifyWireBody(body)");
 check("C2 elision runs on the built body (after the transport's dedupe) and before serialization",
   iDedupe > 0 && iElide > iDedupe && iSerialize > iElide);
 check("C3 elision stats logged on the wire row", /markerInfo\.staleElide\s*=/.test(src));

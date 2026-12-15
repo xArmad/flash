@@ -1,5 +1,27 @@
 # Changes
 
+## 2026-12-15 - 249: an empty Claude ending is recorded with what Claude was answering
+
+**Owner.** "Why do chats keep prematurely ending?" (chat `c0be5b52`, ended twice).
+
+**Measured.** Every run in that chat ended with HTTP 200 and Claude's own `end_turn`, no
+error, no cancel, and neither restart today overlapped a turn. The two calls before the
+last stop (15:40:16 and 15:40:34Z): 2 output tokens, then 1,095 thinking tokens with no
+text and no tool call. In 4 days 34 Claude turns ended that way, all in three chats above
+700K context. Anthropic's stop-reasons page documents this exact response (2-3 tokens,
+`end_turn`) and ties it to the history's shape, chiefly text after tool results. A
+captured engine body showed no text after any of its 100 tool results, and the engine
+stores no body for Claude calls, so the request behind these stops could not be read.
+An earlier reply here blamed context size and offered a compaction change; that was a
+correlation, not a cause, and was withdrawn.
+
+**Change.** When Claude ends a turn with `end_turn` and no text or tool_use block, the
+transport writes one line to `bridge/claude-empty-endings.log` (gitignored): session,
+request id, output tokens, and the last four messages' block types with 300-char heads.
+
+**Proof.** `_proof_s249_empty_endings` 4/4 (red on the parent: the functions do not
+exist); `_proof_s74d_logic` 11/11; `_proof_e2_claude_skills` 8/8; names 0; preflight 0.
+
 ## 2026-12-15 - 248: the always-apply skills rule is removed
 
 **Owner.** "can u remove the always read skills rule from flash, i don't want it anymore".

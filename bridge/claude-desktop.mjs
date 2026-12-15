@@ -113,6 +113,42 @@ const CODE_PREFIX = "You are Claude Code, Anthropic's official CLI for Claude.";
  * arguments called in three shapes, where a swap was invisible). Exported for
  * the behaviour proof that reads the rows back (_proof_s74d_wire_row.mjs).
  */
+/**
+ * Claude ended a turn with no text and no tool call (2-3 output tokens, or
+ * thinking only). Anthropic documents this as the model following the shape
+ * of the history it was sent, e.g. text after tool results; the request's last
+ * messages are what tell. One line per occurrence in claude-empty-endings.log
+ * (gitignored), block types and short text heads only. Never throws.
+ */
+const EMPTY_ENDINGS_LOG = process.env.FLASH_EMPTY_ENDINGS_LOG || join(import.meta.dirname, "claude-empty-endings.log");
+export function describeTail(messages) {
+  return (Array.isArray(messages) ? messages : []).map((m) => {
+    const content = typeof m?.content === "string" ? [{ type: "text", text: m.content }] : Array.isArray(m?.content) ? m.content : [];
+    return {
+      role: m?.role,
+      blocks: content.map((b) => {
+        if (b?.type === "text") return { type: "text", chars: String(b.text || "").length, head: String(b.text || "").slice(0, 300) };
+        if (b?.type === "tool_use") return { type: "tool_use", name: b.name };
+        if (b?.type === "tool_result") {
+          const text = typeof b.content === "string" ? b.content : Array.isArray(b.content) ? b.content.map((x) => x?.text || `[${x?.type}]`).join(" ") : "";
+          return { type: "tool_result", is_error: Boolean(b.is_error), chars: text.length, head: text.slice(0, 300) };
+        }
+        return { type: b?.type };
+      }),
+    };
+  });
+}
+export function noteEmptyEnding({ session, model, usage, requestId, tail } = {}) {
+  try {
+    const row = {
+      at: new Date().toISOString(), session: String(session || "").slice(0, 64), model, requestId,
+      outputTokens: Number(usage?.output_tokens) || 0, blocks: String(usage?.blocks || ""),
+      tail: describeTail(tail),
+    };
+    appendFileSync(EMPTY_ENDINGS_LOG, `${JSON.stringify(row)}\n`);
+  } catch { /* logging must never change a turn */ }
+}
+
 export function noteWire({ model, effort, status, promptChars, transport, usage, requestId, systemChars, toolsChars, markerInfo, session, durationMs, error, bodyBytes } = {}) {
   const row = { at: new Date().toISOString(), model, effort: effort || null, status };
   if (promptChars) row.promptChars = promptChars;
@@ -2297,6 +2333,9 @@ export async function openApiCompletion(anthropicBody, sessionId = "", auth = nu
   if (!apiKey) void import("./claude-accounts.mjs").then((mod) => mod.warmDesktopUsage?.()).catch(() => {});
   return {
     response,
+    // The last messages this request carried, kept only so an empty answer can
+    // be explained (noteEmptyEnding). A shallow slice: no copy of the body.
+    tailMessages: Array.isArray(body.messages) ? body.messages.slice(-4) : [],
     promptTokens: promptTokenEstimate(JSON.stringify(body.messages || [])),
     // §82: the serialized size this request went out with; message_start's
     // usage (input + cache read + cache write = the real context) teaches the
@@ -2686,6 +2725,12 @@ export function startClaudeTransport(port = 8771, { background = !SANDBOXED } = 
                 promptChars: opened?.promptChars, systemChars: opened?.systemChars,
                 toolsChars: opened?.toolsChars, markerInfo: opened?.markerInfo,
               });
+              // A turn Claude ended with no text and no tool call shows up in
+              // Cursor as the chat stopping. Record what it was answering, so
+              // the cause is read from the request, not guessed.
+              if (turnUsage.stop_reason === "end_turn" && !/text|tool_use/.test(String(turnUsage.blocks || ""))) {
+                noteEmptyEnding({ session: affinityValue, model: turnModel, usage: turnUsage, requestId: turnRequestId, tail: opened?.tailMessages });
+              }
               // §86: a Console key is pay-as-you-go: price this response with
               // the family rates and record it on the row, with the per-minute
               // room Anthropic reported. Fire-and-forget; never blocks the stream.

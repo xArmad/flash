@@ -308,6 +308,28 @@ export function startProviderHost({
     void syncClaude();
     const claudeTimer = setInterval(() => { void syncClaude(); }, CLAUDE_MODELS_REFRESH_MS);
     if (typeof claudeTimer.unref === "function") claudeTimer.unref();
+    // The Oathbreaker abliterated DeepSeek row (oathbreaker-rows.mjs) follows
+    // its provider's /v1/models the same way: name, window and output limit,
+    // with the key already stored on the row. No row, no network call.
+    const syncOathbreaker = async () => {
+      try {
+        const { syncOathbreakerRow } = await import("./oathbreaker-rows.mjs");
+        const result = await syncOathbreakerRow({ log: logLine });
+        if (result.action === "added" || result.action === "updated" || result.action === "hidden") void syncClaude();
+      } catch (error) {
+        logLine(`oathbreaker row sync failed: ${String(error?.message || error)}`);
+      }
+      // The Gemini rows' levels follow the transport's measured table.
+      try {
+        const { syncGeminiLevels } = await import("./gemini-levels.mjs");
+        await syncGeminiLevels({ log: logLine });
+      } catch (error) {
+        logLine(`gemini levels sync failed: ${String(error?.message || error)}`);
+      }
+    };
+    void syncOathbreaker();
+    const obTimer = setInterval(() => { void syncOathbreaker(); }, 15 * 60_000);
+    if (typeof obTimer.unref === "function") obTimer.unref();
   }
 
   // 2026-11-18: the host watched nothing. The supervisor adopts a detached

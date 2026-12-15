@@ -123,7 +123,7 @@ pub fn task_variant(model: &str, effort: &str, configured: Option<&TaskModel>) -
         return model.variant(effort);
     }
     let bare = split_task_variant(model).0;
-    format!("{bare}[context=1m,reasoning={effort}]")
+    format!("{bare}[reasoning={effort}]")
 }
 
 /// Split the model string the Task card shows into the row key and effort.
@@ -247,6 +247,11 @@ mod tests {
             anthropic_max_tokens: None,
             anthropic_thinking_effort: Some("xhigh".into()),
             thinking_budget_tokens: None,
+            reasoning_levels_json: if matches!(model_type, ModelType::Anthropic) {
+                crate::model::published::claude()
+            } else {
+                crate::model::published::opencode_flash()
+            },
             created_at_ms: 0,
             updated_at_ms: 0,
         }
@@ -306,15 +311,23 @@ mod tests {
         // catalogue's variant legacy slugs. SubQ's one context is its real
         // 4,194,304-token window, so a -1m- slug matches no variant and Cursor
         // falls back to printing the raw hash.
-        let subq = TaskModel::from_config(&model(
+        let subq = TaskModel::from_config(&subq_row()).unwrap();
+        assert_eq!(subq.variant("high"), "50c3a7ec6f19bdaa-4194304-high");
+        assert_eq!(subq.variant("max"), "50c3a7ec6f19bdaa-4194304-max");
+    }
+
+    /// SubQ exactly as OpenCode's card publishes it: a 4,194,304-token window
+    /// and low|high|max with high as its default.
+    fn subq_row() -> ModelConfig {
+        let mut row = model(
             "50c3a7ec6f19bdaa",
             "subq-savant-1.4-free",
             "SubQ Savant 1.4 Free",
             ModelType::OpenAi,
-        ))
-        .unwrap();
-        assert_eq!(subq.variant("high"), "50c3a7ec6f19bdaa-4194304-high");
-        assert_eq!(subq.variant("max"), "50c3a7ec6f19bdaa-4194304-max");
+        );
+        row.context_window_tokens = Some(4_194_304);
+        row.reasoning_levels_json = Some(r#"{"levels":["low","high","max"],"default":"high"}"#.into());
+        row
     }
 
     #[test]
@@ -322,13 +335,7 @@ mod tests {
         // The same capability source as the picker: SubQ Savant 1.4 reasons at
         // low|high|max only. It cannot turn thinking off, so the menu must not
         // publish an -off- slug and must start at its card default, high.
-        let subq = TaskModel::from_config(&model(
-            "50c3a7ec6f19bdaa",
-            "subq-savant-1.4-free",
-            "SubQ Savant 1.4 Free",
-            ModelType::OpenAi,
-        ))
-        .unwrap();
+        let subq = TaskModel::from_config(&subq_row()).unwrap();
         assert_eq!(subq.efforts, ["low", "high", "max"]);
         assert_eq!(subq.default_effort, "high");
         let text = menu(&[subq]);

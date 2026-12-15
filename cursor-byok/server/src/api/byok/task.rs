@@ -223,6 +223,11 @@ mod tests {
             anthropic_max_tokens: None,
             anthropic_thinking_effort: Some("xhigh".into()),
             thinking_budget_tokens: None,
+            reasoning_levels_json: if matches!(kind, ModelType::Anthropic) {
+                crate::model::published::claude()
+            } else {
+                crate::model::published::opencode_flash()
+            },
             created_at_ms: 0,
             updated_at_ms: 0,
         })

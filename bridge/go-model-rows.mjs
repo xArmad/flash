@@ -33,7 +33,7 @@ import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { GO_BASE_URL, GO_ENDPOINT, goCatalog, goLabel, nameFromId } from "./go-catalog.mjs";
+import { GO_BASE_URL, GO_ENDPOINT, ZEN_BASE_URL, goCatalog, goLabel, goLevels, nameFromId } from "./go-catalog.mjs";
 
 export { GO_BASE_URL, GO_ENDPOINT };
 export const GO_MODEL_ID = "deepseek-v4.1-flash";
@@ -81,10 +81,11 @@ export const GO_MODELS = [
  * What a paid Go row reserves for output. Not the catalogue's published limit:
  * the engine's history budget is `window - window/10 - output`, so storing
  * 384,000 against a 1M window would take 318K tokens of history away. The live
- * primary row has always reserved 65,536 and that is what this keeps.
+ * primary row has always reserved 65,536 and that is what this keeps. This is
+ * a reservation the engine makes, not a claim about the model, and it is
+ * never shown as the model's limit.
  */
 const GO_MAX_OUT = 65_536;
-const GO_CONTEXT = 1_000_000;
 
 /**
  * The one place a row's tooltip is worded. It takes the catalogue's own name
@@ -102,10 +103,10 @@ export function goTooltip(label, entry = null) {
 
 /**
  * Free OpenCode models this bridge keeps in the picker beside DeepSeek. The
- * display name is no longer typed here: it is looked up in the provider's
- * catalogue at reconcile time, so a provider rename lands in the picker. What
- * stays in the table is what the catalogue cannot express: the effort levels
- * its card publishes, that it cannot disable thinking, and the row order.
+ * name, window and reasoning levels all come from the provider's catalogue at
+ * reconcile time; nothing about the model is typed here. What stays is only
+ * what the catalogue cannot express: the picker order, and that the row sends
+ * no output cap.
  *
  * `outputTokens: null` means the row sends no output cap, which is the only
  * way to offer a model whose published output limit equals its input window:
@@ -117,9 +118,7 @@ export function goTooltip(label, entry = null) {
  *
  * The row is keyed to one account and matched by (model_id, key), never by a
  * recomputed hash: an existing row for the same model and key is reused
- * whatever its hash, and one key gets one row. `efforts`, `defaultEffort`,
- * `temperature` and both token limits are what the engine's `tuning.rs` pins
- * for this model; a proof keeps the two copies equal.
+ * whatever its hash, and one key gets one row.
  */
 export const FREE_ROWS = [
   {
@@ -127,12 +126,8 @@ export const FREE_ROWS = [
     // The catalogue's own name for the id; the tooltip is completed from it.
     display: nameFromId("subq-savant-1.4-free"),
     tooltipSuffix:
-      "4.2M in / 4.2M out · Low/High/Max (default High) · no Off · images + PDF · free for a limited time, own daily request limit; requests are retained for misuse review",
-    contextTokens: 4_194_304,
+      "no Off · images + PDF · free for a limited time, own daily request limit; requests are retained for misuse review",
     outputTokens: null,
-    efforts: ["low", "high", "max"],
-    defaultEffort: "high",
-    temperature: false,
     order: 16,
   },
 ];
@@ -195,7 +190,7 @@ export function isBridgeModelId(id, models = GO_MODELS) {
  * shows one entry per model no matter how many accounts are added later. No
  * "(Go N)" suffix exists any more: there is nothing to disambiguate.
  */
-export function desiredGoRows(keys, { catalog = null, models = GO_MODELS } = {}) {
+export function desiredGoRows(keys, { catalog = null, zen = null, models = GO_MODELS } = {}) {
   const live = (keys || []).filter((k) => k && k.enabled !== false && !k.signedOut && String(k.key || "").length >= 8);
   const rows = [];
   const ordered = [...models].sort((a, b) => a.tier - b.tier);
@@ -216,8 +211,11 @@ export function desiredGoRows(keys, { catalog = null, models = GO_MODELS } = {})
         hidden: !visible,
         group: model.tier === 0 ? GO_GROUP : `${GO_GROUP} · ${label}`,
         tooltip: goTooltip(label, entry),
-        context: GO_CONTEXT,
+        // The catalogue's published window; null when it has none (the engine
+        // then claims none). Never a typed size.
+        context: Number(entry?.context) || null,
         output: GO_MAX_OUT,
+        levels: goLevels(model.id, catalog, zen),
         order: visible ? model.tier : 1000 + model.tier + index,
       });
     });
@@ -235,14 +233,17 @@ export function desiredGoRows(keys, { catalog = null, models = GO_MODELS } = {})
  * here too; a `-free` id is its own catalogue entry, and a name derived from
  * the id is the fallback.
  */
-export function freeRowsForKeys(keys, { catalog = null } = {}) {
+export function freeRowsForKeys(keys, { catalog = null, zen = null } = {}) {
   const live = (keys || []).filter((k) => k && k.enabled !== false && !k.signedOut && String(k.key || "").length >= 8);
   if (!live.length) return [];
   return FREE_ROWS.map((row) => {
     const display = goLabel(row.modelId, catalog);
+    const entry = catalog?.models?.get?.(row.modelId) || null;
     return {
       ...row,
       display,
+      contextTokens: Number(entry?.context) || null,
+      levels: goLevels(row.modelId, catalog, zen),
       tooltip: `${display} on OpenCode Go · ${row.tooltipSuffix}`,
       key: live[0].key,
       accountId: live[0].id,
@@ -263,10 +264,10 @@ export function freeRowsForKeys(keys, { catalog = null } = {}) {
  *
  * Returns {added, shown, hidden, renamed, kept}.
  */
-export function reconcileGoRows(db, keys, { now = Date.now(), catalog = null, models = GO_MODELS } = {}) {
-  const want = desiredGoRows(keys, { catalog, models });
+export function reconcileGoRows(db, keys, { now = Date.now(), catalog = null, zen = null, models = GO_MODELS } = {}) {
+  const want = desiredGoRows(keys, { catalog, zen, models });
   const existing = db
-    .prepare("select model_hash, model_id, api_key, hidden, sort_order, display_name, tooltip_data, context_window_tokens, max_completion_tokens, group_name from model_configs where base_url like '%opencode.ai%' order by hidden, sort_order")
+    .prepare("select model_hash, model_id, api_key, hidden, sort_order, display_name, tooltip_data, context_window_tokens, max_completion_tokens, group_name, reasoning_levels_json from model_configs where base_url like '%opencode.ai%' order by hidden, sort_order")
     .all();
   // A key can have two rows for one model: the live store holds a hidden twin
   // left by an earlier naming scheme. `order by hidden` puts visible rows first
@@ -293,13 +294,13 @@ export function reconcileGoRows(db, keys, { now = Date.now(), catalog = null, mo
     model_id, reasoning_effort, openai_endpoint, openai_extra_params_enabled, openai_extra_params_json,
     custom_headers_enabled, custom_headers_json, anthropic_extra_params_enabled, anthropic_extra_params_json,
     context_window_tokens, max_completion_tokens, anthropic_max_tokens, anthropic_thinking_effort,
-    thinking_budget_tokens, created_at_ms, updated_at_ms, group_name, hidden
-  ) values (?, ?, ?, 'openai', ?, 0, ?, ?, ?, null, ?, 0, '{}', 0, '{}', 0, '{}', ?, ?, null, null, null, ?, ?, ?, ?)`);
+    thinking_budget_tokens, created_at_ms, updated_at_ms, group_name, hidden, reasoning_levels_json
+  ) values (?, ?, ?, 'openai', ?, 0, ?, ?, ?, null, ?, 0, '{}', 0, '{}', 0, '{}', ?, ?, null, null, null, ?, ?, ?, ?, ?)`);
   // Sets visibility, order and the catalogue fields in one statement, so a
   // row that becomes a failover carrier (or the first account's visible row)
   // transitions without ever being deleted or given a new hash.
   const settle = db.prepare(`update model_configs set hidden = ?, sort_order = ?, display_name = ?, tooltip_data = ?,
-    context_window_tokens = ?, max_completion_tokens = ?, group_name = ?, updated_at_ms = ? where model_hash = ?`);
+    context_window_tokens = ?, max_completion_tokens = ?, group_name = ?, reasoning_levels_json = ?, updated_at_ms = ? where model_hash = ?`);
   const hide = db.prepare("update model_configs set hidden = 1, updated_at_ms = ? where model_hash = ?");
   // A retired row keeps its hash and fields but loses its key, so the engine
   // never spends a fallback slot on an account that can no longer answer.
@@ -326,7 +327,7 @@ export function reconcileGoRows(db, keys, { now = Date.now(), catalog = null, mo
     }
     const wantHidden = row.hidden === true;
     if (!have) {
-      insert.run(row.hash, row.order, row.displayName, GO_BASE_URL, row.key, row.tooltip, row.modelId, GO_ENDPOINT, row.context, row.output, now, now, row.group, wantHidden ? 1 : 0);
+      insert.run(row.hash, row.order, row.displayName, GO_BASE_URL, row.key, row.tooltip, row.modelId, GO_ENDPOINT, row.context, row.output, now, now, row.group, wantHidden ? 1 : 0, row.levels);
       out.added.push(row.hash);
       kept.add(row.hash);
       continue;
@@ -335,21 +336,22 @@ export function reconcileGoRows(db, keys, { now = Date.now(), catalog = null, mo
     const stale = mayRename && (
       have.display_name !== row.displayName
       || have.tooltip_data !== row.tooltip
-      || Number(have.context_window_tokens) !== row.context
+      || (have.context_window_tokens ?? null) !== row.context
       || Number(have.max_completion_tokens) !== row.output
       || have.group_name !== row.group
       || have.sort_order !== row.order
       || Boolean(have.hidden) !== wantHidden
+      || (have.reasoning_levels_json ?? null) !== row.levels
     );
     if (stale) {
-      settle.run(wantHidden ? 1 : 0, row.order, row.displayName, row.tooltip, row.context, row.output, row.group, now, have.model_hash);
+      settle.run(wantHidden ? 1 : 0, row.order, row.displayName, row.tooltip, row.context, row.output, row.group, row.levels, now, have.model_hash);
       if (Boolean(have.hidden) !== wantHidden) (wantHidden ? out.hidden : out.shown).push(have.model_hash);
       if (have.display_name !== row.displayName) out.renamed.push(have.model_hash);
     } else {
       out.kept.push(have.model_hash);
     }
   }
-  for (const row of freeRowsForKeys(keys, { catalog })) {
+  for (const row of freeRowsForKeys(keys, { catalog, zen })) {
     const have = byModelKey.get(`${row.modelId}\0${row.key}`);
     if (have) {
       // Same rule as the paid rows: a free row's name is refreshed only from a
@@ -357,14 +359,15 @@ export function reconcileGoRows(db, keys, { now = Date.now(), catalog = null, mo
       const stale = mayRename && (
         have.display_name !== row.display
         || have.tooltip_data !== row.tooltip
-        || Number(have.context_window_tokens) !== row.contextTokens
-        || Number(have.max_completion_tokens) !== row.outputTokens
+        || (have.context_window_tokens ?? null) !== row.contextTokens
+        || (have.max_completion_tokens ?? null) !== row.outputTokens
         || have.group_name !== GO_GROUP
         || have.sort_order !== row.order
         || Boolean(have.hidden)
+        || (have.reasoning_levels_json ?? null) !== row.levels
       );
       if (stale) {
-        settle.run(0, row.order, row.display, row.tooltip, row.contextTokens, row.outputTokens, GO_GROUP, now, have.model_hash);
+        settle.run(0, row.order, row.display, row.tooltip, row.contextTokens, row.outputTokens, GO_GROUP, row.levels, now, have.model_hash);
         if (have.display_name !== row.display) out.renamed.push(have.model_hash);
         if (have.hidden) out.shown.push(have.model_hash);
       } else {
@@ -374,7 +377,7 @@ export function reconcileGoRows(db, keys, { now = Date.now(), catalog = null, mo
       continue;
     }
     const hash = freeRowHash(row.modelId, row.key, row.display);
-    insert.run(hash, row.order, row.display, GO_BASE_URL, row.key, row.tooltip, row.modelId, GO_ENDPOINT, row.contextTokens, row.outputTokens, now, now, GO_GROUP, 0);
+    insert.run(hash, row.order, row.display, GO_BASE_URL, row.key, row.tooltip, row.modelId, GO_ENDPOINT, row.contextTokens, row.outputTokens, now, now, GO_GROUP, 0, row.levels);
     kept.add(hash);
     out.added.push(hash);
   }
@@ -403,19 +406,23 @@ export function reconcileGoRows(db, keys, { now = Date.now(), catalog = null, mo
  * the name it has, and a name derived from the id is used only for a row that
  * does not exist yet.
  */
-export async function syncGoRows(keys, { dbPath = ENGINE_DB, log = () => {}, catalog: injected = null, models = GO_MODELS } = {}) {
+export async function syncGoRows(keys, { dbPath = ENGINE_DB, log = () => {}, catalog: injected = null, zen: injectedZen = null, models = GO_MODELS } = {}) {
   if (!existsSync(dbPath)) return { ok: false, reason: "engine store not created yet", dbPath };
   let catalog = injected;
+  let zen = injectedZen;
+  const key = (keys || []).find((k) => k && k.enabled !== false && !k.signedOut && String(k.key || "").length >= 8)?.key || "";
   if (!catalog) {
-    const key = (keys || []).find((k) => k && k.enabled !== false && !k.signedOut && String(k.key || "").length >= 8)?.key || "";
     catalog = await goCatalog({ key });
-    if (!catalog.ok && catalog.why) log(`go catalogue: ${catalog.why} (names derived from model ids where needed)`);
+    if (!catalog.ok && catalog.why) log(`go catalogue: ${catalog.why} (rows keep what they have)`);
   }
+  // OpenCode's main catalogue says whether a model's thinking can be turned
+  // off, which the Go catalogue omits.
+  if (!zen && key) zen = await goCatalog({ base: ZEN_BASE_URL, key });
   const { DatabaseSync } = await import("node:sqlite");
   const db = new DatabaseSync(dbPath);
   try {
     db.exec("PRAGMA busy_timeout = 5000");
-    const result = reconcileGoRows(db, keys, { catalog, models });
+    const result = reconcileGoRows(db, keys, { catalog, zen, models });
     if (result.added.length || result.shown.length || result.hidden.length || result.renamed.length) {
       log(`go rows: +${result.added.length} renamed ${result.renamed.length} shown ${result.shown.length} hidden ${result.hidden.length} kept ${result.kept.length}`);
     }

@@ -80,8 +80,32 @@ export function pickerLabel(displayName, id) {
 }
 
 /**
- * Anthropic's list for a credential. `auth` is {apiKey} or {oauth}. Returns
- * {ok, models:[{id, displayName, createdAt}], status, error}. A GET, free.
+ * The effort levels Anthropic publishes for one model, in its own order:
+ * `capabilities.effort.<level>.supported`. Read 2026-12-15: Sonnet 4.6 and
+ * Opus 4.6 have no xhigh, Opus 4.5 has neither xhigh nor max, and Haiku 4.5
+ * has no effort at all (`effort.supported: false`). Unknown shape → null,
+ * which the engine shows as no Effort menu rather than a guessed one.
+ */
+export const ANTHROPIC_EFFORT_ORDER = ["low", "medium", "high", "xhigh", "max"];
+export function claudeLevels(capabilities) {
+  const effort = capabilities?.effort;
+  if (!effort || effort.supported !== true) return null;
+  const levels = ANTHROPIC_EFFORT_ORDER.filter((level) => effort[level]?.supported === true);
+  return levels.length ? levels : null;
+}
+
+/** The engine's stored form (tuning.rs `published_levels`). */
+export function levelsJson(levels, defaultLevel = null) {
+  if (!Array.isArray(levels) || !levels.length) return null;
+  const doc = { levels };
+  if (defaultLevel && levels.includes(defaultLevel)) doc.default = defaultLevel;
+  return JSON.stringify(doc);
+}
+
+/**
+ * Anthropic's /v1/models answers id, display_name, created_at, and the
+ * model's own max_input_tokens, max_tokens and capabilities. FAMILY_FACTS
+ * below now carries only what the list does not: price and thinking shape.
  */
 export async function fetchClaudeModels(auth, { fetchImpl = fetch, timeoutMs = 15_000 } = {}) {
   const headers = { "anthropic-version": "2023-06-01", accept: "application/json" };
@@ -94,7 +118,16 @@ export async function fetchClaudeModels(auth, { fetchImpl = fetch, timeoutMs = 1
     if (!res.ok) return { ok: false, models: [], status: res.status, error: String(body?.error?.message || res.status) };
     const models = (Array.isArray(body?.data) ? body.data : [])
       .filter((m) => typeof m?.id === "string" && m.id.startsWith("claude-"))
-      .map((m) => ({ id: m.id, displayName: String(m.display_name || ""), createdAt: String(m.created_at || "") }));
+      .map((m) => ({
+        id: m.id,
+        displayName: String(m.display_name || ""),
+        createdAt: String(m.created_at || ""),
+        // The model's own published facts. The window and output limit are
+        // the provider's numbers, never a family guess.
+        contextWindow: Number(m.max_input_tokens) || null,
+        maxTokens: Number(m.max_tokens) || null,
+        levels: claudeLevels(m.capabilities),
+      }));
     return { ok: true, models, status: res.status, error: "" };
   } catch (error) {
     return { ok: false, models: [], status: 0, error: String(error?.message || error) };
@@ -121,6 +154,24 @@ export function sortForPicker(models) {
 
 // ----- the three copies -----------------------------------------------------
 
+/**
+ * A row's window, output limit and levels, from Anthropic's own answer only.
+ * `effort` is the level a row sends when the picker names none: Anthropic's
+ * `medium` when the model publishes it, else its first published level, else
+ * null (Haiku 4.5 publishes no effort, so none is sent). A model the list
+ * gives no window for gets none (the engine then claims none).
+ */
+export function publishedFacts(m) {
+  const levels = Array.isArray(m?.levels) && m.levels.length ? m.levels : null;
+  const effort = levels ? (levels.includes("medium") ? "medium" : levels[0]) : null;
+  return {
+    contextWindow: Number(m?.contextWindow) || null,
+    maxTokens: Number(m?.maxTokens) || null,
+    effort,
+    levelsJson: levelsJson(levels, effort),
+  };
+}
+
 /** The byok server's model_hash, byte for byte (configuration.rs model_hash). */
 export function byokModelHash({ requestUrl, modelId, apiKey, displayName, endpoint, modelType = "openai" }) {
   // The server hashes an Anthropic URL that already includes /v1/messages and
@@ -142,7 +193,7 @@ export function syncByokRows(db, liveModels, { now = Date.now() } = {}) {
   // A new Claude row always points at the native engine. Cloning a transport
   // from an existing row let an old install create new models on a local
   // slot, where the bridge, not the native parent, ran the quality layer.
-  const existing = db.prepare("select model_id, hidden, sort_order, display_name, tooltip_data, context_window_tokens, max_completion_tokens, anthropic_max_tokens, anthropic_thinking_effort from model_configs where model_id like 'claude-%'").all();
+  const existing = db.prepare("select model_id, hidden, sort_order, display_name, tooltip_data, context_window_tokens, max_completion_tokens, anthropic_max_tokens, anthropic_thinking_effort, reasoning_levels_json from model_configs where model_id like 'claude-%'").all();
   const byId = new Map(existing.map((r) => [r.model_id, r]));
   const liveIds = new Set(liveModels.map((m) => m.id));
   const sorted = sortForPicker(liveModels);
@@ -151,11 +202,11 @@ export function syncByokRows(db, liveModels, { now = Date.now() } = {}) {
     model_id, reasoning_effort, openai_endpoint, openai_extra_params_enabled, openai_extra_params_json,
     custom_headers_enabled, custom_headers_json, anthropic_extra_params_enabled, anthropic_extra_params_json,
     context_window_tokens, max_completion_tokens, anthropic_max_tokens, anthropic_thinking_effort,
-    thinking_budget_tokens, created_at_ms, updated_at_ms, group_name, hidden
-  ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`);
+    thinking_budget_tokens, created_at_ms, updated_at_ms, group_name, hidden, reasoning_levels_json
+  ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`);
   const setOrder = db.prepare("update model_configs set sort_order = ?, hidden = 0, updated_at_ms = ? where model_id = ?");
   const hide = db.prepare("update model_configs set hidden = 1, updated_at_ms = ? where model_id = ?");
-  const repair = db.prepare("update model_configs set context_window_tokens = ?, max_completion_tokens = ?, anthropic_max_tokens = ?, anthropic_thinking_effort = ?, updated_at_ms = ? where model_id = ?");
+  const repair = db.prepare("update model_configs set context_window_tokens = ?, max_completion_tokens = ?, anthropic_max_tokens = ?, anthropic_thinking_effort = ?, reasoning_levels_json = ?, updated_at_ms = ? where model_id = ?");
   // Owner 2026-12-14: a provider rename must reach the picker. Anthropic's
   // display_name is the source; the row is renamed in place and keeps its
   // hash, so an open chat that names the row still resolves it.
@@ -165,7 +216,7 @@ export function syncByokRows(db, liveModels, { now = Date.now() } = {}) {
   for (const m of sorted) {
     const label = pickerLabel(m.displayName, m.id);
     const tooltip = `Claude via Flash. ${label}. Listed by Anthropic /v1/models.`;
-    const facts = factsFor(m.id);
+    const facts = publishedFacts(m);
     const row = byId.get(m.id);
     if (row) {
       if (m.displayName && (row.display_name !== label || row.tooltip_data !== tooltip)) {
@@ -175,8 +226,9 @@ export function syncByokRows(db, liveModels, { now = Date.now() } = {}) {
       if (row.context_window_tokens !== facts.contextWindow
           || row.max_completion_tokens !== facts.maxTokens
           || row.anthropic_max_tokens !== facts.maxTokens
-          || row.anthropic_thinking_effort !== facts.effort) {
-        repair.run(facts.contextWindow, facts.maxTokens, facts.maxTokens, facts.effort, now, m.id);
+          || row.anthropic_thinking_effort !== facts.effort
+          || row.reasoning_levels_json !== facts.levelsJson) {
+        repair.run(facts.contextWindow, facts.maxTokens, facts.maxTokens, facts.effort, facts.levelsJson, now, m.id);
         repaired.push(m.id);
       }
       if (row.sort_order !== order || row.hidden) setOrder.run(order, now, m.id);
@@ -192,7 +244,7 @@ export function syncByokRows(db, liveModels, { now = Date.now() } = {}) {
         1, JSON.stringify(CLAUDE_NATIVE.customHeaders),
         0, "{}",
         facts.contextWindow, facts.maxTokens, facts.maxTokens,
-        facts.effort, null, now, now, "Claude",
+        facts.effort, null, now, now, "Claude", facts.levelsJson,
       );
       added.push(m.id);
     }
@@ -220,7 +272,10 @@ export function writeSnapshot(file, { models, source, status, error, synced, row
   // the Task menu uses, so a model never reads an id the owner's UI shows
   // under another name.
   const keptLabels = labels && Object.keys(labels).length ? labels : (readSnapshot(file)?.labels || {});
-  const doc = { at: new Date().toISOString(), source, status, error: error || "", models: sortForPicker(models).map((m) => ({ ...m, ...factsFor(m.id) })), synced, rows: kept, labels: keptLabels };
+  // Anthropic's own numbers (window, output, levels) win over the family
+  // table, which only fills in what the list does not carry (price, thinking shape).
+  const published = (m) => Object.fromEntries(Object.entries(m).filter(([, v]) => v !== null && v !== undefined));
+  const doc = { at: new Date().toISOString(), source, status, error: error || "", models: sortForPicker(models).map((m) => ({ ...factsFor(m.id), ...published(m) })), synced, rows: kept, labels: keptLabels };
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`);
   return doc;

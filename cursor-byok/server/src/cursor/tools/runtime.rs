@@ -565,6 +565,7 @@ mod tests {
             anthropic_max_tokens: None,
             anthropic_thinking_effort: None,
             thinking_budget_tokens: None,
+            reasoning_levels_json: crate::model::published::opencode_flash(),
             created_at_ms: 0,
             updated_at_ms: 0,
         })
@@ -593,9 +594,11 @@ mod tests {
         let mut call = task_call_with_model("generalPurpose", "fba68fed6b7e9ef8");
         call.arguments["effort"] = json!("medium");
         let prepared = context.prepare_call(&call).unwrap();
+        // No configured row: nothing is known about this model's window, so
+        // the variant claims none (it used to say context=1m for any model).
         assert_eq!(
             prepared.arguments["model"],
-            "fba68fed6b7e9ef8[context=1m,reasoning=medium]"
+            "fba68fed6b7e9ef8[reasoning=medium]"
         );
         assert!(prepared.arguments.get("effort").is_none());
     }

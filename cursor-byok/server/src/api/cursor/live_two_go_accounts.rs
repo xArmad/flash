@@ -110,6 +110,7 @@ print(json.dumps(out))
             anthropic_max_tokens: None,
             anthropic_thinking_effort: None,
             thinking_budget_tokens: None,
+            reasoning_levels_json: row["reasoning_levels_json"].as_str().map(str::to_owned),
             created_at_ms: row["created_at_ms"].as_i64().unwrap_or(0),
             updated_at_ms: row["updated_at_ms"].as_i64().unwrap_or(0),
         }

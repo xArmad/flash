@@ -73,7 +73,7 @@ function freshDb() {
     anthropic_extra_params_enabled integer, anthropic_extra_params_json text,
     context_window_tokens integer, max_completion_tokens integer, anthropic_max_tokens integer,
     anthropic_thinking_effort text, thinking_budget_tokens integer, created_at_ms integer,
-    updated_at_ms integer, group_name text, hidden integer default 0)`);
+    updated_at_ms integer, group_name text, hidden integer default 0, reasoning_levels_json text)`);
   return { db, dir };
 }
 
@@ -90,28 +90,50 @@ check("S1 a free row exists for subq-savant-1.4-free, on the OpenCode Go gateway
   assert.equal(rows.GO_BASE_URL, "https://opencode.ai/inference/go/openai/v1");
 });
 
-check("S2 the bridge stores the card's exact levels and default", () => {
-  assert.deepEqual(bridgeRow.efforts, CARD.efforts);
-  assert.equal(bridgeRow.defaultEffort, CARD.defaultEffort);
-  assert.ok(!bridgeRow.efforts.includes("off"), "the provider refuses Off; it must not be offered");
+// The catalogue answer the reconcile reads, shaped like OpenCode's card.
+const CATALOG = {
+  ok: true,
+  models: new Map([[SUBQ_MODEL, {
+    id: SUBQ_MODEL, name: "SubQ Savant 1.4 Free", context: CARD.context, output: CARD.output,
+    efforts: CARD.efforts, reasoningToggle: false, reasoningDefault: CARD.defaultEffort,
+  }]]),
+};
+const stored = () => {
+  const { db, dir } = freshDb();
+  try {
+    rows.reconcileGoRows(db, keys(KEY_A), { catalog: CATALOG });
+    return query(db, SUBQ_MODEL)[0];
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+};
+
+check("S2 the row stores the card's exact levels and default, and no Off", () => {
+  const row = stored();
+  assert.deepEqual(JSON.parse(row.reasoning_levels_json), { levels: CARD.efforts, default: CARD.defaultEffort });
 });
 
-check("S3 the bridge stores the card's exact 4,194,304-token window and no output cap", () => {
-  assert.equal(bridgeRow.contextTokens, CARD.context);
-  assert.equal(bridgeRow.outputTokens, null, "storing the 4.2M output as a cap would leave a 1-token history budget");
+check("S3 the row stores the card's exact 4,194,304-token window and no output cap", () => {
+  const row = stored();
+  assert.equal(row.context_window_tokens, CARD.context);
+  assert.equal(row.max_completion_tokens, null, "storing the 4.2M output as a cap would leave a 1-token history budget");
+  assert.equal(bridgeRow.outputTokens, null);
 });
 
-check("S4 the bridge records that the provider takes no temperature", () => {
-  assert.equal(bridgeRow.temperature, CARD.temperature);
+check("S4 nothing about the model is typed into the bridge table", () => {
+  for (const field of ["efforts", "defaultEffort", "contextTokens", "temperature"]) {
+    assert.ok(!(field in bridgeRow), `FREE_ROWS still types ${field}`);
+  }
 });
 
 check("S5 a second reconcile writes nothing: the row is found by (model, key), not by a new hash", () => {
   const { db, dir } = freshDb();
   try {
-    rows.reconcileGoRows(db, keys(KEY_A));
+    rows.reconcileGoRows(db, keys(KEY_A), { catalog: CATALOG });
     const first = query(db, SUBQ_MODEL);
     assert.equal(first.length, 1, "one row for one model");
-    const again = rows.reconcileGoRows(db, keys(KEY_A));
+    const again = rows.reconcileGoRows(db, keys(KEY_A), { catalog: CATALOG });
     assert.deepEqual(again.added, [], "re-running must not add a row");
     assert.equal(query(db, SUBQ_MODEL).length, 1);
     assert.equal(first[0].model_hash, query(db, SUBQ_MODEL)[0].model_hash);
@@ -181,19 +203,11 @@ if (!existsSync(TUNING)) {
 }
 const tuningSource = readFileSync(TUNING, "utf8");
 
-check("S9 the engine's tuning.rs publishes the same efforts, default and window", () => {
-  const efforts = tuningSource.match(/const SUBQ_EFFORTS: &\[\(&str, &str\)\] = &\[([^\]]*)\];/);
-  assert.ok(efforts, "SUBQ_EFFORTS not found in tuning.rs");
-  const ids = [...efforts[1].matchAll(/\("([a-z]+)"/g)].map((match) => match[1]);
-  assert.deepEqual(ids, CARD.efforts);
-
-  const window = tuningSource.match(/pub const SUBQ_CONTEXT_TOKENS: u64 = ([\d_]+);/);
-  assert.ok(window, "SUBQ_CONTEXT_TOKENS not found in tuning.rs");
-  assert.equal(Number(window[1].replaceAll("_", "")), CARD.context);
-
-  const fallback = tuningSource.match(/SUBQ_DEFAULT_EFFORT: &str = "([a-z]+)"/);
-  assert.ok(fallback, "SUBQ_DEFAULT_EFFORT not found in tuning.rs");
-  assert.equal(fallback[1], CARD.defaultEffort);
+check("S9 the engine carries no SubQ copy: it offers what the row stores", () => {
+  for (const name of ["SUBQ_EFFORTS", "SUBQ_CONTEXT_TOKENS", "SUBQ_DEFAULT_EFFORT", "SUBQ_MODEL_ID"]) {
+    assert.ok(!tuningSource.includes(name), `tuning.rs still types ${name}`);
+  }
+  assert.match(tuningSource, /reasoning_levels_json/, "tuning.rs must read the stored levels");
 });
 
 check("S10 neither module still carries a Hy4 free row", () => {

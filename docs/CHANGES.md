@@ -1,5 +1,41 @@
 # Changes
 
+## 2026-12-15 - 247: every model gets its real context and efforts; Oathbreaker abliterated DeepSeek added
+
+**Owner.** "add oath breakers deepseek v4.1 flash 1214 abliterated api to flash ... name it
+as abliterated so chats/agents know which deepseek v4.1 flash im talking about", then:
+"how many fucking times do I gotta tell chats inside of this repo to never lie about the
+context and effort levels ... EVERY AI GETS ITS REAL CONTEXT AND EFFORTS. Embed that shit
+in the code."
+
+**What was false before.** `tuning.rs` gave every row the same Context menu
+(200K/356K/500K/800K/1M plus a "Custom") and picked Effort by id/host: every Claude row got
+xHigh (Anthropic says Sonnet 4.6 and Opus 4.6 have none, Opus 4.5 has no xHigh or Max, Haiku
+4.5 has no effort at all), every non-Claude non-Gemini row got Off/Low/High/Max. Rows stored
+typed windows (Go 1M, SubQ 4.2M, Claude family table) instead of the provider's answer.
+
+**Change.** Engine: migration `0011` adds `reasoning_levels_json`; `tuning::for_model` offers
+exactly the row's stored window (one entry) and stored levels, with no fallback; a row with
+none shows no Effort menu and claims no window. New Anthropic rows no longer default to
+xhigh. Oathbreaker `off` goes on the wire as `none`; an abliterated row never falls back to
+stock DeepSeek Direct. Bridge: Claude rows take `max_input_tokens`, `max_tokens` and
+`capabilities.effort` from Anthropic `/v1/models`; Go rows take window and levels from the
+OpenCode catalogue (Off only where `reasoning.toggle` is published); Oathbreaker takes its
+window from `/v1/models` and its levels from the list its own API states; Gemini rows take
+the transport's measured levels (`gemini-levels.mjs`). New `oathbreaker-rows.mjs` adds the
+row "DeepSeek V4.1 Flash 1214 Abliterated" (group Oathbreaker); the key lives only in the
+engine store. AGENTS.md states the rule.
+
+**Proof.** `cargo test -p cursor-server --lib` 520/520 before the last edits, then 65/65 on
+every touched module; `no_model_id_or_host_invents_a_level_or_a_window` fails when a fallback
+menu is put back (measured: "claude-haiku-4-5-20251001 invented Off/Low/High/Max").
+`_proof_s247` 7/7, `_proof_s246` 9/9, s232 10/10, s86 14/14, go_naming 10/10, new_machine 6/6;
+offline suite 135/137, the two failures pre-exist on HEAD: U9 (deleted `engine-handoff.json`)
+and `_proof_api_body_depth` (a `claude-secret.mjs` powershell child keeps node alive; same on
+HEAD with every bridge change stashed). `prefix_stability` fails on HEAD too (tools.json
+digest). Oathbreaker: key authenticates (`/v1/models` 200) but chat answers 402
+`insufficient_credit`, balance $0: the promo is for active Builder/Operator members.
+
 ## 2026-12-14 - 245: re-running the installer no longer fails on a running engine; Check for Updates shows progress
 
 **Owner.** "i ran flash: check for updates and i got no visual response or visual

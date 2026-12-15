@@ -152,6 +152,9 @@ pub struct ModelConfig {
     pub anthropic_max_tokens: Option<u64>,
     pub anthropic_thinking_effort: Option<String>,
     pub thinking_budget_tokens: Option<u64>,
+    /// The provider's published levels for this model (see `tuning::for_model`).
+    /// Written only by the bridge syncs; the settings UI never changes it.
+    pub reasoning_levels_json: Option<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }
@@ -225,14 +228,11 @@ pub fn normalize_model_input(input: &ModelConfigInput) -> Result<ModelConfigInpu
     let tooltip_data = required(&input.tooltip_data, "model tooltip")?;
     let model_id = required(&input.model_id, "model id")?;
     let reasoning_effort = normalize_effort(input.reasoning_effort.as_deref(), true)?;
+    // No level is invented for a row that names none: a model may publish no
+    // effort at all (Claude Haiku 4.5) or no xhigh (Sonnet 4.6), and the API
+    // default applies when the field is absent.
     let anthropic_thinking_effort = match input.model_type {
-        ModelType::Anthropic => Some(
-            normalize_effort(
-                input.anthropic_thinking_effort.as_deref().or(Some("xhigh")),
-                false,
-            )?
-            .expect("Anthropic effort has a default"),
-        ),
+        ModelType::Anthropic => normalize_effort(input.anthropic_thinking_effort.as_deref(), true)?,
         ModelType::OpenAi => None,
     };
     let openai_endpoint = match input.model_type {
@@ -531,6 +531,7 @@ mod tests {
             anthropic_max_tokens: None,
             anthropic_thinking_effort: None,
             thinking_budget_tokens: None,
+            reasoning_levels_json: None,
             created_at_ms: 0,
             updated_at_ms: 0,
         }

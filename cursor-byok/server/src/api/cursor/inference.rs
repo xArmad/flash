@@ -1646,10 +1646,13 @@ fn is_direct_deepseek(row: &crate::model::ModelConfig) -> bool {
         .is_some_and(|host| host == "api.deepseek.com" || host.ends_with(".api.deepseek.com"))
 }
 
-/// A row that serves a DeepSeek model: the direct API, or a Go row whose model
-/// id names DeepSeek. Only these may fall back to DeepSeek Direct.
+/// A row that serves the stock DeepSeek model: the direct API, or a Go row
+/// whose model id names DeepSeek. Only these may fall back to DeepSeek Direct.
+/// Another provider's DeepSeek (Oathbreaker's abliterated 1214) is a different
+/// model under a name the owner chose to tell them apart, so a refusal there
+/// must never be answered by Direct.
 fn is_deepseek_model(row: &crate::model::ModelConfig) -> bool {
-    is_direct_deepseek(row) || row.model_id.to_ascii_lowercase().contains("deepseek")
+    is_direct_deepseek(row) || (is_go_row(row) && row.model_id.to_ascii_lowercase().contains("deepseek"))
 }
 
 fn host_of(row: &crate::model::ModelConfig) -> String {
@@ -4841,6 +4844,7 @@ mod tests {
             anthropic_max_tokens: None,
             anthropic_thinking_effort: Some("xhigh".into()),
             thinking_budget_tokens: None,
+            reasoning_levels_json: crate::model::published::claude(),
             created_at_ms: 0,
             updated_at_ms: 0,
         };
@@ -5027,6 +5031,11 @@ mod tests {
             anthropic_max_tokens: None,
             anthropic_thinking_effort: Some("xhigh".into()),
             thinking_budget_tokens: None,
+            reasoning_levels_json: if model_id.starts_with("claude") {
+                crate::model::published::claude()
+            } else {
+                crate::model::published::opencode_flash()
+            },
             created_at_ms: 0,
             updated_at_ms: 0,
         })
@@ -7356,6 +7365,35 @@ mod tests {
         );
     }
 
+    /// The abliterated DeepSeek on Oathbreaker is a different model from the
+    /// stock DeepSeek behind Direct: the owner picks it by name precisely so
+    /// that a chat knows which one answered. Its id contains "deepseek", which
+    /// once made it borrow Direct as a fallback; a refusal there would be
+    /// answered by the censored model under the abliterated row's name.
+    #[tokio::test]
+    async fn an_abliterated_row_never_falls_back_to_deepseek_direct() {
+        let store = retry_test_store().await;
+        let abliterated = store
+            .create_model(&fallback_model_input_at(
+                "https://oathbreaker.ai/v1",
+                "DeepSeek V4.1 Flash 1214 Abliterated",
+                "oathbreaker-deepseek-v4.1-flash-1214",
+            ))
+            .await
+            .unwrap();
+        store
+            .create_model(&fallback_model_input_at("https://api.deepseek.com", "Direct", "deepseek-flash"))
+            .await
+            .unwrap();
+        let mut invocation = retry_invocation();
+        invocation.request.model.model_id = abliterated.model_hash.clone();
+        assert_eq!(
+            resolve_chain(&store, &invocation, None, &crate::provider::Meters::new(), 0).await.unwrap(),
+            vec![abliterated.model_hash.clone()],
+            "an abliterated model's chain must not contain stock DeepSeek Direct"
+        );
+    }
+
     fn ordered_go(display_name: &str, sort_order: i64) -> crate::model::ModelConfigInput {
         let mut input = fallback_model_input(display_name, "deepseek-v4.1-flash");
         input.sort_order = sort_order;
@@ -8458,6 +8496,7 @@ mod tests {
     fn go_row(display: &str) -> crate::model::ModelConfigInput {
         let mut input = fallback_model_input(display, "deepseek-v4.1-flash");
         input.hidden = false;
+        input.context_window_tokens = Some(1_000_000);
         input
     }
 
@@ -8567,6 +8606,12 @@ mod tests {
     ) -> (Option<String>, Option<String>, String) {
         let store = retry_test_store().await;
         let row = store.create_model(&input).await.unwrap();
+        // The bridge records what the provider publishes; a Go row is
+        // OpenCode's flash card: a 1M window and off|low|high|max.
+        store
+            .set_reasoning_levels(&row.model_hash, crate::model::published::opencode_flash().as_deref())
+            .await
+            .unwrap();
         let task_model = format!("{}-1m-{effort}", row.model_hash);
         let models = configured_task_models(&store.visible_models().await.unwrap());
         let registry = InferenceRegistry::new(

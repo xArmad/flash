@@ -16,7 +16,7 @@ const MODEL_COLUMNS: &str = r#"
     openai_extra_params_json, custom_headers_enabled, custom_headers_json,
     anthropic_extra_params_enabled, anthropic_extra_params_json, context_window_tokens,
     max_completion_tokens, anthropic_max_tokens, anthropic_thinking_effort,
-    thinking_budget_tokens, created_at_ms, updated_at_ms
+    thinking_budget_tokens, reasoning_levels_json, created_at_ms, updated_at_ms
 "#;
 
 impl Store {
@@ -197,6 +197,23 @@ impl Store {
         Ok(())
     }
 
+    /// Record what the provider publishes for a row's model (levels and
+    /// default, as `tuning::published_levels` reads them). The bridge syncs
+    /// write the same column in SQL; this is that write behind one method so a
+    /// test can drive it.
+    pub async fn set_reasoning_levels(&self, hash: &str, levels_json: Option<&str>) -> Result<()> {
+        let mut write = self.writes.lock().await;
+        let mut transaction = write.transaction().await?;
+        sqlx::query("UPDATE model_configs SET reasoning_levels_json = ?, updated_at_ms = ? WHERE model_hash = ?")
+            .bind(levels_json)
+            .bind(now_ms())
+            .bind(hash)
+            .execute(&mut *transaction)
+            .await?;
+        transaction.commit().await?;
+        Ok(())
+    }
+
     pub async fn delete_model(&self, hash: &str) -> Result<()> {
         let mut write = self.writes.lock().await;
         let mut transaction = write.transaction().await?;
@@ -348,6 +365,7 @@ fn model_from_row(row: sqlx::sqlite::SqliteRow) -> Result<ModelConfig> {
         anthropic_max_tokens: optional_u64(&row, "anthropic_max_tokens")?,
         anthropic_thinking_effort: row.try_get("anthropic_thinking_effort")?,
         thinking_budget_tokens: optional_u64(&row, "thinking_budget_tokens")?,
+        reasoning_levels_json: row.try_get("reasoning_levels_json")?,
         created_at_ms: row.try_get("created_at_ms")?,
         updated_at_ms: row.try_get("updated_at_ms")?,
     })

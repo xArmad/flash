@@ -10,10 +10,7 @@ use prost::Message;
 use crate::{
     api::cursor::proxy::{self, CursorProxy},
     cursor::{protocol::proto::agent::v1 as agent, transport::TransportRegistry},
-    model::{
-        context_options, for_model, ModelConfig, CONTEXT_TOOLTIP, DEFAULT_CONTEXT,
-        DEFAULT_EFFORT, OPENCODE_EFFORTS, OPENCODE_EFFORT_TOOLTIP,
-    },
+    model::{for_model, ModelConfig, UNKNOWN_CONTEXT},
     plugin::PluginModelDescriptor,
     Error, Result,
 };
@@ -429,10 +426,10 @@ fn available_model(model: &ModelConfig) -> AvailableModel {
     // the badge, then put the recorded snapshot in the row name.
     let catalog_name = model_row_name(&model.display_name, &provider, &model.tooltip_data);
     let tooltip = model_tooltip(model, &provider);
-    // Owner 2026-10-22: Context + Effort stay choosable. Fast removed — it is
-    // fake on Pi→Go (slot ignores service_tier). Defaults: 1M, Effort Off.
-    // A claude-* row uses Sonnet's effort ids and defaults to medium.
-    let thinking = true;
+    // Context and Effort are exactly what the provider published for this row
+    // (tuning.rs). A row with no published levels has no Effort menu; Fast is
+    // never offered because no transport here sends a service tier.
+    let thinking = !tuning.efforts.is_empty();
     let include_fast = false;
     let variants = model_variants(
         &model.model_hash,
@@ -455,7 +452,7 @@ fn available_model(model: &ModelConfig) -> AvailableModel {
         supports_agent: Some(true),
         degradation_status: Some(0),
         tooltip_data: Some(tooltip.clone()),
-        supports_thinking: Some(true),
+        supports_thinking: Some(thinking),
         supports_images: Some(true),
         supports_max_mode: Some(true),
         client_display_name: Some(catalog_name.clone()),
@@ -866,18 +863,19 @@ fn available_plugin_model(model: &PluginModelDescriptor) -> AvailableModel {
     let description = model.description.as_deref().unwrap_or_default();
     let catalog_name = model_row_name(&model.display_name, &provider, description);
     let tooltip = plugin_tooltip(model, &provider);
-    // Effort 与上下文档位由宿主统一提供,与内置模型一致;插件不再声明这两项。
-    let contexts = context_options(None);
+    // A plugin descriptor publishes no reasoning levels and no window, so the
+    // card offers neither: one "Provider limit" context and no Effort menu.
+    let contexts = vec![(UNKNOWN_CONTEXT.to_owned(), "Provider limit".to_owned())];
     let variants = model_variants(
         &model.id,
         &catalog_name,
         &tooltip,
         &contexts,
-        true,
-        true,
-        OPENCODE_EFFORTS,
-        DEFAULT_CONTEXT,
-        DEFAULT_EFFORT,
+        false,
+        false,
+        &[],
+        UNKNOWN_CONTEXT,
+        "",
     );
     let legacy_slugs = variants
         .iter()
@@ -889,7 +887,7 @@ fn available_plugin_model(model: &PluginModelDescriptor) -> AvailableModel {
         supports_agent: Some(true),
         degradation_status: Some(0),
         tooltip_data: Some(tooltip.clone()),
-        supports_thinking: Some(true),
+        supports_thinking: Some(false),
         supports_images: Some(model.images),
         supports_max_mode: Some(false),
         client_display_name: Some(catalog_name.clone()),
@@ -903,11 +901,11 @@ fn available_plugin_model(model: &PluginModelDescriptor) -> AvailableModel {
         supports_cmd_k: Some(true),
         parameter_definitions: model_parameters(
             &contexts,
-            true,
-            true,
-            OPENCODE_EFFORTS,
-            OPENCODE_EFFORT_TOOLTIP,
-            CONTEXT_TOOLTIP,
+            false,
+            false,
+            &[],
+            "",
+            "The plugin publishes no window, so none is claimed. History is kept to the engine's conservative budget.",
         ),
         variants,
         legacy_slugs,
@@ -992,6 +990,7 @@ mod tests {
             anthropic_max_tokens: None,
             anthropic_thinking_effort: None,
             thinking_budget_tokens: None,
+            reasoning_levels_json: None,
             created_at_ms: 0,
             updated_at_ms: 0,
         }
@@ -1060,6 +1059,8 @@ mod tests {
         subq.display_name = "SubQ Savant 1.4 Free".into();
         subq.base_url = "https://opencode.ai/inference/go/openai/v1".into();
         subq.context_window_tokens = Some(4_194_304);
+        subq.reasoning_levels_json =
+            Some(r#"{"levels":["low","high","max"],"default":"high"}"#.into());
         let card = available_model(&subq);
         assert_eq!(reasoning_values(&card), ["low", "high", "max"]);
         assert_eq!(context_values(&card), ["4194304"]);
@@ -1091,7 +1092,9 @@ mod tests {
 
     #[test]
     fn claude_catalog_uses_sonnet_efforts_and_flash_stays_off() {
-        let flash = available_model(&model());
+        let mut flash = model();
+        flash.reasoning_levels_json = crate::model::published::opencode_flash();
+        let flash = available_model(&flash);
         let flash_efforts = reasoning_values(&flash);
         assert_eq!(flash_efforts, ["off", "low", "high", "max"]);
         let flash_default = flash
@@ -1108,6 +1111,7 @@ mod tests {
 
         let mut claude = model();
         claude.model_id = "claude-sonnet-5-5".into();
+        claude.reasoning_levels_json = crate::model::published::claude();
         let card = available_model(&claude);
         assert_eq!(
             reasoning_values(&card),

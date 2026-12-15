@@ -259,9 +259,11 @@ fn apply_model(
 /// Go gateway accepts `off` for a full turn but refuses the *next* body that
 /// carries it: 400 "[400002] The request parameter reasoning_effort is invalid
 /// or missing" (179 times in 30 h, every one recorded with effort `off`, and
-/// the same stored body replayed by hand answered 200). This engine's rows use
-/// `off` to mean "no extra reasoning", which is `none` on the wire for both
-/// DeepSeek endpoints; a named level passes through untouched.
+/// the same stored body replayed by hand answered 200). Oathbreaker's
+/// abliterated DeepSeek refuses `off` outright with 400 and accepts `none`
+/// (measured 2026-12-15). This engine's rows use `off` to mean "no extra
+/// reasoning", which is `none` on the wire for all three; a named level
+/// passes through untouched.
 fn wire_reasoning_effort<'a>(effort: &'a str, request_url: &str) -> &'a str {
     let host = reqwest::Url::parse(request_url)
         .ok()
@@ -271,6 +273,8 @@ fn wire_reasoning_effort<'a>(effort: &'a str, request_url: &str) -> &'a str {
             || host.ends_with(".api.deepseek.com")
             || host == "opencode.ai"
             || host.ends_with(".opencode.ai")
+            || host == "oathbreaker.ai"
+            || host.ends_with(".oathbreaker.ai")
     });
     if deepseek_family && effort == "off" {
         "none"
@@ -670,6 +674,26 @@ mod tests {
         )
         .unwrap();
         assert_eq!(other["reasoning_effort"], json!("off"));
+    }
+
+    /// Oathbreaker serves an abliterated DeepSeek V4.1 Flash 1214 and validates
+    /// the effort before anything else (measured 2026-12-15): `off` answers 400
+    /// "Invalid value for reasoning_effort: must be one of none, minimal, low,
+    /// medium, high, xhigh or max", while `none`, `low`, `high`, `xhigh` and
+    /// `max` pass. The picker's default level is Off, so it must reach the wire
+    /// as `none` there too.
+    #[test]
+    fn the_oathbreaker_route_names_off_as_none() {
+        let mut model = crate::model::ModelSpec::new("oathbreaker-deepseek-v4.1-flash-1214");
+        model.reasoning.effort = Some("off".into());
+        let mut body = json!({ "model": "oathbreaker-deepseek-v4.1-flash-1214", "messages": [] });
+        apply_model(&mut body, &model, None, "https://oathbreaker.ai/v1/chat/completions").unwrap();
+        assert_eq!(body["reasoning_effort"], json!("none"));
+
+        model.reasoning.effort = Some("max".into());
+        let mut max = json!({ "model": "oathbreaker-deepseek-v4.1-flash-1214", "messages": [] });
+        apply_model(&mut max, &model, None, "https://oathbreaker.ai/v1/chat/completions").unwrap();
+        assert_eq!(max["reasoning_effort"], json!("max"));
     }
 
     #[test]

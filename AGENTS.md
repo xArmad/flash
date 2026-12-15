@@ -47,6 +47,26 @@ judges it and returns the next turn on its own — see `bridge/goal-hook-entry.m
 - Keep tokens for the work: no restating the plan every turn, no summaries of
   what was already done unless the check needs them.
 
+## Every model gets its real context and efforts
+
+Owner, 2026-12-15, after saying it many times: "never lie about the context
+and effort levels ... EVERY AI GETS ITS REAL CONTEXT AND EFFORTS. Embed that
+shit in the code."
+
+- A picker row offers exactly ONE context, the window its provider publishes
+ (`context_window_tokens`), and exactly the reasoning levels its provider
+ publishes (`reasoning_levels_json`). Nothing else, no "Custom", no menu of
+ standard sizes, no fallback list chosen by model id, host or provider.
+- Only a sync that reads the provider writes those two columns: Claude from
+ Anthropic `/v1/models` (`max_input_tokens`, `capabilities.effort`), OpenCode
+ from its catalogues (`limit.context`, `reasoning.effort`, `reasoning.toggle`),
+ Oathbreaker from `/v1/models` plus the level list its own API states, Gemini
+ from the transport's measured `supportedLevels`. A provider that publishes
+ nothing gets nothing: no Effort menu, no window claimed.
+- Never type a window or a level list into a row writer or into `tuning.rs`.
+ `cursor-byok` `tuning::tests` and `bridge/_proof_s247_real_context_and_efforts.mjs`
+ fail on any such fallback; do not weaken them, fix the data source instead.
+
 ## What runs
 
 ```

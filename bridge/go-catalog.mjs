@@ -101,6 +101,8 @@ export async function fetchGoCatalog({ base = GO_BASE_URL, key = "", timeoutMs =
         output: Number(m?.limit?.output) || null,
         input: Array.isArray(m?.modalities?.input) ? m.modalities.input : [],
         efforts: Array.isArray(m?.capabilities?.reasoning?.effort) ? m.capabilities.reasoning.effort : [],
+        reasoningToggle: m?.capabilities?.reasoning?.toggle === true,
+        reasoningDefault: m?.capabilities?.reasoning?.default?.type === "effort" ? String(m.capabilities.reasoning.default.value || "") : "",
         cost: m?.cost?.text || null,
         go: m?.go || null,
       });
@@ -149,4 +151,26 @@ export function isServed(id, catalog = null) {
   if (!catalog) return true; // unknown catalogue proves nothing; keep the row
   if (!catalog.ok) return true;
   return catalog.models.has(id);
+}
+
+/** OpenCode's main catalogue. It publishes `reasoning.toggle` for a model the
+ * Go catalogue lists without it (read 2026-12-15: `deepseek-v4.1-flash` is
+ * `toggle: true` here and has no toggle field on Go). */
+export const ZEN_BASE_URL = "https://opencode.ai/inference/v1";
+
+/**
+ * The reasoning levels OpenCode publishes for `id`, in the stored form the
+ * engine reads (`{"levels":[...],"default":"..."}`), or null when the
+ * catalogue lists none. "off" is included only when a catalogue marks the
+ * model's reasoning as toggleable; it reaches the wire as `none`.
+ */
+export function goLevels(id, catalog = null, zen = null) {
+  const entry = catalog?.models?.get?.(id) || null;
+  if (!entry?.efforts?.length) return null;
+  const toggle = entry.reasoningToggle || zen?.models?.get?.(id)?.reasoningToggle === true;
+  const levels = [...(toggle ? ["off"] : []), ...entry.efforts.map((e) => String(e).toLowerCase())];
+  const doc = { levels };
+  const fallback = entry.reasoningDefault || zen?.models?.get?.(id)?.reasoningDefault || "";
+  if (fallback && levels.includes(fallback)) doc.default = fallback;
+  return JSON.stringify(doc);
 }

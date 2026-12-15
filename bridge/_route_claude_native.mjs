@@ -3,10 +3,15 @@
 // it owns OAuth, account rotation and cache shaping (API-only since §151).
 // The native engine owns the request loop and the shared quality layer.
 //
+// Only the route is changed. The row's window, output limit and effort levels
+// are what the Claude model sync stored from Anthropic's own /v1/models
+// (owner 2026-12-15: every model gets its real context and efforts), so this
+// script never writes them.
+//
 // No credential is printed. The transport ignores api_key; the row still needs
 // a non-empty value, so a local marker is used instead of a subscription token.
 
-import { CLAUDE_NATIVE, factsFor } from "./claude-models.mjs";
+import { CLAUDE_NATIVE } from "./claude-models.mjs";
 
 const service = Number(process.env.BYOK_SERVICE_PORT || 55613);
 const baseUrl = CLAUDE_NATIVE.baseUrl;
@@ -15,7 +20,6 @@ const claude = rows.filter((row) => String(row.model_id).startsWith("claude-") &
 let changed = 0;
 const updated = [];
 for (const row of claude) {
-  const facts = factsFor(row.model_id);
   const desired = {
     ...row,
     type: "anthropic",
@@ -27,16 +31,9 @@ for (const row of claude) {
     custom_headers: CLAUDE_NATIVE.customHeaders,
     anthropic_extra_params_enabled: false,
     anthropic_extra_params: {},
-    context_window_tokens: facts.contextWindow,
-    max_completion_tokens: facts.maxTokens,
-    anthropic_max_tokens: facts.maxTokens,
-    anthropic_thinking_effort: facts.effort,
   };
   if (row.type === desired.type && row.base_url === desired.base_url && row.custom_headers_enabled === true
-      && row.custom_headers?.["x-session-affinity"] === "{{SessionId}}" && row.context_window_tokens === desired.context_window_tokens
-      && row.max_completion_tokens === desired.max_completion_tokens
-      && row.anthropic_max_tokens === desired.anthropic_max_tokens
-      && row.anthropic_thinking_effort === desired.anthropic_thinking_effort) {
+      && row.custom_headers?.["x-session-affinity"] === "{{SessionId}}") {
     updated.push({ model_id: row.model_id, hash: row.model_hash, changed: false });
     continue;
   }

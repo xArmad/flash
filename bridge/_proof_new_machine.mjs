@@ -42,7 +42,7 @@ function engineDb() {
     openai_extra_params_enabled integer, openai_extra_params_json text, custom_headers_enabled integer, custom_headers_json text,
     anthropic_extra_params_enabled integer, anthropic_extra_params_json text, context_window_tokens integer, max_completion_tokens integer,
     anthropic_max_tokens integer, anthropic_thinking_effort text, thinking_budget_tokens integer, created_at_ms integer, updated_at_ms integer,
-    group_name text, hidden integer)`);
+    group_name text, hidden integer, reasoning_levels_json TEXT)`);
   return db;
 }
 const visible = (db) => db.prepare("select display_name, api_key from model_configs where model_id='deepseek-v4.1-flash' and hidden=0 order by sort_order").all();

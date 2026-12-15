@@ -35,7 +35,7 @@ const DDL = `CREATE TABLE model_configs (
  custom_headers_enabled INTEGER NOT NULL DEFAULT 0 CHECK(custom_headers_enabled IN (0, 1)), custom_headers_json TEXT NOT NULL DEFAULT '{}',
  anthropic_extra_params_enabled INTEGER NOT NULL DEFAULT 0 CHECK(anthropic_extra_params_enabled IN (0, 1)), anthropic_extra_params_json TEXT NOT NULL DEFAULT '{}',
  context_window_tokens INTEGER, max_completion_tokens INTEGER, anthropic_max_tokens INTEGER, anthropic_thinking_effort TEXT, thinking_budget_tokens INTEGER,
- created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, group_name TEXT, hidden INTEGER NOT NULL DEFAULT 0 CHECK(hidden IN (0, 1)))`;
+ created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, group_name TEXT, hidden INTEGER NOT NULL DEFAULT 0 CHECK(hidden IN (0, 1)), reasoning_levels_json TEXT)`;
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "s86-models-"));
 const dbFile = path.join(tmp, "cursor-byok.db");
@@ -150,13 +150,15 @@ await check("M3 a direct-Go DeepSeek row cannot pull new Claude rows off the nat
   assert.equal(row.custom_headers_json, JSON.stringify(CLAUDE_NATIVE.customHeaders));
 });
 await check("M4 new rows from multiple 200K families take their own facts and native hash", () => {
+  // Anthropic's /v1/models for these two (2026-12-15): 200K in, 64K out;
+  // Haiku 4.5 publishes no effort, Opus 4.5 publishes low|medium|high.
   const newRows = [
-    { id: "claude-haiku-4-5-20251001", displayName: "Claude Haiku 4.5", label: "Haiku 4.5" },
-    { id: "claude-opus-4-5-20251101", displayName: "Claude Opus 4.5", label: "Opus 4.5" },
+    { id: "claude-haiku-4-5-20251001", displayName: "Claude Haiku 4.5", label: "Haiku 4.5", levels: null, effort: null },
+    { id: "claude-opus-4-5-20251101", displayName: "Claude Opus 4.5", label: "Opus 4.5", levels: ["low", "medium", "high"], effort: "medium" },
   ];
-  const live = [...listed.models, ...newRows.map(({ id, displayName }) => ({ id, displayName }))];
+  const live = [...listed.models, ...newRows.map(({ id, displayName, levels }) => ({ id, displayName, contextWindow: 200000, maxTokens: 64000, levels }))];
   const added = syncByokRows(db, live, { now: 8 }).added;
-  for (const { id, label } of newRows) {
+  for (const { id, label, levels, effort } of newRows) {
     assert.ok(added.includes(id), `${id} was not added`);
     const row = db.prepare("select * from model_configs where model_id = ?").get(id);
     assert.equal(row.model_type, "anthropic");
@@ -165,7 +167,8 @@ await check("M4 new rows from multiple 200K families take their own facts and na
     assert.equal(row.context_window_tokens, 200000, `${label} must not inherit Fable's 1M window`);
     assert.equal(row.max_completion_tokens, 64000, `${label} must not inherit Fable's 128K ceiling`);
     assert.equal(row.anthropic_max_tokens, 64000, `${label} Anthropic ceiling`);
-    assert.equal(row.anthropic_thinking_effort, "high");
+    assert.equal(row.anthropic_thinking_effort, effort, `${label} sends only a level it publishes`);
+    assert.deepEqual(row.reasoning_levels_json ? JSON.parse(row.reasoning_levels_json).levels : null, levels);
     const nativeHash = createHash("sha256")
       .update([CLAUDE_NATIVE.requestUrl, id, CLAUDE_NATIVE.apiKey, label].join("\n"))
       .digest().subarray(0, 8).toString("hex");
@@ -173,7 +176,9 @@ await check("M4 new rows from multiple 200K families take their own facts and na
   }
 });
 await check("M6 an existing row is repaired to its facts without changing its hash or transport", () => {
-  const live = [...listed.models, { id: "claude-haiku-4-5-20251001", displayName: "Claude Haiku 4.5" }, { id: "claude-opus-4-5-20251101", displayName: "Claude Opus 4.5" }];
+  const live = [...listed.models,
+    { id: "claude-haiku-4-5-20251001", displayName: "Claude Haiku 4.5", contextWindow: 200000, maxTokens: 64000, levels: null },
+    { id: "claude-opus-4-5-20251101", displayName: "Claude Opus 4.5", contextWindow: 200000, maxTokens: 64000, levels: ["low", "medium", "high"] }];
   const before = db.prepare("select model_hash, base_url from model_configs where model_id = 'claude-haiku-4-5-20251001'").get();
   db.prepare("update model_configs set context_window_tokens = 1000000, max_completion_tokens = 128000, anthropic_max_tokens = 128000, anthropic_thinking_effort = 'low', updated_at_ms = 0 where model_id = 'claude-haiku-4-5-20251001'").run();
   const r = syncByokRows(db, live, { now: 10 });
@@ -184,7 +189,7 @@ await check("M6 an existing row is repaired to its facts without changing its ha
   assert.equal(row.context_window_tokens, 200000);
   assert.equal(row.max_completion_tokens, 64000);
   assert.equal(row.anthropic_max_tokens, 64000);
-  assert.equal(row.anthropic_thinking_effort, "high");
+  assert.equal(row.anthropic_thinking_effort, null, "Haiku 4.5 publishes no effort, so none is sent");
   const again = syncByokRows(db, live, { now: 11 });
   assert.equal(again.repaired.includes("claude-haiku-4-5-20251001"), false, "a repaired row is not rewritten");
 });

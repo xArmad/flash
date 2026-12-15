@@ -1077,62 +1077,6 @@ export function loadClaudeCodeSkills(overrideRoot) {
   }
 }
 
-/**
- * §71 2026-11-07 — Always-apply skills system-prompt injection.
- *
- * Owner (06:46 UTC-6): *"implement what it said it will do so that the skills
- * I want always get sent no matter what [...] I don't want a bandage, I want
- * a system fix"*. Forensic data from the sibling chat (c01da0dd: 74 user
- * turns, 0 SKILL.md reads; 072f3003: first read at line 1113 of 3238) proved
- * the always-on user-rule text that says "read each SKILL.md in full with
- * the Read tool before your first reply" is routinely ignored. Text-level
- * instructions depend on agent compliance; this removes the dependency.
- *
- * Mechanism: inline the FULL body of each named SKILL.md into a dedicated
- * `<always_apply_skills>` system block. The model has the content in context
- * from byte zero — the "read first" step is unreachable because the content
- * is already there.
- *
- * Source of truth for the list is the owner's always-on user rule
- * (C:\\Users\\armad\\... user_rules). Duplicated here as a constant so the
- * bridge is self-contained; keep in sync when the owner edits the rule.
- *
- * Cache: existing §49 Pass 3 places a 1h-TTL cache_control marker on
- * system[last], so every request after the first hits the cached prefix.
- * Added bytes are paid once per cache lifetime, not per turn.
- *
- * Safety:
- *   - Idempotent (block carries a stable `<always_apply_skills>` opener; the
- *     push guards against re-adding when the engine's system already has it).
- *   - Per-skill body cap of 24 KiB so a pathologically large SKILL.md cannot
- *     blow up the prompt (current largest: document-changes @ 17.6 KiB).
- *   - Process-lifetime cache keyed by resolved skills root + list hash so a
- *     fresh slot picks up edits on restart (same cadence as
- *     loadClaudeCodeSkills; owner already runs `flash.ps1 restart-slot`
- *     after skill changes).
- *   - Graceful: missing skill dir or file is skipped silently; an empty
- *     result returns null so the push is suppressed.
- */
-// §72 2026-11-07 — The always-apply loader moved to bridge/always-skills.mjs
-// so the old slot (removed) (the OpenCode/the engine route) can inject the SAME block. The
-// Claude route and the the engine route now share one content source, one list, one
-// skipped-set, one cache. Keeping the names re-exported preserves the §71
-// proof's import surface (`loadAlwaysApplySkills`, `ALWAYS_APPLY_SKILLS`,
-// `parseAlwaysSkillsMdc`, `resolveAlwaysApplyList`).
-//
-// The real anti-drift guarantee is NOT the shared module (imports can drift
-// as a new route is added). It is the §72 contract proof
-// (_proof_s72_both_routes.mjs) which scans the final outgoing payload of
-// every bridge-managed route and asserts the block is present byte-identical
-// across all of them. A new route that forgets to inject fails the proof.
-export {
-  ALWAYS_APPLY_SKILLS,
-  ALWAYS_APPLY_OPENER,
-  loadAlwaysApplyBlock as loadAlwaysApplySkills,
-  parseAlwaysSkillsMdc,
-  resolveAlwaysApplyList,
-} from "./always-skills.mjs";
-import { loadAlwaysApplyBlock, bodyHasAlwaysBlock } from "./always-skills.mjs";
 // §82: the max_tokens cap arithmetic lives with the compaction policy (one
 // source for how a chat uses its window: trigger, verbatim share, output room).
 import { charsPerTokenMeter, outputRoom } from "./output-room.mjs";
@@ -1399,18 +1343,6 @@ export function apiRequestBody(anthropicBody, { apiKey = false, effective = effe
   const claudeSkills = loadClaudeCodeSkills();
   if (claudeSkills && !system.some((block) => String(block?.text || "").startsWith("<claude_code_skills>"))) {
     system.push({ type: "text", text: claudeSkills });
-  }
-  // §71 2026-11-07 — Always-apply skills: inline the full body of each
-  // SKILL.md named in ALWAYS_APPLY_SKILLS so the model sees the content
-  // directly instead of being told to Read the files first (which it
-  // demonstrably fails to do; see loadAlwaysApplySkills header). Idempotent
-  // via the `<always_apply_skills>` opener check so the engine's own copy, a retry,
-  // or a second turn never duplicates the block.
-  // §73: the check covers messages too — the engine's first user message already
-  // carries the block on every engine-routed chat, so adding it here doubled it.
-  const alwaysApply = loadAlwaysApplyBlock();
-  if (alwaysApply && !bodyHasAlwaysBlock(system, body.messages)) {
-    system.push({ type: "text", text: alwaysApply });
   }
   body.system = system;
 

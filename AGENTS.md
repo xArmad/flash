@@ -102,7 +102,7 @@ and in-flight turns, not any provider's request shapes.
   compaction/reload behaviour without a special case.
 - **One source per fact** (a second copy has drifted every time so far):
   live module set = derived from imports (`hot-reload-modules.mjs`); account ids
-  (`account-ids.mjs`); always-apply skills (`always-skills.mjs`); workbench patch
+  (`account-ids.mjs`); workbench patch
   lock (`workbench-lock.mjs`); account routing, limit detection and cooldowns for
   BOTH providers (`routing.mjs`); the supervisor's code list
   (`supervisor-code.json`, hash in `supervisor-rev.mjs`); which Claude models

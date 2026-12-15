@@ -1,5 +1,19 @@
 # Changes
 
+## 2026-12-15 - 248: the always-apply skills rule is removed
+
+**Owner.** "can u remove the always read skills rule from flash, i don't want it anymore".
+
+**Change.** The Claude route no longer adds the `<always_apply_skills>` block (the first
+4 KiB of 11 skills) to every request: the injection in `claude-desktop.mjs`,
+`bridge/always-skills.mjs` and its proof `_proof_s71_always_skills.mjs` are deleted, and
+the Cursor plugin `~/.cursor/plugins/local/always-skills` (its always-applied rule) is
+removed. The ordinary `<claude_code_skills>` list (names and descriptions, read on demand)
+is unchanged.
+
+**Proof.** A built Claude request has no `<always_apply_skills>` block; `_proof_e2_claude_skills`
+8/8 (skills list still sent); `_proof_s74d_logic` 11/11; undefined names 0; reload preflight 0.
+
 ## 2026-12-15 - 247: every model gets its real context and efforts; Oathbreaker abliterated DeepSeek added
 
 **Owner.** "add oath breakers deepseek v4.1 flash 1214 abliterated api to flash ... name it

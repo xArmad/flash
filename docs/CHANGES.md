@@ -1,5 +1,30 @@
 # Changes
 
+## 2026-12-15 - 250: a subagent's tab shows the effort it really runs at
+
+**Owner.** "the cursor UI of the effort level of models are mismatched": parent cards said
+"DeepSeek V4.1 Flash 1214 High", the child tab's picker said Off.
+
+**Measured.** The four audit children were spawned as `2d8a5bfb585a2eb4-1m-high`; the engine
+sent `reasoning_effort: high` on all 127 of their calls. Cursor saved each child composer
+with `selectedModels[0].parameters` = `context=1m, reasoning=off`. Cause, read from this
+Cursor build: the child's config goes through `_resolveChildModelConfig` →
+`fixupModelConfigForCurrentFlag` → `resolveSelectedModelsFromModelName`, which maps the name
+to its catalogue row and hard-codes `parameters: []`, so the row default (Off) shows and a
+follow-up typed in that tab is sent at Off.
+
+**Change.** `bridge/patch-child-effort.mjs` replaces that one method (matched by shape, in
+the IDE and agent/glass bundles) so a name that is a variant's `legacySlug` resolves through
+Cursor's own `pickVariantForLegacySlug` to that variant's parameters. Any other name keeps
+`parameters: []`. The Flash extension runs it at startup with the other workbench patchers;
+`patch-state.mjs` reports it in the panel.
+
+**Proof.** `_proof_s250_child_effort` 9/9: C1 shows the unpatched method returning `[]` for
+`<row>-1m-high` (the bug); C3 the patched one returns `reasoning=<level>` for off/low/high/max;
+C4 other names unchanged; C6 revert is byte-exact; C8 the installed bundles have the shape
+once and the patch evaluates. Both live bundles patched and parse as modules. Offline suite
+138/138. Takes effect on the next Cursor window reload.
+
 ## 2026-12-15 - 249: an empty Claude ending is recorded with what Claude was answering
 
 **Owner.** "Why do chats keep prematurely ending?" (chat `c0be5b52`, ended twice).

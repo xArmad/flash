@@ -663,6 +663,9 @@ const WORKBENCH_PATCHERS = Object.freeze([
   { script: "patch-chat-usage-strip.mjs", args: [] },
   { script: "patch-chat-usage-strip.mjs", args: ["--glass"] },
   { script: "patch-context-usage.mjs", args: [] },
+  // §250: a subagent's tab takes the effort its model slug names.
+  { script: "patch-child-effort.mjs", args: [] },
+  { script: "patch-child-effort.mjs", args: ["--glass"] },
 ]);
 
 function runWorkbenchPatchers(patchers = WORKBENCH_PATCHERS) {

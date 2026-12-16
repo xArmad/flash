@@ -80,6 +80,30 @@ export const PATCHES = Object.freeze({
     },
     ok: ["patched-current", "patched-stale"],
   },
+  "child-effort": {
+    label: "Subagent effort label",
+    detail: "a subagent's tab takes the effort its model slug names (IDE window)",
+    states: {
+      patched: "On",
+      unpatched: "Off, will be applied",
+      unknown: "Off: this Cursor build changed how a subagent's model is resolved",
+      mixed: "Off: this Cursor build has the target code twice, so it is not touched",
+      missing: "Off: this Cursor build has no chat bundle where the patch expects it",
+    },
+    ok: ["patched"],
+  },
+  "child-effort-glass": {
+    label: "Subagent effort label (agent window)",
+    detail: "a subagent's tab takes the effort its model slug names (agent window)",
+    states: {
+      patched: "On",
+      unpatched: "Off, will be applied",
+      unknown: "Off: this Cursor build changed how a subagent's model is resolved",
+      mixed: "Off: this Cursor build has the target code twice, so it is not touched",
+      missing: "Off: this Cursor build has no agent bundle where the patch expects it",
+    },
+    ok: ["patched"],
+  },
   extension: {
     label: "Flash extension",
     detail: "the status-bar pill and its controls inside Cursor",

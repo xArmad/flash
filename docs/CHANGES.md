@@ -1,5 +1,31 @@
 # Changes
 
+## 2026-12-16 - 251: a chat is never answered by another model
+
+**Owner.** Three subagents stuck on "Planning next moves" since the outage, then: "Why would
+it divert to subq savant? that should not be an option/feature. Imagine Im doing work with
+opus 5.5 and then it suddenly diverts to opus 4.6, that can break my work."
+
+**Measured.** With all five DeepSeek accounts out, the engine diverted these turns to SubQ
+Savant (setting `model_rescues`, seeded 2026-11-20 for a test gate). It sent DeepSeek's
+`off` effort; SubQ answered 400 "Thinking cannot be disabled for this model". That 400 does
+not cool a row, so the hold saw SubQ "available" and re-sent the same request about every
+2 s from 08:49Z to past 13:09Z.
+
+**Change** (engine `407695d`).
+- The divert is gone: no `Divert` outcome, no rescue lookup, no `model_rescues` setting
+  (migration 0012 deletes the stored row). An exhausted model holds for its own reset or
+  ends with the named reason.
+- `model_fallbacks` can only add another account of the same model; the host-wide
+  `opencode.ai -> DeepSeek Direct` entry no longer reaches SubQ chats.
+- A row that does not publish the requested effort gets its own default level.
+
+**Proof.** `an_exhausted_chain_never_switches_to_another_model` and
+`an_override_to_another_model_never_joins_the_chain` fail on the previous code (run in a
+worktree at HEAD) and pass now; `a_handed_over_level_...` fails without the effort fix.
+Engine lib suite 522/522 (one earlier run had a single failure in an unrelated paused-clock
+network test; it passed 4/4 alone and on the full rerun).
+
 ## 2026-12-16 - 250b: the subagent effort label, second site; it needs a window reload
 
 **Owner.** After the judge's next turn spawned more subagents: "there's still a mismatch with the

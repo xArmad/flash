@@ -18,7 +18,77 @@
  * unpatched base changes (a Cursor update), never left behind on an old build.
  */
 import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { execFileSync } from "node:child_process";
+
+/**
+ * The `resources\app` folder of the Cursor build that actually runs.
+ *
+ * Measured 2026-12-16: Cursor 3.33.34 updated itself into
+ * `%LOCALAPPDATA%\Programs\cursor\_\` and runs from there
+ * (`_\Cursor.exe`, every Cursor process), while
+ * `Programs\cursor\resources\app` still holds the previous build, 3.33.23,
+ * which nothing loads. Every patcher wrote to that dead copy for nine days:
+ * patches were "applied" and Cursor never saw them.
+ *
+ * Order: a running Cursor.exe's own folder; else the install with the highest
+ * `package.json` version among the known layouts. `FLASH_CURSOR_APP` overrides
+ * (proofs).
+ */
+export function cursorAppRoot({ running, base = defaultInstallBase() } = {}) {
+  if (process.env.FLASH_CURSOR_APP) return process.env.FLASH_CURSOR_APP;
+  // Only a running Cursor inside `base` counts: a proof that points
+  // LOCALAPPDATA at a sandbox must never resolve to the real install.
+  const inBase = (exe) => path.resolve(exe).toLowerCase().startsWith(path.resolve(base).toLowerCase() + path.sep);
+  for (const exe of (running ?? runningCursorExes()).filter(inBase)) {
+    const app = path.join(path.dirname(exe), "resources", "app");
+    if (fs.existsSync(path.join(app, "package.json"))) return app;
+  }
+  const candidates = [path.join(base, "_", "resources", "app"), path.join(base, "resources", "app")]
+    .filter((app) => fs.existsSync(path.join(app, "package.json")))
+    .map((app) => ({ app, version: appVersion(app) }));
+  candidates.sort((a, b) => compareVersions(b.version, a.version));
+  return candidates[0]?.app || path.join(base, "resources", "app");
+}
+
+export function defaultInstallBase() {
+  return path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"), "Programs", "cursor");
+}
+
+function appVersion(app) {
+  try { return String(JSON.parse(fs.readFileSync(path.join(app, "package.json"), "utf8")).version || "0"); } catch { return "0"; }
+}
+
+export function compareVersions(a, b) {
+  const x = String(a).split(".").map(Number);
+  const y = String(b).split(".").map(Number);
+  for (let i = 0; i < Math.max(x.length, y.length); i += 1) {
+    const d = (x[i] || 0) - (y[i] || 0);
+    if (d) return d;
+  }
+  return 0;
+}
+
+/** Executable paths of running Cursor.exe processes (Windows); [] elsewhere or on error. */
+export function runningCursorExes() {
+  if (process.platform !== "win32") return [];
+  try {
+    const out = execFileSync(
+      "powershell",
+      ["-NoProfile", "-NonInteractive", "-Command", "Get-CimInstance Win32_Process -Filter \"Name='Cursor.exe'\" | Select-Object -ExpandProperty ExecutablePath -Unique"],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], windowsHide: true, timeout: 20_000 },
+    );
+    return out.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+/** A path under the running build's `out\vs\workbench`. */
+export function workbenchFile(name) {
+  return path.join(cursorAppRoot(), "out", "vs", "workbench", name);
+}
 
 export function cursorProcesses() {
   if (process.platform !== "win32") return [];

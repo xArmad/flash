@@ -150,7 +150,7 @@ check("C7 a build with another shape, or no import, is refused", () => {
   assert.equal(apply(bundle.replace("?a:o;return{modelName:", "?o:a;return{modelName:")).changed, false);
 });
 
-const WB = path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"), "Programs", "Cursor", "resources", "app", "out", "vs", "workbench");
+const WB = path.join((await import("./cursor-patch-lib.mjs")).cursorAppRoot(), "out", "vs", "workbench");
 for (const file of ["workbench.desktop.main.js", "workbench.glass.main.js"]) {
   const p = path.join(WB, file);
   if (!fs.existsSync(p)) { console.log(`SKIP live ${file}: not installed`); continue; }

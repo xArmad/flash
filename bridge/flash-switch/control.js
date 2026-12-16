@@ -322,8 +322,39 @@ function supervisorLine(status) {
   return `<p class="skillcap warn">${escapeHtml(text)}</p>`;
 }
 
+/**
+ * `resources\app` of the Cursor build that runs. Cursor 3.33.34 updated itself
+ * into `Programs\cursor\_\` and runs from there while `Programs\cursor\resources`
+ * kept the old 3.33.23 build (measured 2026-12-16), so a fixed path reads a
+ * copy nothing loads. Same rule as `cursor-patch-lib.mjs` `cursorAppRoot`,
+ * without its process query (this runs in the extension host every 30 s):
+ * the higher `package.json` version wins.
+ */
+function cursorAppRoot(env = process.env, fsImpl = require("fs"), pathImpl = require("path")) {
+  if (env.FLASH_CURSOR_APP) return env.FLASH_CURSOR_APP;
+  const base = pathImpl.join(env.LOCALAPPDATA || "", "Programs", "cursor");
+  const version = (app) => {
+    try { return String(JSON.parse(fsImpl.readFileSync(pathImpl.join(app, "package.json"), "utf8")).version || "0"); } catch { return null; }
+  };
+  const newer = (a, b) => {
+    const x = a.split(".").map(Number);
+    const y = b.split(".").map(Number);
+    for (let i = 0; i < Math.max(x.length, y.length); i += 1) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0);
+    return false;
+  };
+  let best = null;
+  const candidates = [pathImpl.join(base, "_", "resources", "app"), pathImpl.join(base, "resources", "app")];
+  for (const app of candidates) {
+    const v = version(app);
+    if (v !== null && (!best || newer(v, best.v))) best = { app, v };
+  }
+  if (best) return best.app;
+  // No package.json to compare: the first layout that exists.
+  return candidates.find((app) => fsImpl.existsSync(app)) || pathImpl.join(base, "resources", "app");
+}
+
 function skillCapStatus(env = process.env, fsImpl = require("fs"), pathImpl = require("path")) {
-  const target = pathImpl.join(env.LOCALAPPDATA || "", "Programs", "Cursor", "resources", "app", "extensions", "cursor-agent-exec", "dist", "main.js");
+  const target = pathImpl.join(cursorAppRoot(env, fsImpl, pathImpl), "extensions", "cursor-agent-exec", "dist", "main.js");
   const stateDir = pathImpl.join(env.PROGRAMDATA || "C:\\ProgramData", "reversecursor");  // §74d: the 9.8 MB bundle is read only when its size+mtime changed since the
   // last paint (this ran synchronously in the extension host every 30 s).
   let patch = "missing";
@@ -337,8 +368,11 @@ function skillCapStatus(env = process.env, fsImpl = require("fs"), pathImpl = re
   } else if (stamp) {
     try {
       const src = fsImpl.readFileSync(target, "utf8");
-      if (src.includes("function Nv(e){return(0,Re.Ti)(e,9e15)}")) patch = "on";
-      else if (src.includes("function Nv(e){return(0,Re.Ti)(e,1536)}")) patch = "off";
+      // By shape, not by one build's minified name (3.30.8 called it `Nv`,
+      // 3.33.34 calls it `Hx`): the same rule as skill-cap-shape.mjs.
+      const caps = [...src.matchAll(/function\s*[A-Za-z_$][\w$]*\s*\(\s*([A-Za-z_$][\w$]*)\s*\)\s*\{\s*return\s*(?:\(\s*0\s*,\s*(?:[A-Za-z_$][\w$]*\s*\.\s*)*[A-Za-z_$][\w$]*\s*\)\s*\(\s*\1\s*,\s*(1536|9e15)\s*\)|\1\s*\.\s*(?:slice|substring)\s*\(\s*0\s*,\s*(1536|9e15)\s*\))\s*;?\s*\}/g)]
+        .map((m) => m[2] || m[3]);
+      if (caps.length === 1) patch = caps[0] === "9e15" ? "on" : "off";
       else patch = "unknown";
       skillCapPatchCache = { stamp, patch };
     } catch { /* missing */ }

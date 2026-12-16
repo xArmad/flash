@@ -54,18 +54,9 @@ import {
 } from "./cursor-patch-lib.mjs";
 import { recordPatch } from "./patch-state.mjs";
 import { capState, findCaps, swapped } from "./skill-cap-shape.mjs";
+import { cursorAppRoot } from "./cursor-patch-lib.mjs";
 
-const TARGET = path.join(
-  process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"),
-  "Programs",
-  "Cursor",
-  "resources",
-  "app",
-  "extensions",
-  "cursor-agent-exec",
-  "dist",
-  "main.js",
-);
+const TARGET = path.join(cursorAppRoot(), "extensions", "cursor-agent-exec", "dist", "main.js");
 const BACKUP = TARGET + ".bak-skill-desc-cap";
 
 /**

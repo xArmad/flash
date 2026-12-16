@@ -50,7 +50,7 @@ try {
 
   // ---- U3 skill-cap status cache ----
   const lad = path.join(root, "lad");
-  const target = path.join(lad, "Programs", "Cursor", "resources", "app", "extensions", "cursor-agent-exec", "dist", "main.js");
+  const target = path.join(lad, "Programs", "cursor", "resources", "app", "extensions", "cursor-agent-exec", "dist", "main.js");
   fs.mkdirSync(path.dirname(target), { recursive: true });
   fs.writeFileSync(target, "var a=1;function Nv(e){return(0,Re.Ti)(e,9e15)}var b=2;");
   let reads = 0;

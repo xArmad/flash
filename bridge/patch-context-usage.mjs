@@ -165,20 +165,11 @@ import {
   rebaseBackup,
   removeIifeLines,
   writeFailure,
+  workbenchFile,
 } from "./cursor-patch-lib.mjs";
 import { recordPatch } from "./patch-state.mjs";
 
-const DEFAULT_TARGET = path.join(
-  process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"),
-  "Programs",
-  "Cursor",
-  "resources",
-  "app",
-  "out",
-  "vs",
-  "workbench",
-  "workbench.desktop.main.js",
-);
+const DEFAULT_TARGET = workbenchFile("workbench.desktop.main.js");
 
 // Sentinel: Cursor 3.30.8 moved the popover under the composer slot
 // `.composer-context-usage-tray-slot` and dropped the old

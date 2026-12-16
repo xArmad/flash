@@ -113,34 +113,15 @@ import {
   readTarget,
   rebaseBackup,
   removeIifeLines,
+  workbenchFile,
   writeFailure,
 } from "./cursor-patch-lib.mjs";
 
-const DEFAULT_TARGET = path.join(
-  process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"),
-  "Programs",
-  "Cursor",
-  "resources",
-  "app",
-  "out",
-  "vs",
-  "workbench",
-  "workbench.desktop.main.js",
-);
+const DEFAULT_TARGET = workbenchFile("workbench.desktop.main.js");
 
 // Cursor 3.30's agent/glass window loads a separate workbench bundle. The
 // IDE patch above never reaches it, so the agent usage card stays native.
-const DEFAULT_GLASS_TARGET = path.join(
-  process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"),
-  "Programs",
-  "Cursor",
-  "resources",
-  "app",
-  "out",
-  "vs",
-  "workbench",
-  "workbench.glass.main.js",
-);
+const DEFAULT_GLASS_TARGET = workbenchFile("workbench.glass.main.js");
 
 // §69l 2026-11-06 — anchor is now a presence check only. The IIFE no longer
 // attaches to the composer wrapper; it hijacks Cursor's native usage footer

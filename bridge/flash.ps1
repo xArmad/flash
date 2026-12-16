@@ -511,10 +511,23 @@ function Write-EnsureResult([string]$State, [string]$Reason = "") {
 # it last refused.
 function Get-SkillCapStatus {
     $stateDir = Join-Path $env:PROGRAMDATA "reversecursor"
-    $target = Join-Path $env:LOCALAPPDATA "Programs\Cursor\resources\app\extensions\cursor-agent-exec\dist\main.js"
+    # The running Cursor build: Cursor 3.33.34 updated itself into
+    # Programs\cursor\_\ and runs from there; Programs\cursor\resources kept
+    # the old build (2026-12-16). Same rule as cursor-patch-lib.mjs cursorAppRoot.
+    $base = Join-Path $env:LOCALAPPDATA "Programs\cursor"
+    $app = Join-Path $base "resources\app"
+    $best = $null
+    foreach ($candidate in @((Join-Path $base "_\resources\app"), (Join-Path $base "resources\app"))) {
+        $pkg = Join-Path $candidate "package.json"
+        if (-not (Test-Path -LiteralPath $pkg)) { continue }
+        try { $v = [version]((Get-Content -LiteralPath $pkg -Raw | ConvertFrom-Json).version) } catch { continue }
+        if ($null -eq $best -or $v -gt $best) { $best = $v; $app = $candidate }
+    }
+    $target = Join-Path $app "extensions\cursor-agent-exec\dist\main.js"
     $patchOn = $false
     if (Test-Path -LiteralPath $target) {
-        $patchOn = [bool](Select-String -LiteralPath $target -SimpleMatch "function Nv(e){return(0,Re.Ti)(e,9e15)}" -Quiet)
+        # By shape, not one build's minified name (3.30.8: Nv, 3.33.34: Hx).
+        $patchOn = [bool](Select-String -LiteralPath $target -Pattern 'function\s*[A-Za-z_$][\w$]*\s*\(\s*([A-Za-z_$][\w$]*)\s*\)\s*\{\s*return\s*\(\s*0\s*,\s*(?:[A-Za-z_$][\w$]*\s*\.\s*)*[A-Za-z_$][\w$]*\s*\)\s*\(\s*\1\s*,\s*9e15\s*\)' -Quiet)
     }
     $watcherPid = 0
     $pidPath = Join-Path $stateDir "skill-cap-watcher.pid"

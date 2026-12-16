@@ -59,6 +59,7 @@ const TEST_DOUBLES = [
   "OutageProvider",
   "PhasedProvider",
   "RefusingProvider",
+  "RefusesTheRequest",
   // inference.rs: `InferenceRegistry::ask`'s quota double (records llm_calls).
   "RecordingQuotaProvider",
   // live_two_go_accounts.rs: the hand-run, #[ignore]d live proof's doubles.

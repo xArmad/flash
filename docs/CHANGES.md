@@ -1,6 +1,13 @@
 # Changes
 
-## 2026-12-16 - 251: a chat is never answered by another model
+## 2026-12-16 - 252: Cursor patches land in the build that actually runs
+
+**Owner.** "the mismatch effort level is still there" (a subagent made after the reload still
+showed Off).
+
+**Measured.** Cursor 3.33.34 updated itself into `%LOCALAPPDATA%\Programs\cursor\_\` and every
+Cursor process runs `_\Cursor.exe`. `Programs\cursor\resources\app` still holds
+[… 1342 more chars omitted from older history …]
 
 **Owner.** Three subagents stuck on "Planning next moves" since the outage, then: "Why would
 it divert to subq savant? that should not be an option/feature. Imagine Im doing work with

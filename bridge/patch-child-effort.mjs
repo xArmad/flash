@@ -35,13 +35,10 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { cursorProcesses, emit, fileInfo, parsePatchArgs, readTarget, rebaseBackup, writeFailure } from "./cursor-patch-lib.mjs";
+import { cursorAppRoot, cursorProcesses, emit, fileInfo, parsePatchArgs, readTarget, rebaseBackup, writeFailure } from "./cursor-patch-lib.mjs";
 import { recordPatch } from "./patch-state.mjs";
 
-const WORKBENCH = path.join(
-  process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"),
-  "Programs", "Cursor", "resources", "app", "out", "vs", "workbench",
-);
+const WORKBENCH = path.join(cursorAppRoot(), "out", "vs", "workbench");
 const DEFAULT_TARGET = path.join(WORKBENCH, "workbench.desktop.main.js");
 const DEFAULT_GLASS_TARGET = path.join(WORKBENCH, "workbench.glass.main.js");
 const MARK = "/*flash-slug-params*/";

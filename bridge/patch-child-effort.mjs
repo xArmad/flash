@@ -52,6 +52,18 @@ const ORIGINAL_RE = /resolveSelectedModelsFromModelName\(([\w$]+),([\w$]+)=this\
 const PATCHED_RE = /resolveSelectedModelsFromModelName\([\w$]+,[\w$]+=this\.getAvailableDefaultModels\(\)\)\{\/\*flash-slug-params\*\/[^\n]*?\/\*\/flash-slug-params\*\/\}/g;
 const PICK_RE = /pickVariantForLegacySlug\$\w+ as ([\w$]+)[,}]/;
 
+// Second site, in _resolveChildModelConfig: when the resolved model ids equal
+// the parent's, Cursor keeps the PARENT's selectedModels, so the parent's
+// level (e.g. Off from the picker) wins over the level the child's slug names.
+//   l=o&&a&&a.length===o.length&&o.every((c,d)=>c.modelId===a[d].modelId)?a:o;return{modelName:
+// Patched: keep the parent's entry only when the resolved one carries no
+// parameters of its own (a plain row name), exactly the old behaviour then.
+const KEEP_RE = /([\w$]+)=([\w$]+)&&([\w$]+)&&\3\.length===\2\.length&&\2\.every\(\(([\w$]+),([\w$]+)\)=>\4\.modelId===\3\[\5\]\.modelId\)\?\3:\2;return\{modelName:/g;
+const KEEP_MARK = "/*flash-child-params*/";
+const KEEP_PATCHED_RE = /\/\*flash-child-params\*\/([\w$]+)=([\w$]+)&&([\w$]+)&&\3\.length===\2\.length&&\2\.every\(\(([\w$]+),([\w$]+)\)=>\4\.modelId===\3\[\5\]\.modelId&&!\(\4\.parameters&&\4\.parameters\.length\)\)\?\3:\2;return\{modelName:/g;
+const keepPatched = ([, l, o, a, c, d]) => `${KEEP_MARK}${l}=${o}&&${a}&&${a}.length===${o}.length&&${o}.every((${c},${d})=>${c}.modelId===${a}[${d}].modelId&&!(${c}.parameters&&${c}.parameters.length))?${a}:${o};return{modelName:`;
+const keepOriginal = ([, l, o, a, c, d]) => `${l}=${o}&&${a}&&${a}.length===${o}.length&&${o}.every((${c},${d})=>${c}.modelId===${a}[${d}].modelId)?${a}:${o};return{modelName:`;
+
 /** The patched method for one build's identifiers. */
 export function patchedBody({ e, t, i, n }, pick) {
   const name = (v) => `${v}`;
@@ -65,12 +77,18 @@ export function patchedBody({ e, t, i, n }, pick) {
 export function inspect(src) {
   const original = [...src.matchAll(ORIGINAL_RE)];
   const patched = [...src.matchAll(PATCHED_RE)];
+  const keep = [...src.matchAll(KEEP_RE)];
+  const keepPatchedHits = [...src.matchAll(KEEP_PATCHED_RE)];
   const pick = PICK_RE.exec(src)?.[1] || null;
   let state = "unknown";
-  if (patched.length === 1 && original.length === 0) state = "patched";
-  else if (original.length === 1 && patched.length === 0) state = "unpatched";
-  else if (original.length + patched.length > 1) state = "mixed";
-  return { state, original, patched, pick };
+  const bothPatched = patched.length === 1 && original.length === 0 && keepPatchedHits.length === 1 && keep.length === 0;
+  const bothOriginal = original.length === 1 && patched.length === 0 && keep.length === 1 && keepPatchedHits.length === 0;
+  // A bundle patched by the first version (method only) still counts as unpatched for the second site.
+  const firstOnly = patched.length === 1 && original.length === 0 && keep.length === 1 && keepPatchedHits.length === 0;
+  if (bothPatched) state = "patched";
+  else if (bothOriginal || firstOnly) state = "unpatched";
+  else if (original.length + patched.length > 1 || keep.length + keepPatchedHits.length > 1) state = "mixed";
+  return { state, original, patched, keep, keepPatched: keepPatchedHits, pick, firstOnly };
 }
 
 export function apply(src) {
@@ -78,12 +96,17 @@ export function apply(src) {
   if (found.state === "patched") return { src, changed: false, state: "patched" };
   if (found.state !== "unpatched") return { src, changed: false, state: found.state, reason: "shape-not-found-or-ambiguous" };
   if (!found.pick) return { src, changed: false, state: "unknown", reason: "pickVariantForLegacySlug-import-missing" };
-  const m = found.original[0];
-  const body = patchedBody({ e: m[1], t: m[2], i: m[3], n: m[4] }, found.pick);
-  return { src: src.replace(m[0], body), changed: true, state: "patched", original: m[0] };
+  let next = src;
+  if (!found.firstOnly) {
+    const m = found.original[0];
+    next = next.replace(m[0], patchedBody({ e: m[1], t: m[2], i: m[3], n: m[4] }, found.pick));
+  }
+  const k = found.keep[0];
+  next = next.replace(k[0], keepPatched(k));
+  return { src: next, changed: true, state: "patched" };
 }
 
-/** Undo: rebuild the original method from the patched one's identifiers. */
+/** Undo: rebuild both original sites from the patched ones' identifiers. */
 export function revert(src) {
   const found = inspect(src);
   if (found.state !== "patched") return { src, changed: false, state: found.state };
@@ -94,7 +117,8 @@ export function revert(src) {
   if (!head || !inner || !arrow) return { src, changed: false, state: "mixed", reason: "cannot-parse-patched" };
   const [e, t, i, n] = [head[1], head[2], inner[1], arrow[1]];
   const original = `resolveSelectedModelsFromModelName(${e},${t}=this.getAvailableDefaultModels()){const ${i}=this.normalizeModelList(${e});return ${i}.length===0?[]:${i}.map(${n}=>({modelId:${t}.length>0?this.resolveToCatalogName(${n},${t}):${n},parameters:[]}))}`;
-  return { src: src.replace(text, original), changed: true, state: "unpatched" };
+  const kp = found.keepPatched[0];
+  return { src: src.replace(text, original).replace(kp[0], keepOriginal(kp)), changed: true, state: "unpatched" };
 }
 
 function parseArgs(argv) {

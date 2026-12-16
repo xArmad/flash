@@ -1,5 +1,28 @@
 # Changes
 
+## 2026-12-16 - 250b: the subagent effort label, second site; it needs a window reload
+
+**Owner.** After the judge's next turn spawned more subagents: "there's still a mismatch with the
+new subagents made".
+
+**Measured.** All 10 children created after the 05:39Z patch still saved `reasoning: off`. Two
+reasons. (1) No Cursor window had reloaded since the patch (renderer logs: last extension-host
+start 23:16 local, the patch wrote at 23:39), so every window still ran the unpatched code in
+memory. (2) A second site the first patch missed: `_resolveChildModelConfig` keeps the PARENT's
+`selectedModels` whenever the resolved model ids equal the parent's. The parent here also ran on
+the DeepSeek row at Off, so the parent's Off replaced the level the child's slug named even with
+the first fix loaded.
+
+**Change.** `patch-child-effort.mjs` now also edits that one condition: the parent's entry is kept
+only when the resolved entry carries no parameters of its own (a plain row name, the old
+behaviour). A bundle carrying only the first version is upgraded in place. Both live bundles
+re-patched; both parse.
+
+**Proof.** `_proof_s250_child_effort` 13/13. New: C0 runs Cursor's own `_resolveChildModelConfig`
+text with an Off parent on the same row and a `-1m-high` child and gets `off` (the live bug); C9
+the patched pair gets low/high/max; C10 a plain row name still inherits the parent (off, or high
+from a high parent); C11 the first-version bundle upgrades to the same bytes.
+
 ## 2026-12-15 - 250: a subagent's tab shows the effort it really runs at
 
 **Owner.** "the cursor UI of the effort level of models are mismatched": parent cards said

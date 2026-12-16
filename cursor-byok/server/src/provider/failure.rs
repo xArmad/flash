@@ -114,15 +114,14 @@ impl RouteAvailability {
     }
 }
 
-/// Facts the classifier does not own: where the chain stands, whether a
-/// rescue row is configured, what this turn already tried, and whether the
-/// client is still there.
+/// Facts the classifier does not own: where the chain stands, what this turn
+/// already tried, and whether the client is still there. There is no rescue to
+/// another model (owner, 2026-12-16): an exhausted chain holds or ends.
 pub(crate) struct DecisionContext<'a> {
     pub(crate) route_id: &'a str,
     pub(crate) chain: &'a [String],
     pub(crate) cursor: usize,
     pub(crate) cooldowns: &'a dyn Fn(&str, u64) -> RouteAvailability,
-    pub(crate) rescue: Option<&'a str>,
     pub(crate) attempts: &'a [String],
     pub(crate) now_ms: u64,
     pub(crate) emitted: bool,
@@ -136,7 +135,6 @@ pub(crate) struct DecisionContext<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DecisionOutcome {
     RetrySameGroup,
-    Divert,
     Hold,
     Terminal,
 }
@@ -273,7 +271,7 @@ pub(crate) fn should_hand_over(error: &crate::Error, on_fallback: bool) -> bool 
 }
 
 /// The single decision. `retry_same_group` is the loop's "stay on this row";
-/// `Divert`/`Hold`/`Terminal` end the walk into another path.
+/// `Hold`/`Terminal` end the walk into another path.
 pub(crate) fn decide(failure: &Failure, context: &DecisionContext<'_>) -> Decision {
     if context.cancellation || context.emitted {
         return Decision::outcome(DecisionOutcome::Terminal);
@@ -448,19 +446,6 @@ pub(crate) fn next_meter_blocked(context: &DecisionContext<'_>) -> Option<String
 fn exhausted_decision(context: &DecisionContext<'_>) -> Decision {
     let cap = context.now_ms.saturating_add(EXHAUSTION_HOLD_CAP_MS);
     let until = earliest_reset(context).map(|reset| reset.min(cap));
-    if let Some(rescue) = context.rescue {
-        let available = (context.cooldowns)(rescue, context.now_ms);
-        if !context.attempts.iter().any(|route| route == rescue)
-            && available.at_ms(context.now_ms).is_none()
-        {
-            return Decision {
-                outcome: DecisionOutcome::Divert,
-                target: Some(rescue.to_owned()),
-                hold_until_ms: None,
-                wait_ms: None,
-            };
-        }
-    }
     // Nothing has no cooldown. Before ending or holding the turn, spend one
     // attempt on a row the METER alone is holding back: a cached reading is not
     // the provider's answer, and one live call settles it (2026-12-11: a key
@@ -634,7 +619,6 @@ mod tests {
     fn context<'a>(
         route: &'a str,
         chain: &'a [String],
-        rescue: Option<&'a str>,
         attempts: &'a [String],
         now_ms: u64,
     ) -> DecisionContext<'a> {
@@ -643,7 +627,6 @@ mod tests {
             chain,
             cursor: 0,
             cooldowns: &free_cooldowns,
-            rescue,
             attempts,
             now_ms,
             emitted: false,
@@ -666,7 +649,7 @@ mod tests {
         assert_eq!(failure.status, Some(402));
         let chain = vec!["go-1".to_string()];
         let attempts = vec!["go-1".to_string()];
-        let decision = decide(&failure, &context("go-1", &chain, None, &attempts, 1_000_000));
+        let decision = decide(&failure, &context("go-1", &chain, &attempts, 1_000_000));
         assert_ne!(decision.outcome, DecisionOutcome::RetrySameGroup);
         let health = crate::provider::RouteHealth::new();
         assert!(
@@ -695,7 +678,7 @@ mod tests {
         assert_eq!(header.retry_after_ms, Some(30_000));
         let chain = vec!["go-2".to_string(), "go-3".to_string()];
         let attempts = vec!["go-2".to_string()];
-        let decision = decide(&header, &context("go-2", &chain, None, &attempts, 1_000_000));
+        let decision = decide(&header, &context("go-2", &chain, &attempts, 1_000_000));
         assert_eq!(decision.outcome, DecisionOutcome::RetrySameGroup);
         assert_eq!(
             decision.target.as_deref(),
@@ -721,7 +704,7 @@ mod tests {
         assert!(!failure.kind.cools_route(), "a rate limit is not exhaustion");
         let chain = vec!["go-4".to_string()];
         let attempts = vec!["go-4".to_string()];
-        let decision = decide(&failure, &context("go-4", &chain, None, &attempts, 1_000_000));
+        let decision = decide(&failure, &context("go-4", &chain, &attempts, 1_000_000));
         assert_eq!(decision.outcome, DecisionOutcome::RetrySameGroup);
         assert_eq!(decision.target.as_deref(), Some("go-4"));
         let wait = decision.wait_ms.expect("the retry waits");
@@ -778,7 +761,7 @@ mod tests {
         );
         assert_eq!(failure.kind, FailureKind::RateLimit);
         let chain = vec!["go-4".to_string()];
-        let decision = decide(&failure, &context("go-4", &chain, None, &[], 1_000_000));
+        let decision = decide(&failure, &context("go-4", &chain, &[], 1_000_000));
         assert_eq!(decision.outcome, DecisionOutcome::RetrySameGroup);
         assert_eq!(decision.target.as_deref(), Some("go-4"));
         let wait = decision.wait_ms.expect("the retry waits");
@@ -794,7 +777,7 @@ mod tests {
         );
         assert_eq!(quota.kind, FailureKind::Quota);
         let chain = vec!["go-1".to_string(), "go-2".to_string()];
-        let decision = decide(&quota, &context("go-1", &chain, None, &[], 1_000_000));
+        let decision = decide(&quota, &context("go-1", &chain, &[], 1_000_000));
         assert_eq!(decision.outcome, DecisionOutcome::RetrySameGroup);
         assert_eq!(decision.target.as_deref(), Some("go-2"), "a quota window hops");
     }
@@ -822,7 +805,7 @@ mod tests {
         );
         let chain = vec!["go-1".to_string(), "go-2".to_string()];
         // First attempt, no retries spent: it must already target the next row.
-        let context = context("go-1", &chain, None, &[], 1_000_000);
+        let context = context("go-1", &chain, &[], 1_000_000);
         let decision = decide(&failure, &context);
         assert_eq!(decision.outcome, DecisionOutcome::RetrySameGroup);
         assert_eq!(
@@ -858,7 +841,6 @@ mod tests {
             chain: &chain,
             cursor: 0,
             cooldowns: &cooldowns,
-            rescue: None,
             attempts: &attempts,
             now_ms: now,
             emitted: false,
@@ -902,7 +884,7 @@ mod tests {
             "go-1",
         );
         let chain = vec!["go-1".to_string()];
-        let mut context = context("go-1", &chain, None, &[], 1_000_000);
+        let mut context = context("go-1", &chain, &[], 1_000_000);
         context.rate_attempt = MAX_RATE_LIMIT_RETRIES;
         // No other row and no deadline: one honest terminal, never a hop loop.
         assert_eq!(decide(&failure, &context).outcome, DecisionOutcome::Terminal);
@@ -958,7 +940,7 @@ mod tests {
             None,
             "go-1",
         );
-        let mut context = context("go-1", &chain, None, &attempts, 1_000_000);
+        let mut context = context("go-1", &chain, &attempts, 1_000_000);
         let reserved = |_route: &str, _now: u64| RouteAvailability {
             cooling_until_ms: None,
             probe_reserved_until_ms: Some(1_030_000),
@@ -970,44 +952,35 @@ mod tests {
         assert_eq!(decision.hold_until_ms, Some(1_030_000));
     }
 
+    /// Owner, 2026-12-16: a chat runs on the model it picked or waits for it;
+    /// it is never answered by another model. An exhausted chain holds until
+    /// its own earliest reset, whatever other rows exist.
     #[test]
-    fn an_exhausted_chain_diverts_once_to_the_configured_rescue() {
+    fn an_exhausted_chain_holds_for_its_own_reset_and_never_switches_model() {
         let chain = vec!["go-1".to_string(), "go-2".to_string()];
         let attempts = vec!["go-1".to_string(), "go-2".to_string()];
-        let failure = classify_failure(
+        let mut failure = classify_failure(
             &crate::Error::Provider("no configured route".into()),
             None,
             None,
             "go-1",
         );
-        let mut failure = failure;
         failure.kind = FailureKind::NoRoute;
-        let mut context = context("go-1", &chain, Some("rescue"), &attempts, 1_000_000);
+        let mut context = context("go-1", &chain, &attempts, 1_000_000);
         let cooling = |_route: &str, _now: u64| RouteAvailability {
             cooling_until_ms: Some(1_500_000),
             probe_reserved_until_ms: None,
             metered: false,
         };
-        let available = |route: &str, _now: u64| {
-            if route == "rescue" {
-                RouteAvailability::AVAILABLE
-            } else {
-                RouteAvailability {
-                    cooling_until_ms: Some(1_500_000),
-                    probe_reserved_until_ms: None,
-                    metered: false,
-                }
-            }
-        };
-        context.cooldowns = &available;
+        context.cooldowns = &cooling;
         let decision = decide(&failure, &context);
-        assert_eq!(decision.outcome, DecisionOutcome::Divert);
-        assert_eq!(decision.target.as_deref(), Some("rescue"));
-        let _ = cooling;
+        assert_eq!(decision.outcome, DecisionOutcome::Hold);
+        assert_eq!(decision.hold_until_ms, Some(1_500_000));
+        assert_eq!(decision.target, None);
     }
 
     #[test]
-    fn a_cooling_rescue_is_never_called() {
+    fn a_cooling_chain_holds_until_its_reset() {
         let chain = vec!["go-1".to_string()];
         let attempts = vec!["go-1".to_string()];
         let mut failure = classify_failure(
@@ -1017,7 +990,7 @@ mod tests {
             "go-1",
         );
         failure.kind = FailureKind::NoRoute;
-        let mut context = context("go-1", &chain, Some("rescue"), &attempts, 1_000_000);
+        let mut context = context("go-1", &chain, &attempts, 1_000_000);
         let cooling = |_route: &str, _now: u64| RouteAvailability {
             cooling_until_ms: Some(1_200_000),
             probe_reserved_until_ms: None,
@@ -1035,7 +1008,7 @@ mod tests {
         let attempts = vec!["go-1".to_string()];
         let mut failure = classify_failure(&crate::Error::Provider("x".into()), None, None, "go-1");
         failure.kind = FailureKind::NoRoute;
-        let mut context = context("go-1", &chain, None, &attempts, 1_000_000);
+        let mut context = context("go-1", &chain, &attempts, 1_000_000);
         let far = |_route: &str, _now: u64| RouteAvailability {
             cooling_until_ms: Some(1_000_000 + 58 * 60 * 60 * 1000),
             probe_reserved_until_ms: None,
@@ -1054,7 +1027,7 @@ mod tests {
     fn a_cancelled_turn_is_terminal() {
         let chain = vec!["go-1".to_string()];
         let failure = classify_failure(&transport_error(), None, None, "go-1");
-        let mut context = context("go-1", &chain, None, &[], 1_000_000);
+        let mut context = context("go-1", &chain, &[], 1_000_000);
         context.cancellation = true;
         assert_eq!(
             decide(&failure, &context).outcome,

@@ -203,6 +203,22 @@ impl ModelConfig {
         if model.context_window_tokens.is_none() {
             model.context_window_tokens = self.context_window_tokens;
         }
+        // The level was chosen for the row the chat picked. A hand-over or
+        // divert sends the same turn to another row, which may not offer it:
+        // SubQ Savant publishes low|high|max and refuses Off with a 400
+        // ("Thinking cannot be disabled for this model"), and three subagents
+        // stuck re-sending Off to it for hours (2026-12-16). A level this row
+        // does not publish becomes this row's own default; a row that
+        // publishes nothing is left as it was.
+        if let Some(effort) = model.reasoning.effort.as_deref() {
+            let (levels, default) = super::published_levels(self);
+            let wanted = effort.trim().to_ascii_lowercase();
+            if !levels.is_empty() && !levels.iter().any(|(id, _)| *id == wanted) {
+                model.reasoning.effort = default
+                    .filter(|value| levels.iter().any(|(id, _)| id == value))
+                    .or_else(|| levels.first().map(|(id, _)| (*id).to_owned()));
+            }
+        }
         if model.reasoning.effort.is_none() {
             model.reasoning.effort = match self.model_type {
                 ModelType::OpenAi => self.reasoning_effort.clone(),
@@ -535,6 +551,39 @@ mod tests {
             created_at_ms: 0,
             updated_at_ms: 0,
         }
+    }
+
+    #[test]
+    fn a_handed_over_level_the_serving_row_does_not_publish_becomes_its_default() {
+        // 2026-12-16: every DeepSeek account was out, the turn diverted to SubQ
+        // Savant with the chat's Off, and SubQ answered 400 "Thinking cannot be
+        // disabled for this model" on every retry for hours.
+        let mut subq = config("https://opencode.ai/inference/go/openai/v1", serde_json::json!({}));
+        subq.reasoning_levels_json = Some(r#"{"levels":["low","high","max"],"default":"high"}"#.into());
+        let mut spec = crate::model::ModelSpec::new("hash");
+        spec.reasoning.effort = Some("off".into());
+        subq.configure(&mut spec);
+        assert_eq!(spec.reasoning.effort.as_deref(), Some("high"));
+
+        // A level the row does publish is kept.
+        let mut spec = crate::model::ModelSpec::new("hash");
+        spec.reasoning.effort = Some("max".into());
+        subq.configure(&mut spec);
+        assert_eq!(spec.reasoning.effort.as_deref(), Some("max"));
+
+        // No published default: the row's first level.
+        subq.reasoning_levels_json = Some(r#"{"levels":["low","high","max"]}"#.into());
+        let mut spec = crate::model::ModelSpec::new("hash");
+        spec.reasoning.effort = Some("off".into());
+        subq.configure(&mut spec);
+        assert_eq!(spec.reasoning.effort.as_deref(), Some("low"));
+
+        // A row that publishes nothing is left exactly as before.
+        subq.reasoning_levels_json = None;
+        let mut spec = crate::model::ModelSpec::new("hash");
+        spec.reasoning.effort = Some("off".into());
+        subq.configure(&mut spec);
+        assert_eq!(spec.reasoning.effort.as_deref(), Some("off"));
     }
 
     #[test]

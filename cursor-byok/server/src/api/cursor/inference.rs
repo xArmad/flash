@@ -664,15 +664,12 @@ async fn hold_for_network(
     }
 }
 
-/// What the route policy does when no chain row can serve this turn.
-///
-/// Contract `hold-or-divert.md` "Decision outcomes": `divert` once to the
-/// configured rescue row, else `hold` the turn open until the earliest reset
-/// (capped), else end with the named, labelled message. The caller owns the
-/// stream rebuild; this owns only the decision and the wait.
+/// What the route policy does when no chain row can serve this turn: hold the
+/// turn open until the earliest reset of the chat's own model (capped), else
+/// end with the named, labelled message. There is no switch to another model
+/// (owner, 2026-12-16). The caller owns the stream rebuild; this owns only the
+/// decision and the wait.
 enum Survive {
-    /// Serve on this rescue row (one divert per turn).
-    Divert(String),
     /// A chain row is available again: walk the chain from the cursor.
     Live,
     /// The client stopped; the stream ends with no frame and no error.
@@ -714,13 +711,12 @@ enum HoldEnd {
     Cancelled,
 }
 
-/// Owner, 2026-11-19: a DeepSeek model whose every Go row is out must divert
-/// once to its configured rescue (whatever free or OpenCode row the rescue
-/// table names) with a visible label, or hold the turn with a countdown; never
-/// end instantly with "no configured route can serve this request" (F8's 17
-/// dead turns).
+/// Owner, 2026-11-19: a model whose every account is out holds the turn with
+/// a countdown; it never ends instantly with "no configured route can serve
+/// this request" (F8's 17 dead turns). Owner, 2026-12-16: it is never answered
+/// by another model either.
 ///
-/// Contract `hold-or-divert.md`. Nothing here calls a cooling row, and nothing
+/// Nothing here calls a cooling row, and nothing
 /// here sends a frame: Cursor's two-strike resume guard only spends a strike
 /// on a non-heartbeat frame (the `CLIENT_LEASE`/`emitted` path in this file).
 async fn when_no_row_can_serve(
@@ -730,7 +726,6 @@ async fn when_no_row_can_serve(
     cursor: usize,
     route_id: &str,
     attempts: &[String],
-    rescue: Option<&str>,
     cancellation: &CancellationToken,
     base_call_id: &str,
     labels: &std::collections::BTreeMap<String, String>,
@@ -764,7 +759,6 @@ async fn when_no_row_can_serve(
             chain,
             cursor: reset_from,
             cooldowns: &|route, now| health.availability(route, now),
-            rescue,
             attempts,
             now_ms,
             emitted: false,
@@ -774,19 +768,6 @@ async fn when_no_row_can_serve(
         },
     );
     match decision.outcome {
-        crate::provider::DecisionOutcome::Divert => {
-            let Some(target) = decision.target else {
-                return Survive::Terminal(exhaustion_message(chain, health, labels, now_ms));
-            };
-            tracing::warn!(
-                call_id = %base_call_id,
-                route = %route_id,
-                rescue = %target,
-                rescue_label = %crate::provider::label_for(&target, labels),
-                "every row of the chain is cooling; diverting once to the configured rescue"
-            );
-            Survive::Divert(target)
-        }
         crate::provider::DecisionOutcome::Hold => {
             let deadline = decision
                 .hold_until_ms
@@ -932,33 +913,6 @@ fn exhaustion_message(
     }
 }
 
-/// The sentence the owner sees when a turn diverts, exactly as
-/// `hold-or-divert.md` "Caps and labels" fixes it. One function so the log
-/// line and P2's status text cannot drift apart.
-fn divert_label(
-    requested: &str,
-    rescue: &str,
-    health: &crate::provider::RouteHealth,
-    labels: &std::collections::BTreeMap<String, String>,
-    now_ms: u64,
-) -> String {
-    let back = health
-        .cooling(requested, now_ms)
-        .map(|cooldown| {
-            format!(
-                "{} ({})",
-                crate::provider::absolute_local(cooldown.until_ms),
-                crate::provider::relative(cooldown.until_ms, now_ms)
-            )
-        })
-        .unwrap_or_else(|| "as soon as it is free".to_owned());
-    format!(
-        "Switched to {}; {} back at {back}.",
-        crate::provider::label_for(rescue, labels),
-        crate::provider::label_for(requested, labels)
-    )
-}
-
 /// Owner labels for the rows this turn can name: a model row's `display_name`
 /// keyed by its hash. Only rows the owner configured appear; a hash with no
 /// row stays nameless rather than printing the hash.
@@ -979,59 +933,6 @@ pub(crate) async fn route_labels(
         }
     }
     labels
-}
-
-/// The configured rescue row for a model: its own hash first, then its
-/// request host, exactly like `configured_fallback`. `None` for a missing or
-/// unreadable config, a target that is not a configured row, a target that is
-/// the primary itself, or a target serving the primary's own model id: a
-/// rescue must never loop and never silently stand in for the same account.
-async fn rescue_for(store: &Store, primary: &str) -> Option<String> {
-    let rescues = match store.model_rescues().await {
-        Ok(rescues) => rescues,
-        Err(error) => {
-            tracing::warn!(%error, "could not read the rescue settings; holding instead of diverting");
-            return None;
-        }
-    };
-    if rescues.is_empty() {
-        return None;
-    }
-    let primary_row = store.model(primary).await.ok().flatten();
-    let host = primary_row.as_ref().map(host_of);
-    let target = rescues
-        .get(primary)
-        .or_else(|| host.as_ref().and_then(|host| rescues.get(host)))
-        .map(|target| target.trim().to_owned())
-        .filter(|target| !target.is_empty() && target != primary)?;
-    let Some(target_row) = store.model(&target).await.ok().flatten() else {
-        tracing::warn!(
-            model = %primary,
-            rescue = %target,
-            "configured rescue row no longer exists; holding instead of diverting"
-        );
-        return None;
-    };
-    if is_retired_row(&target_row) {
-        tracing::warn!(
-            model = %primary,
-            rescue = %target,
-            "configured rescue row has no key; holding instead of diverting"
-        );
-        return None;
-    }
-    if primary_row
-        .as_ref()
-        .is_some_and(|row| row.model_id == target_row.model_id)
-    {
-        tracing::warn!(
-            model = %primary,
-            rescue = %target,
-            "configured rescue serves the same model id as the primary; holding instead of diverting"
-        );
-        return None;
-    }
-    Some(target)
 }
 
 /// One chain, one turn: pick the first live row, hop on a refusal, keep the
@@ -1093,33 +994,26 @@ fn policy_only_stream(
                     provider.stream(invocation, cancellation)
                 })
             };
-            // The row the owner's model pick names. The divert and the failure
+            // The row the owner's model pick names. The hold and the failure
             // list are about this row, not about whichever row the walk stood
             // on when the chain ran out.
             let requested = current.request.model.model_id.clone();
             // `cursor` is where the chain walk stands: every row before it is
             // either cooling or already tried this turn, so a refused row is
-            // never asked twice. An exhaustion divert rewrites the chain and
-            // re-walks from the front; the divert happens at most once.
+            // never asked twice.
             let mut cursor = 0usize;
             let mut used = vec![requested.clone()];
             let mut switches = 0u32;
             let mut rate_retries = 0u32;
-            let mut diverted = false;
             let mut emitted = false;
             'walk: loop {
             if !spend_route(&health, &chain, &mut current, &mut cursor, &base_call_id) {
                 // Owner, 2026-11-19: "if you already know the limits are
                 // exhausted and you know when it'll be back, why would you
                 // keep retrying Go 1?" Every row is out, so not one of them is
-                // called; the turn diverts once to its configured rescue, or
-                // waits for the earliest reset (capped), or ends with one
-                // named, labelled reason (D2, contract `hold-or-divert.md`).
-                let rescue = if diverted {
-                    None
-                } else {
-                    rescue_for(&store, &requested).await
-                };
+                // called; the turn waits for the earliest reset of its own
+                // model (capped), or ends with one named, labelled reason. It
+                // never switches to another model (owner, 2026-12-16).
                 match when_no_row_can_serve(
                     &store,
                     &health,
@@ -1127,7 +1021,6 @@ fn policy_only_stream(
                     cursor,
                     &requested,
                     &used,
-                    rescue.as_deref(),
                     &cancellation,
                     &base_call_id,
                     &labels,
@@ -1135,20 +1028,6 @@ fn policy_only_stream(
                 )
                 .await
                 {
-                    Survive::Divert(target) => {
-                        tracing::warn!(
-                            call_id = %base_call_id,
-                            requested = %requested,
-                            rescue = %target,
-                            label = %divert_label(&requested, &target, &health, &labels, crate::provider::unix_now_ms()),
-                            "every row of the chain is cooling; diverting once to the configured rescue row"
-                        );
-                        diverted = true;
-                        used.push(target.clone());
-                        chain = vec![target, requested.clone()];
-                        cursor = 0;
-                        continue 'walk;
-                    }
                     Survive::Live => {
                         cursor = 0;
                         continue 'walk;
@@ -1193,13 +1072,12 @@ fn policy_only_stream(
                             // One line per invocation that names the row that
                             // answered, the row the owner picked and the
                             // answering row's label, so the log alone says who
-                            // served a turn (a divert or hop shows up here).
+                            // served a turn (an account hop shows up here).
                             tracing::info!(
                                 call_id = %base_call_id,
                                 requested = %requested,
                                 served = %current.request.model.model_id,
                                 served_label = %crate::provider::label_for(&current.request.model.model_id, &labels),
-                                diverted,
                                 "turn served"
                             );
                         }
@@ -1243,7 +1121,6 @@ fn policy_only_stream(
                                 chain: &chain,
                                 cursor,
                                 cooldowns: &|route, now| health.availability(route, now),
-                                rescue: None,
                                 attempts: &used,
                                 now_ms,
                                 emitted,
@@ -1287,8 +1164,7 @@ fn policy_only_stream(
                                 continue;
                             }
                             crate::provider::DecisionOutcome::RetrySameGroup => {}
-                            crate::provider::DecisionOutcome::Divert
-                            | crate::provider::DecisionOutcome::Hold
+                            crate::provider::DecisionOutcome::Hold
                             | crate::provider::DecisionOutcome::Terminal => {}
                         }
                         // A quota refusal switches route at once; a rejected
@@ -1373,18 +1249,12 @@ fn policy_only_stream(
                             );
                             Err(crate::Error::Provider(message))?;
                         }
-                        // Nothing in the rest of the chain can answer either.
-                        // Same rule as the pre-flight: divert once to the
-                        // configured rescue, or wait for the earliest reset
-                        // (capped), or end with one named, labelled reason.
+                        // Every row of the chain is cooling: wait for the
+                        // earliest reset of this model (capped), or end with
+                        // one named, labelled reason. Never another model.
                         // The provider's own answer is logged first, so the
                         // cause is never replaced by a cooling list again.
                         crate::provider::log_terminal("all_routes_cooling", &base_call_id, &error);
-                        let rescue = if diverted {
-                            None
-                        } else {
-                            rescue_for(&store, &requested).await
-                        };
                         match when_no_row_can_serve(
                             &store,
                             &health,
@@ -1392,7 +1262,6 @@ fn policy_only_stream(
                             cursor,
                             &requested,
                             &used,
-                            rescue.as_deref(),
                             &cancellation,
                             &base_call_id,
                             &labels,
@@ -1400,21 +1269,6 @@ fn policy_only_stream(
                         )
                         .await
                         {
-                            Survive::Divert(target) => {
-                                tracing::warn!(
-                                    call_id = %base_call_id,
-                                    requested = %requested,
-                                    rescue = %target,
-                                    label = %divert_label(&requested, &target, &health, &labels, crate::provider::unix_now_ms()),
-                                    "every row of the chain is cooling; diverting once to the configured rescue row"
-                                );
-                                diverted = true;
-                                used.push(target.clone());
-                                chain = vec![target, requested.clone()];
-                                cursor = 0;
-                                drop(stream);
-                                continue 'walk;
-                            }
                             Survive::Live => {
                                 cursor = 0;
                                 drop(stream);
@@ -1557,7 +1411,10 @@ async fn resolve_chain(
 
     // The explicit override may add hops. It is applied after the derived
     // order, so it can never place Direct ahead of an untried Go row, and a
-    // row it names that is already present keeps its derived position.
+    // row it names that is already present keeps its derived position. It may
+    // only name another account of the SAME model (owner, 2026-12-16: a chat
+    // is never answered by another model). The host-wide `opencode.ai` entry
+    // otherwise sent SubQ Savant chats to DeepSeek Direct.
     let overrides = store.model_fallbacks().await.unwrap_or_default();
     let host = host_of(primary_row);
     let mut extra: Vec<String> = Vec::new();
@@ -1567,7 +1424,14 @@ async fn resolve_chain(
         {
             continue;
         }
-        if rows.iter().any(|row| row.model_hash == target && !is_retired_row(row)) {
+        let same_model = |row: &crate::model::ModelConfig| {
+            same_go_family(primary_row, row)
+                || (primary_is_deepseek && is_deepseek_model(row))
+        };
+        if rows
+            .iter()
+            .any(|row| row.model_hash == target && !is_retired_row(row) && same_model(row))
+        {
             extra.push(target.to_owned());
         }
     }
@@ -2078,7 +1942,7 @@ impl InferenceRegistry {
 
     /// One prompt through the SAME route policy a chat turn uses: the derived
     /// account chain, the shared cooldown table and meters, the hand-over on a
-    /// quota refusal, the rescue divert. Owner, 2026-12-14: "Why doesn't it
+    /// quota refusal, the exhaustion hold. Owner, 2026-12-14: "Why doesn't it
     /// just use the same system as reversecursor/flash, that way if we make a
     /// change in 1 thing, they all get the same update". The goal judge used to
     /// keep its own copy of the account loop and its own quota memory; it now
@@ -4692,14 +4556,56 @@ mod tests {
             retired.model_hash.clone(),
         )]);
         store.set_model_fallbacks(target.clone()).await.unwrap();
-        store.set_model_rescues(target).await.unwrap();
         let mut invocation = retry_invocation();
         invocation.request.model.model_id = go1.model_hash.clone();
         let chain = resolve_chain(&store, &invocation, None, &crate::provider::Meters::new(), 0)
             .await
             .unwrap();
         assert_eq!(chain, vec![go1.model_hash.clone()]);
-        assert_eq!(rescue_for(&store, &go1.model_hash).await, None);
+    }
+
+    /// Owner, 2026-12-16: "Imagine I'm doing work with opus 5.5 and then it
+    /// suddenly diverts to opus 4.6, that can break my work." An override that
+    /// names a row serving another model never joins the chain, even keyed by
+    /// the row's own hash or by its host (the live `opencode.ai -> DeepSeek
+    /// Direct` entry used to pull Direct into SubQ Savant's chain).
+    #[tokio::test]
+    async fn an_override_to_another_model_never_joins_the_chain() {
+        let store = retry_test_store().await;
+        let subq = store
+            .create_model(&fallback_model_input_at(
+                "https://opencode.ai/inference/go/openai/v1",
+                "SubQ Savant 1.4 Free",
+                "subq-savant-1.4-free",
+            ))
+            .await
+            .unwrap();
+        let direct = store
+            .create_model(&fallback_model_input_at("https://api.deepseek.com", "DeepSeek Direct", "deepseek-flash"))
+            .await
+            .unwrap();
+        let go1 = store.create_model(&ordered_go("DeepSeek V4.1 Flash (Go 1)", 0)).await.unwrap();
+        store
+            .set_model_fallbacks(std::collections::BTreeMap::from([
+                ("opencode.ai".to_string(), direct.model_hash.clone()),
+                (go1.model_hash.clone(), subq.model_hash.clone()),
+            ]))
+            .await
+            .unwrap();
+        let chain_of = |hash: String| {
+            let store = store.clone();
+            async move {
+                let mut invocation = retry_invocation();
+                invocation.request.model.model_id = hash;
+                resolve_chain(&store, &invocation, None, &crate::provider::Meters::new(), 0)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(chain_of(subq.model_hash.clone()).await, vec![subq.model_hash.clone()]);
+        let deepseek = chain_of(go1.model_hash.clone()).await;
+        assert!(!deepseek.contains(&subq.model_hash), "{deepseek:?}");
+        assert!(deepseek.contains(&direct.model_hash), "Direct is the same model: {deepseek:?}");
     }
 
     #[test]
@@ -8741,102 +8647,32 @@ mod tests {
         }
     }
 
-    /// R3: every Go row is cooling, a rescue row is configured in settings,
-    /// and the turn must be served by the rescue row. Red on cd84d13: the
-    /// pre-flight returned `ALL_ROUTES_COOLING_PREFIX` without reading the
-    /// rescue config at all.
+    /// Owner, 2026-12-16: "Why would it divert to subq savant? that should not
+    /// be an option/feature." Every DeepSeek account is out and another model
+    /// (SubQ Savant) is configured and live: not one call goes to it. The turn
+    /// holds for its own model and ends with the named reset.
     #[tokio::test]
-    async fn an_exhausted_chain_diverts_once_to_the_configured_rescue() {
+    async fn an_exhausted_chain_never_switches_to_another_model() {
         let store = retry_test_store().await;
         let go1 = store.create_model(&ordered_go("DeepSeek V4.1 Flash (Go 1)", 0)).await.unwrap();
         let go2 = store.create_model(&ordered_go("DeepSeek V4.1 Flash (Go 2)", 10)).await.unwrap();
-        // A different model id: the rescue serves its own model, which is what
-        // makes it a fallback rather than another account for the same row.
-        let rescue = store
+        let other = store
             .create_model(&fallback_model_input_at(
-                "https://api.subq.example/v1",
+                "https://opencode.ai/inference/go/openai/v1",
                 "SubQ Savant 1.4 Free",
                 "subq-savant-1.4-free",
             ))
             .await
             .unwrap();
         store
-            .set_model_rescues(std::collections::BTreeMap::from([(
-                go1.model_hash.clone(),
-                rescue.model_hash.clone(),
-            )]))
+            .set_model_fallbacks(std::collections::BTreeMap::from([
+                ("opencode.ai".to_string(), other.model_hash.clone()),
+                (go1.model_hash.clone(), other.model_hash.clone()),
+            ]))
             .await
             .unwrap();
-
         let health = Arc::new(crate::provider::RouteHealth::new());
         for row in [&go1, &go2] {
-            health.refused(
-                &row.model_hash,
-                "OpenAI Chat 429 Too Many Requests: GoUsageLimitError OpenCode Go usage limit reached (5-hour, resets in 48m)",
-                crate::provider::unix_now_ms(),
-            );
-        }
-        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let provider = PreEventRetryProvider::with_health(
-            Arc::new(CountingProvider {
-                seen: seen.clone(),
-                serve: Arc::new(|_, _| true),
-            }),
-            store,
-            health.clone(),
-        )
-        .with_network(crate::provider::NetworkWait::none());
-        let mut invocation = retry_invocation();
-        invocation.request.model.model_id = go1.model_hash.clone();
-
-        let events = provider
-            .stream(invocation, CancellationToken::new())
-            .collect::<Vec<_>>()
-            .await;
-        let seen = seen.lock().unwrap().clone();
-
-        assert_eq!(
-            seen,
-            vec![(rescue.model_hash.clone(), "call-1".to_string())],
-            "exactly one call, on the rescue row: {seen:?}"
-        );
-        assert!(
-            !seen
-                .iter()
-                .any(|(model, _)| model == &go1.model_hash || model == &go2.model_hash),
-            "a cooling row is never called: {seen:?}"
-        );
-        assert!(
-            matches!(events.last(), Some(Ok(ModelEvent::Done(_)))),
-            "the turn is served, not ended: {events:?}"
-        );
-        assert!(
-            !events.iter().any(|event| matches!(
-                event,
-                Err(Error::Provider(message))
-                    if message.starts_with(crate::provider::ALL_ROUTES_COOLING_PREFIX)
-            )),
-            "F8's terminal must not be reached with a rescue configured: {events:?}"
-        );
-    }
-
-    /// R3: a rescue row whose own model id is the primary's is not a rescue;
-    /// the turn holds and then ends with the named reset instead of silently
-    /// spending another account for the same model.
-    #[tokio::test]
-    async fn a_rescue_serving_the_primary_model_id_is_not_a_divert() {
-        let store = retry_test_store().await;
-        let go1 = store.create_model(&ordered_go("DeepSeek V4.1 Flash (Go 1)", 0)).await.unwrap();
-        let same = store.create_model(&ordered_go("DeepSeek V4.1 Flash (copy)", 10)).await.unwrap();
-        store
-            .set_model_rescues(std::collections::BTreeMap::from([(
-                go1.model_hash.clone(),
-                same.model_hash.clone(),
-            )]))
-            .await
-            .unwrap();
-        let health = Arc::new(crate::provider::RouteHealth::new());
-        for row in [&go1, &same] {
             health.refused(
                 &row.model_hash,
                 "OpenAI Chat 402 Payment Required: insufficient balance",
@@ -8852,7 +8688,8 @@ mod tests {
             store,
             health,
         )
-        .with_network(crate::provider::NetworkWait::none());
+        .with_network(crate::provider::NetworkWait::none())
+        .with_hold_timing(HoldTiming { cap: Duration::from_millis(200), recheck: Duration::from_millis(20) });
         let mut invocation = retry_invocation();
         invocation.request.model.model_id = go1.model_hash.clone();
 
@@ -8861,23 +8698,71 @@ mod tests {
             .collect::<Vec<_>>()
             .await;
 
-        assert!(
-            seen.lock().unwrap().is_empty(),
-            "not one cooling row may be called: {:?}",
-            seen.lock().unwrap()
-        );
+        let seen = seen.lock().unwrap().clone();
+        assert!(seen.is_empty(), "no call, on any row and above all not on another model: {seen:?}");
         let Err(Error::Provider(message)) = events.last().expect("one terminal") else {
             panic!("the turn must end with the named reason: {events:?}");
         };
         assert!(message.starts_with(crate::provider::ALL_ROUTES_COOLING_PREFIX), "{message}");
-        assert!(message.contains("DeepSeek V4.1 Flash"), "{message}");
-        assert!(!message.contains(&go1.model_hash), "{message}");
-        assert!(!message.contains("(live)"), "{message}");
-        assert!(message.contains("Nothing was charged."), "{message}");
+        assert!(!message.contains("SubQ"), "{message}");
     }
 
-    /// R3: with no rescue configured the turn holds until the row's own reset
-    /// and then serves on it, without ever calling a cooling row first.
+    /// 2026-12-16: three subagents sat on "Planning next moves" for hours: a
+    /// diverted turn re-sent a refused request to SubQ every two seconds. The
+    /// divert is gone; this guards the remaining shape: one account out, the
+    /// other live but refusing the request with a 400. The request is sent
+    /// once and the turn ends with the provider's answer.
+    #[tokio::test]
+    async fn a_request_refusal_ends_the_turn_instead_of_resending_it() {
+        let store = retry_test_store().await;
+        let go1 = store.create_model(&ordered_go("DeepSeek V4.1 Flash (Go 1)", 0)).await.unwrap();
+        let go2 = store.create_model(&ordered_go("DeepSeek V4.1 Flash (Go 2)", 10)).await.unwrap();
+        // The live shape: the chat's own account is out, another account of
+        // the same model is live but refuses this request with a 400.
+        let health = Arc::new(crate::provider::RouteHealth::new());
+        health.refused(
+            &go1.model_hash,
+            "OpenAI Chat 402 Payment Required: insufficient balance",
+            crate::provider::unix_now_ms(),
+        );
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        struct RefusesTheRequest {
+            seen: Arc<std::sync::Mutex<Vec<String>>>,
+        }
+        impl Provider for RefusesTheRequest {
+            fn stream(&self, invocation: ModelInvocation, _c: CancellationToken) -> ProviderStream {
+                self.seen.lock().unwrap().push(invocation.request.model.model_id.clone());
+                Box::pin(futures_util::stream::once(async {
+                    Err::<ModelEvent, Error>(Error::Provider(
+                        "OpenAI Chat 400 Bad Request: {\"error\":{\"message\":\"Upstream request failed: [unsupported_value] Thinking cannot be disabled for this model.\",\"type\":\"server_error\"}}".into(),
+                    ))
+                }))
+            }
+        }
+        let provider = PreEventRetryProvider::with_health(
+            Arc::new(RefusesTheRequest { seen: seen.clone() }),
+            store,
+            health,
+        )
+        .with_network(crate::provider::NetworkWait::none())
+        .with_hold_timing(HoldTiming { cap: Duration::from_secs(3), recheck: Duration::from_millis(20) });
+        let mut invocation = retry_invocation();
+        invocation.request.model.model_id = go1.model_hash.clone();
+
+        let events = tokio::time::timeout(
+            Duration::from_secs(10),
+            provider.stream(invocation, CancellationToken::new()).collect::<Vec<_>>(),
+        )
+        .await
+        .expect("the turn must end, not spin");
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen, vec![go2.model_hash.clone()], "the refused request is sent once: {seen:?}");
+        assert!(
+            matches!(events.last(), Some(Err(Error::Provider(message))) if message.contains("Thinking cannot be disabled")),
+            "the turn ends with the provider's own answer: {events:?}"
+        );
+    }
+
     #[tokio::test]
     async fn an_exhausted_chain_holds_then_serves_at_the_reset_without_a_rescue() {
         let store = retry_test_store().await;

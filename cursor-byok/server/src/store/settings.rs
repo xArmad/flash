@@ -18,11 +18,6 @@ const PRICING_SETTINGS_KEY: &str = "token_pricing";
 const EXTERNAL_API_SETTINGS_KEY: &str = "external_api";
 const WORK_LANE_SETTINGS_KEY: &str = "work_lane";
 const MODEL_FALLBACKS_KEY: &str = "model_fallbacks";
-/// Where a model goes when every row of its chain is cooling: a stored
-/// divert, never a hand-written list (contract `hold-or-divert.md`). Keyed by
-/// the primary row's hash or its request host, valued by the target row's
-/// hash, exactly like `model_fallbacks`; the coordinator seeds it.
-const MODEL_RESCUES_KEY: &str = "model_rescues";
 /// One row per route the engine has put in cooldown: which row, why, and
 /// until when. Written by the hand-over (a refusal) and by the first event
 /// that proves the route serves again. It lives in the database rather than
@@ -341,34 +336,6 @@ impl Store {
     pub async fn set_model_fallbacks(&self, fallbacks: BTreeMap<String, String>) -> Result<()> {
         let value_json = serde_json::to_string(&fallbacks)?;
         self.write_setting(MODEL_FALLBACKS_KEY, &value_json).await
-    }
-
-    /// The configured rescue row per model, keyed by the primary row's hash or
-    /// its request host. It is consulted only when the whole chain is cooling:
-    /// a rescue that is cooling, already tried, or names no configured row
-    /// yields no divert. An unreadable row reads as no rescue, never as an
-    /// invented target.
-    pub async fn model_rescues(&self) -> Result<BTreeMap<String, String>> {
-        let value = sqlx::query_scalar::<_, String>(
-            "SELECT value_json FROM service_settings WHERE setting_key = ?",
-        )
-        .bind(MODEL_RESCUES_KEY)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(value
-            .as_deref()
-            .map(|value| {
-                serde_json::from_str(value).unwrap_or_else(|error| {
-                    tracing::warn!(%error, "ignoring unreadable model rescue rows");
-                    BTreeMap::new()
-                })
-            })
-            .unwrap_or_default())
-    }
-
-    pub async fn set_model_rescues(&self, rescues: BTreeMap<String, String>) -> Result<()> {
-        let value_json = serde_json::to_string(&rescues)?;
-        self.write_setting(MODEL_RESCUES_KEY, &value_json).await
     }
 
     /// The persisted cooldown table, keyed by model row hash. A row with an
@@ -816,27 +783,20 @@ mod tests {
         assert!(store.model_fallbacks().await.unwrap().is_empty());
     }
 
-    /// The rescue mapping reads back, and an unreadable row reads as no
-    /// rescue: an invalid config must never invent a divert target.
+    /// Migration 0012 removes the old rescue setting: no install keeps a
+    /// stored "answer this model with another one" entry.
     #[tokio::test]
-    async fn model_rescues_read_back_and_an_unreadable_row_reads_empty() {
+    async fn the_old_model_rescues_row_is_gone_after_migration() {
         let directory = tempfile::tempdir().unwrap();
         let url = format!("sqlite://{}", directory.path().join("test.db").display());
         let store = Store::connect(&url).await.unwrap();
-
-        assert!(store.model_rescues().await.unwrap().is_empty());
-
-        let mut rescues = BTreeMap::new();
-        rescues.insert("go-row".into(), "subq-row".into());
-        store.set_model_rescues(rescues.clone()).await.unwrap();
-        assert_eq!(store.model_rescues().await.unwrap(), rescues);
-
-        sqlx::query("UPDATE service_settings SET value_json = 'not json' WHERE setting_key = ?")
-            .bind("model_rescues")
-            .execute(store.pool())
-            .await
-            .unwrap();
-        assert!(store.model_rescues().await.unwrap().is_empty());
+        let left: Option<String> = sqlx::query_scalar(
+            "SELECT value_json FROM service_settings WHERE setting_key = 'model_rescues'",
+        )
+        .fetch_optional(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(left, None);
     }
 
     /// The cooldown table is what makes a refusal survive a restart: the next

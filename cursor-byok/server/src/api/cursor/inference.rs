@@ -108,7 +108,14 @@ struct Inner {
     /// Phase marker for the runtime-liveness beacon. Read from a thread
     /// outside the runtime, so a stall can say where it stopped.
     beacon: crate::api::cursor::beacon::RuntimeBeacon,
+    /// The provider's last count for each conversation (see
+    /// `undercount_permille`). Shared because Cursor opens a new
+    /// session for every run of the same chat.
+    measured: ContextMeasurements,
 }
+
+/// Provider-confirmed context sizes, by conversation id.
+type ContextMeasurements = Arc<std::sync::Mutex<HashMap<String, MeasuredContext>>>;
 
 struct Session {
     request_id: String,
@@ -136,6 +143,7 @@ struct Session {
     heartbeat_stop: CancellationToken,
     /// Phase marker for the runtime-liveness beacon (`api::cursor::beacon`).
     beacon: crate::api::cursor::beacon::RuntimeBeacon,
+    measured: ContextMeasurements,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -181,6 +189,15 @@ struct SessionState {
     prompt_family: Option<PromptFamily>,
     context_window_tokens: Option<u64>,
     next_call: u64,
+}
+
+/// One provider-confirmed size of a conversation's context.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MeasuredContext {
+    /// Tokens the provider says the request held (input + cache read + write).
+    tokens: u64,
+    /// The engine's own estimate for that same request, at the density it used.
+    estimated: u64,
 }
 
 #[derive(Clone)]
@@ -1877,6 +1894,7 @@ impl InferenceRegistry {
                 meters,
                 turns_in_flight,
                 beacon,
+                measured: Arc::new(std::sync::Mutex::new(HashMap::new())),
             }),
         };
         registry.spawn_meter_poller();
@@ -2091,6 +2109,7 @@ impl InferenceRegistry {
             )),
             heartbeat_stop: CancellationToken::new(),
             beacon: self.inner.beacon.clone(),
+            measured: self.inner.measured.clone(),
         });
         sessions.insert(request_id.into(), session.clone());
         session
@@ -2367,6 +2386,7 @@ impl Session {
             .filter(|id| !id.is_empty())
             .or_else(|| request.conversation_id.clone())
             .unwrap_or_else(|| self.request_id.clone());
+        let measured_conversation = conversation_id.clone();
         // The row's own model id decides the token density of the history trim:
         // Gemini ids are measured at two chars per token (Google refused a
         // history the four-char estimate called 883,616 tokens, 2026-11-30).
@@ -2385,22 +2405,50 @@ impl Session {
         // Anthropic rows keep four: their API takes the prompt and the output
         // separately, and a denser estimate there would trim ~2x more history
         // than needed on every turn.
-        let chars_per_token = match row_model_id.as_deref() {
+        let base_chars_per_token = match row_model_id.as_deref() {
             Some(id) if id.starts_with("claude-") => 4,
             Some(_) => crate::model::DENSE_CHARS_PER_TOKEN,
             None => 4,
         };
+        // The provider's own count beats the default: if this conversation's
+        // last answered request held more tokens than the estimate said, measure
+        // at the density it really has (2026-12-18: an Opus chat estimated under
+        // its 772K budget held 991,548 real tokens, then 1,006,335, and every
+        // retry was refused "prompt is too long" for 135 turns).
+        let measured = self.measured.lock().ok().and_then(|table| table.get(&conversation_id).copied());
+        let chars_per_token = base_chars_per_token;
+        let permille = undercount_permille(measured);
+        let trim_window = calibrated_window(context_window_tokens, permille);
+        if permille > 1_000 {
+            tracing::info!(
+                request_id = self.request_id,
+                undercount_permille = permille,
+                window = ?context_window_tokens,
+                trim_window = ?trim_window,
+                measured_tokens = measured.map(|m| m.tokens),
+                estimated_tokens = measured.map(|m| m.estimated),
+                "this conversation runs larger than its estimate; trimming to its measured size"
+            );
+        }
         let model_request = build_model_request_at(
             &request,
             &hash,
             &requested,
-            context_window_tokens,
+            trim_window,
             run.as_ref()
                 .and_then(|run| run.subagent_type_name.as_deref())
                 .is_some_and(|name| !name.is_empty()),
             row_model_id.as_deref(),
             chars_per_token,
         )?;
+        // The base-density estimate of exactly what goes out, paired later with
+        // the provider's count for it. Always at the base density, so the
+        // correction never compounds on itself.
+        let estimated_at_base = estimate_context_tokens_at(
+            &model_request.prompt,
+            &model_request.history,
+            base_chars_per_token,
+        );
         let provider_call_index = {
             let mut state = self.state.lock().await;
             let index = state.next_call;
@@ -2560,11 +2608,31 @@ impl Session {
                     }
                 }
                 Ok(ModelEvent::Usage(usage)) => {
+                    if let Some(tokens) = usage.context_input_tokens.or(usage.input_tokens).filter(|t| *t > 0) {
+                        if let Ok(mut table) = self.measured.lock() {
+                            table.insert(
+                                measured_conversation.clone(),
+                                MeasuredContext { tokens, estimated: estimated_at_base },
+                            );
+                        }
+                    }
                     self.send_usage(&invocation_id, usage);
                 }
                 Ok(ModelEvent::Done(_)) => break,
                 Ok(_) => {}
                 Err(error) => {
+                    // A "prompt is too long: N tokens" refusal is the provider's
+                    // own count of this exact request: record it, so the next
+                    // try trims at this conversation's real density instead of
+                    // re-sending the same over-limit prompt.
+                    if let Some(tokens) = refused_prompt_tokens(&error.to_string()) {
+                        if let Ok(mut table) = self.measured.lock() {
+                            table.insert(
+                                measured_conversation.clone(),
+                                MeasuredContext { tokens, estimated: estimated_at_base },
+                            );
+                        }
+                    }
                     provider_error = Some(error);
                     break;
                 }
@@ -3674,6 +3742,45 @@ fn cap_summary_transcript(history: &mut [ProjectedMessage], budget: u64) -> Opti
 /// turn. Cutting inside a tool round would leave a tool result without its
 /// assistant call, and starting with an assistant message can be read as a
 /// prefill; both are rejected by providers.
+/// How far this conversation's real size runs above the engine's estimate, in
+/// thousandths (1000 = the estimate is right). `measured` is the provider's
+/// count for this conversation's last request against the engine's own
+/// base-density estimate of that same request. Only an undercount moves it:
+/// a measurement at or under the estimate returns 1000, so a loose reading can
+/// never stop a trim that would otherwise run.
+fn undercount_permille(measured: Option<MeasuredContext>) -> u64 {
+    let Some(MeasuredContext { tokens, estimated }) = measured else { return 1_000 };
+    if tokens == 0 || estimated == 0 || tokens <= estimated {
+        return 1_000;
+    }
+    tokens.saturating_mul(1_000) / estimated
+}
+
+/// The window the trim aims at so the REAL size fits: the configured window
+/// divided by the measured undercount. Scaling the window keeps full
+/// precision; an integer chars-per-token cannot (4 chars at a 1.3x undercount
+/// is 3.08, and rounding to 3 left a history 28% over the line).
+fn calibrated_window(window: Option<u64>, permille: u64) -> Option<u64> {
+    if permille <= 1_000 {
+        return window;
+    }
+    window.map(|w| (w.saturating_mul(1_000) / permille).max(1))
+}
+
+/// The real token count a provider states when it refuses a prompt as too
+/// long: Anthropic "prompt is too long: 1006335 tokens > 1000000 maximum",
+/// DeepSeek "requested 1262498". The refusal is a measurement like any usage
+/// event, and for a chat that is already over its window it is the only one.
+fn refused_prompt_tokens(message: &str) -> Option<u64> {
+    let lower = message.to_ascii_lowercase();
+    let number_after = |marker: &str| -> Option<u64> {
+        let at = lower.find(marker)? + marker.len();
+        let digits: String = lower[at..].trim_start().chars().take_while(|c| c.is_ascii_digit()).collect();
+        digits.parse().ok().filter(|n: &u64| *n > 0)
+    };
+    number_after("prompt is too long:").or_else(|| number_after("requested"))
+}
+
 fn trim_history_to_context(
     history: &mut Vec<ProjectedMessage>,
     prompt: &PromptSpec,
@@ -4336,6 +4443,72 @@ mod tests {
         assert!(estimate_context_tokens(&prompt, &history) <= 17_999);
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].message_id, "retry-3");
+    }
+
+    /// 2026-12-18: an Opus chat whose last answered turn held 991,548 real
+    /// tokens was estimated under its 772,000-token budget at four chars per
+    /// token, so nothing was trimmed; the next turn held 1,006,335 tokens and
+    /// Anthropic refused it ("prompt is too long") 135 times in a row while
+    /// Cursor showed "Reconnecting...". The provider's own count must drive the
+    /// next trim.
+    #[test]
+    fn a_measured_conversation_is_trimmed_at_its_real_density() {
+        // The refusal Anthropic sent, verbatim, is a measurement.
+        let refusal = "provider error: Anthropic 502 Bad Gateway: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Claude Messages API refused (400): {\\\"type\\\":\\\"error\\\",\\\"error\\\":{\\\"type\\\":\\\"invalid_request_error\\\",\\\"message\\\":\\\"prompt is too long: 1006335 tokens > 1000000 maximum\\\"}}\"}}";
+        assert_eq!(refused_prompt_tokens(refusal), Some(1_006_335));
+        assert_eq!(refused_prompt_tokens("model limit 1048576 tokens, requested 1262498"), Some(1_262_498));
+        assert_eq!(refused_prompt_tokens("429 Too Many Requests"), None);
+
+        // Text the four-char estimate puts under budget, which really holds
+        // more than the window: exactly the state the chat was in.
+        let message = |index: usize| ProjectedMessage {
+            message_id: format!("o{index}"),
+            role: if index % 2 == 0 { Role::User } else { Role::Assistant },
+            content: ProjectedContent::Parts(vec![ContentPart::Text {
+                text: format!("let v{index} = f({index});\n").repeat(240),
+            }]),
+        };
+        let prompt = PromptSpec { instructions: String::new(), tools: Vec::new() };
+        let window = Some(100_000);
+        let output = Some(10_000);
+        let budget = context_budget(window, None, output);
+        let fresh = || (0..62).map(message).collect::<Vec<_>>();
+        let estimated = estimate_context_tokens_at(&prompt, &fresh(), 4);
+        assert!(estimated <= budget, "fixture must pass the four-char estimate: {estimated} vs {budget}");
+        // ...while its real size (1.3x, as measured below) is over the whole window.
+        assert!(estimated * 13 / 10 > 100_000, "fixture's real size must exceed the window: {}", estimated * 13 / 10);
+
+        // Before any measurement: the base density, and no trim (the bug).
+        let mut history = fresh();
+        assert!(trim_history_to_context_at(&mut history, &prompt, calibrated_window(window, undercount_permille(None)), None, output, 4).is_none());
+
+        // The provider then says the same history held 1.3x the estimate.
+        let real = estimated * 13 / 10;
+        let measured = Some(MeasuredContext { tokens: real, estimated });
+        let permille = undercount_permille(measured);
+        assert!((1_299..=1_300).contains(&permille), "undercount {permille}");
+        let calibrated_budget = context_budget(calibrated_window(window, permille), None, output);
+        assert!(
+            estimated > calibrated_budget,
+            "fixture must be over the calibrated budget: estimated {estimated}, budget {budget}, calibrated {calibrated_budget}, real {real}"
+        );
+        let mut history = fresh();
+        let trimmed = trim_history_to_context_at(&mut history, &prompt, calibrated_window(window, permille), None, output, 4)
+            .expect("the measured density must trim a history the default left alone");
+        assert!(history.len() < 62);
+        // What is sent now fits by the provider's own measure.
+        let kept_real = estimate_context_tokens_at(&prompt, &history, 4) * real / estimated;
+        assert!(kept_real <= budget + budget / 10, "kept {kept_real} real tokens against budget {budget}");
+        assert!(trimmed.estimated_tokens <= trimmed.budget);
+    }
+
+    #[test]
+    fn a_looser_measurement_never_stops_a_trim() {
+        assert_eq!(undercount_permille(Some(MeasuredContext { tokens: 500, estimated: 1_000 })), 1_000);
+        assert_eq!(undercount_permille(Some(MeasuredContext { tokens: 0, estimated: 1_000 })), 1_000);
+        assert_eq!(calibrated_window(Some(100_000), 1_000), Some(100_000));
+        assert_eq!(calibrated_window(Some(1_000_000), 1_300), Some(769_230));
+        assert_eq!(calibrated_window(None, 1_300), None);
     }
 
     /// Measured 2026-11-30: a Gemini chat's history read 883,616 tokens at the

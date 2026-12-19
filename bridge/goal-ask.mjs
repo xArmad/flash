@@ -30,6 +30,29 @@ import { fileURLToPath } from "node:url";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_MODEL = process.env.FLASH_GOAL_MODEL || "claude-haiku-5-5";
 
+/**
+ * The judge never caps its own answer (owner, 2026-12-19: "There should be no
+ * cap"). A fixed 1,500 tokens let DeepSeek at high effort spend the whole
+ * budget thinking and answer nothing: 3 of 14 judge calls on 2026-12-19 ended
+ * `finish_reason: length` with 1,500 reasoning tokens, and the goal paused on
+ * "empty answer". DeepSeek gets no `max_tokens` at all, so the provider's own
+ * limit applies. Anthropic requires the field, so a Claude judge sends the
+ * model's own published output limit from Anthropic's model list (the
+ * snapshot Flash already syncs), never a typed number.
+ */
+function claudeOutputLimit(model) {
+  try {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const file = process.env.FLASH_CLAUDE_MODELS_SNAPSHOT
+      || path.join(process.env.FLASH_CLAUDE_ACCOUNTS || path.join(here, "claude-accounts"), "claude-models.json");
+    const snapshot = JSON.parse(fs.readFileSync(file, "utf8"));
+    const limit = Number((snapshot.models || []).find((m) => m.id === model)?.maxTokens);
+    return Number.isFinite(limit) && limit > 0 ? limit : null;
+  } catch {
+    return null;
+  }
+}
+
 function arg(name, fallback = "") {
   const i = process.argv.indexOf(name);
   const next = i >= 0 ? process.argv[i + 1] : "";
@@ -215,7 +238,6 @@ export async function askDeepSeek({ prompt, model = process.env.FLASH_GOAL_DS_MO
         model,
         prompt,
         ...(level ? { effort: level } : {}),
-        max_tokens: Number(process.env.FLASH_GOAL_MAX_TOKENS) || 1500,
         hold_ms: holdMs,
       }),
       signal: AbortSignal.timeout(budget),
@@ -266,9 +288,13 @@ export async function ask({ prompt, model = DEFAULT_MODEL, url = "", targets: in
   const token = claudeOAuthToken();
   const headers = { "content-type": "application/json", "anthropic-version": "2023-06-01" };
   if (token) headers.authorization = `Bearer ${token}`;
+  const outputLimit = claudeOutputLimit(model);
+  if (!outputLimit) {
+    return { ok: false, error: `no published output limit for ${model} in Flash's Claude model list; run the model sync (node bridge/_sync_claude_models.mjs)` };
+  }
   const body = JSON.stringify({
     model,
-    max_tokens: Number(process.env.FLASH_GOAL_MAX_TOKENS) || 1500,
+    max_tokens: outputLimit,
     // No sampling parameters: `temperature` is refused for current Claude
     // models ("`temperature` is deprecated for this model"), and a judge wants
     // the model's default anyway.

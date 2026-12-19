@@ -1,5 +1,24 @@
 # Changes
 
+## 2026-12-19 - 254: the goal judge has no output cap
+
+**Owner.** The goal paused itself: "evaluation failed: judge exited 2 ... goal-ask: no OpenCode
+row answered (empty answer)". Then: "There should be no cap bruh".
+
+**Measured.** The judge sent DeepSeek V4.1 Flash at high effort `max_tokens: 1500`. Three of the
+last 14 judge calls (2026-12-19 14:24, 14:25, 15:39Z) ended `finish_reason: length` with all
+1,500 tokens spent on reasoning and no answer; the goal paused on the empty answer. Answered
+calls used 144-758 reasoning tokens.
+
+**Change.** `goal-ask.mjs` sends no `max_tokens` to the engine (the engine adds none either, so
+the provider's own limit applies), and `FLASH_GOAL_MAX_TOKENS` no longer brings a cap back. The
+Claude judge path must send `max_tokens` (Anthropic requires it), so it sends the model's own
+published output limit from Anthropic's model list (`claude-models.json`), never a typed number.
+
+**Proof.** `_proof_goal_judge_provider.mjs` P1 now asserts no `max_tokens` reaches the engine even
+with `FLASH_GOAL_MAX_TOKENS` set: red on the old file ("the judge sent a cap: 321"), 18/18 on the
+new. A live judge call through the engine answered the verdict JSON, `finish_reason: stop`.
+
 ## 2026-12-19 - 253: a chat over its window is trimmed to its measured size
 
 **Owner.** "This chat won't continue, it's stuck reconnecting." (the goal chat on Opus 5.5)

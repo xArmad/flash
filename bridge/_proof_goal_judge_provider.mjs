@@ -69,13 +69,15 @@ const VERDICT = '{"met": true, "impossible": false, "reason": "probe"}';
 // P1: what reaches the engine.
 {
   const e = await fakeEngine(({ res }) => answered(res, "JUDGE-OK"));
-  await checkAsync("P1 the model id, effort and token cap reach the engine, with its key", async () => {
+  await checkAsync("P1 the model id and effort reach the engine with its key, and NO output cap", async () => {
     const r = await run(ASK, ["--deepseek", "--model", "deepseek-v4.1-flash", "--effort", "max"], { input: "hi", env: { ...e.env, FLASH_GOAL_MAX_TOKENS: "321" } });
     assert.equal(r.status, 0, r.stderr);
     const sent = e.asks.at(-1);
     assert.equal(sent.body.model, "deepseek-v4.1-flash");
     assert.equal(sent.body.effort, "max");
-    assert.equal(sent.body.max_tokens, 321);
+    // Owner 2026-12-19: "There should be no cap". A fixed 1,500 let DeepSeek
+    // spend it all thinking and answer nothing; not even an env var brings it back.
+    assert.equal("max_tokens" in sent.body, false, `the judge sent a cap: ${sent.body.max_tokens}`);
     assert.equal(sent.body.prompt, "hi");
     assert.equal(sent.auth, `Bearer ${ENGINE_KEY}`);
   });

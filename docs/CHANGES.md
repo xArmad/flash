@@ -1,5 +1,28 @@
 # Changes
 
+## 2026-12-19 - 253: a chat over its window is trimmed to its measured size
+
+**Owner.** "This chat won't continue, it's stuck reconnecting." (the goal chat on Opus 5.5)
+
+**Measured.** Every retry since 2026-12-18 20:52Z was refused by Anthropic: "prompt is too long:
+1006335 tokens > 1000000 maximum" (135 refused calls). The last answered turn held 991,548 real
+tokens. The engine trims Claude history against a 772,000-token budget measuring text at four
+chars per token; this chat measured 4,003,315 request bytes for 991,548 tokens, so the estimate
+sat under budget while the real size crossed the window, and no trim ran. The same prompt was
+re-sent on every retry.
+
+**Change** (engine `a03cf0c`). Each conversation records the provider's own count for its last
+request (the usage event, or the number a "prompt is too long" refusal states) against the
+engine's base-density estimate of that same request. The next trim aims at the window divided
+by that measured undercount, so what is sent fits by the provider's count. Scaling the window
+keeps full precision (an integer chars-per-token rounded 3.08 down to 3 and still left the
+fixture over). A measurement at or under the estimate changes nothing.
+
+**Proof.** `a_measured_conversation_is_trimmed_at_its_real_density`: the refusal text parses to
+1,006,335; a history that passes the four-char estimate is left untouched with no measurement
+(the bug) and trimmed once the provider's 1.3x count is known, with the kept part fitting by the
+real count. `a_looser_measurement_never_stops_a_trim`. Full engine suite 524/524.
+
 ## 2026-12-16 - 252: Cursor patches land in the build that actually runs
 
 **Owner.** "the mismatch effort level is still there" (a subagent made after the reload still

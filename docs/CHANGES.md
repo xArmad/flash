@@ -1,6 +1,13 @@
 # Changes
 
-## 2026-12-20 - 255: the goal judge follows the engine's port; a swap can no longer start two engines
+## 2026-12-20 - 256: the engine no longer runs out of database connections
+
+**Owner.** "it paused again, figure it out and fix it". Pause reason: "goal-ask: no OpenCode row
+answered (The operation was aborted)".
+
+**Measured.** The engine answered every judge call in 2-15 s (llm_calls). A timed judge request
+from outside waited up to 76 s for the engine to start it, and others failed
+[… 1123 more chars omitted from older history …]
 
 **Owner.** "why did it pause bro, figure it out and fix it". The goal paused with "the engine's
 external API is off or has no key".

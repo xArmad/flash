@@ -350,14 +350,25 @@ impl Store {
     /// The row that finished the given call: a hand-over records each hop
     /// under the base id plus a `:fallback`/`:net-wait` suffix, and exactly
     /// the attempt that answered ends `completed`.
+    ///
+    /// The hops are `base:` + suffix, i.e. every call id in [`base:`, `base;`)
+    /// (`;` is the byte after `:`). Two primary-key lookups, never a scan: the
+    /// old `call_id LIKE 'base:%'` could not use the index and read all 330K
+    /// rows on every routed ask (2026-12-20, part of the pool exhaustion).
     pub async fn answered_route(&self, base_call_id: &str) -> Result<Option<String>> {
         let row = sqlx::query(
-            "SELECT model_hash FROM llm_calls
-             WHERE (call_id = ? OR call_id LIKE ? ESCAPE '\\') AND status = 'completed'
-             ORDER BY created_at_ms DESC, rowid DESC LIMIT 1",
+            "SELECT model_hash FROM (
+                 SELECT model_hash, created_at_ms, rowid AS r FROM llm_calls
+                  WHERE call_id = ? AND status = 'completed'
+                 UNION ALL
+                 SELECT model_hash, created_at_ms, rowid AS r FROM llm_calls
+                  WHERE call_id >= ? AND call_id < ? AND status = 'completed'
+             )
+             ORDER BY created_at_ms DESC, r DESC LIMIT 1",
         )
         .bind(base_call_id)
-        .bind(format!("{}:%", base_call_id.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")))
+        .bind(format!("{base_call_id}:"))
+        .bind(format!("{base_call_id};"))
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.and_then(|row| row.try_get::<Option<String>, _>("model_hash").ok().flatten()))
@@ -562,6 +573,45 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count, 1, "the row is reused, not duplicated");
+    }
+
+    /// `answered_route` reads a hand-over's hops by key range now (`base:` up
+    /// to `base;`), not `LIKE`. It must still find the hop that answered and
+    /// must not pick up a different call whose id merely starts the same way.
+    #[tokio::test]
+    async fn answered_route_finds_the_hop_that_answered_and_ignores_lookalikes() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&format!(
+            "sqlite://{}",
+            directory.path().join("test.db").display()
+        ))
+        .await
+        .unwrap();
+        let record = |id: &str, model: &str, status: &'static str| {
+            let store = store.clone();
+            let mut call = test_call(id);
+            call.model_hash = model.into();
+            async move {
+                store.start_llm_call(&call).await.unwrap();
+                store
+                    .finish_llm_call(&call.call_id, status, None, 1, None, None)
+                    .await
+                    .unwrap();
+            }
+        };
+        let base = "routed-ask:abc";
+        record(base, "row-a", "error").await;
+        record(&format!("{base}:fallback"), "row-b", "completed").await;
+        // Same prefix but a different call: must never be read as one of its hops.
+        record("routed-ask:abcd", "row-c", "completed").await;
+        record("routed-ask:abc;x", "row-d", "completed").await;
+        assert_eq!(store.answered_route(base).await.unwrap().as_deref(), Some("row-b"));
+        // The base id itself answering is found too.
+        record("routed-ask:solo", "row-e", "completed").await;
+        assert_eq!(store.answered_route("routed-ask:solo").await.unwrap().as_deref(), Some("row-e"));
+        // Nothing answered: no route.
+        record("routed-ask:none", "row-f", "error").await;
+        assert_eq!(store.answered_route("routed-ask:none").await.unwrap(), None);
     }
 
     /// Concurrent provider starts used to write through the pool while the

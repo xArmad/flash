@@ -460,13 +460,34 @@ await check("E safeError prefers the error's own message over a bare cause code,
 
 /* --------------------------------------- G0: engineExternalKey / engineBase */
 
-await check("G0 engineBase names the engine's local port, and FLASH_GOAL_DS_PORT moves it", async () => {
+await check("G0 engineBase follows the port the engine recorded, and FLASH_GOAL_DS_PORT overrides it", async () => {
   const { engineBase } = await freshAsk();
+  const { DatabaseSync } = await import("node:sqlite");
+  const dbDir = fs.mkdtempSync(path.join(os.tmpdir(), "g0-port-"));
+  const dbFile = path.join(dbDir, "cursor-byok.db");
+  const db = new DatabaseSync(dbFile);
+  db.exec("CREATE TABLE service_settings (setting_key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at_ms INTEGER)");
+  // 2026-12-19: the engine fell back to :60576 and wrote it here; the judge
+  // kept calling :55613 and paused the goal.
+  db.prepare("INSERT INTO service_settings VALUES ('network_ports', ?, 0)").run(JSON.stringify({ proxy_port: 60579, service_port: 60576 }));
+  db.close();
+  const saved = { db: process.env.FLASH_DB, port: process.env.FLASH_GOAL_DS_PORT, svc: process.env.FLASH_SERVICE_PORT };
   delete process.env.FLASH_GOAL_DS_PORT;
-  assert.equal(engineBase(), "http://127.0.0.1:55613");
-  process.env.FLASH_GOAL_DS_PORT = "4321";
-  try { assert.equal(engineBase(), "http://127.0.0.1:4321"); }
-  finally { delete process.env.FLASH_GOAL_DS_PORT; }
+  delete process.env.FLASH_SERVICE_PORT;
+  process.env.FLASH_DB = dbFile;
+  try {
+    assert.equal(await engineBase(), "http://127.0.0.1:60576", "the recorded port must win over the old default");
+    process.env.FLASH_GOAL_DS_PORT = "4321";
+    assert.equal(await engineBase(), "http://127.0.0.1:4321");
+    delete process.env.FLASH_GOAL_DS_PORT;
+    process.env.FLASH_DB = path.join(dbDir, "missing.db");
+    assert.equal(await engineBase(), "http://127.0.0.1:55613", "an unreadable store falls back to the default");
+  } finally {
+    for (const [k, v] of [["FLASH_DB", saved.db], ["FLASH_GOAL_DS_PORT", saved.port], ["FLASH_SERVICE_PORT", saved.svc]]) {
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+    fs.rmSync(dbDir, { recursive: true, force: true });
+  }
 });
 
 await check("G0 engineExternalKey returns the key only when the external API is on", async () => {

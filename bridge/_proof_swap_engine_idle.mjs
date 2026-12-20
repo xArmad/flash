@@ -211,6 +211,8 @@ async function drive({
   onStop = null,
   startEngine = undefined,
   writeHandoff = undefined,
+  reserveHandoff = undefined,
+  clearHandoff = undefined,
   paths = {
     built,
     vendor,
@@ -260,6 +262,8 @@ async function drive({
         respawnTimeoutMs: 1000,
         startEngine,
         writeHandoff,
+        reserveHandoff,
+        clearHandoff,
       },
     });
   } catch (error) {
@@ -440,14 +444,26 @@ nodeFs.writeFileSync(vendor, Buffer.from("MZ-live"));
       events.push("handoff");
       handoffs.push(pid);
     },
+    reserveHandoff: () => {
+      events.push("reserve");
+    },
   });
   check(
     "a planned swap starts the new engine itself right after the stop (no 6 s respawn wait)",
     result.code === 0 &&
       result.stopped.length === 1 &&
-      events.join(",") === "stop,start,handoff" &&
+      events.join(",") === "reserve,stop,start,handoff" &&
       result.logLines.some((line) => /started engine pid=222/.test(line)),
     `exit=${result.code} events=${events.join(",")} log=${JSON.stringify(result.logLines.slice(-4))}`,
+  );
+  // 2026-12-19 01:00:23Z: the supervisor saw the death 133 ms after the stop,
+  // before the swap's handoff existed, and spawned a second engine; the two
+  // raced for :55613 and the survivor ran on :60576, so the judge lost the
+  // engine and the goal paused. The reservation must exist BEFORE the stop.
+  check(
+    "the supervisor is told a swap owns the restart before the old engine is stopped",
+    events.indexOf("reserve") >= 0 && events.indexOf("reserve") < events.indexOf("stop"),
+    `events=${events.join(",")}`,
   );
   check(
     "the swap names the engine it started so the supervisor adopts it instead of spawning a second one",

@@ -13,7 +13,9 @@
 
 import { CLAUDE_NATIVE } from "./claude-models.mjs";
 
-const service = Number(process.env.BYOK_SERVICE_PORT || 55613);
+const service = process.env.BYOK_SERVICE_PORT
+  ? Number(process.env.BYOK_SERVICE_PORT)
+  : await (await import("./engine-port.mjs")).engineServicePort();
 const baseUrl = CLAUDE_NATIVE.baseUrl;
 const rows = await (await fetch(`http://127.0.0.1:${service}/__byok-api__/api/models`)).json();
 const claude = rows.filter((row) => String(row.model_id).startsWith("claude-") && !row.hidden);

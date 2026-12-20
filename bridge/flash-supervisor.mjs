@@ -18,7 +18,7 @@ import { appendFileSync, writeFileSync, readFileSync, existsSync, unlinkSync, re
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { probeSlotHealth, readSlotHealth, deadTransports } from "./slot-health.mjs";
-import { acquireSupervisorLock, restartDelay, nextAttempt } from "./supervisor-policy.mjs";
+import { acquireSupervisorLock, engineRestartDecision, restartDelay, nextAttempt } from "./supervisor-policy.mjs";
 import { createSkillCapKeeper } from "./skill-cap-keeper.mjs";
 import { writeSupervisorRev } from "./supervisor-rev.mjs";
 import { ENGINE_HEALTH_PATH, createEnginePorts, probeEnginePid, startEngineWatchdog } from "./engine-health.mjs";
@@ -495,19 +495,31 @@ function stopWedgedEngine(pid, { force = false } = {}) {
  * the §58c crash-loop, one level up. A pid we spawned and kept alive past
  * `STABLE_MS` counts as healthy, so its next death still comes back in 2 s.
  */
-function respawnEngineAfterDeath(startedAt) {
+function respawnEngineAfterDeath(startedAt, waitedSince = 0) {
   // A planned swap starts the new engine itself and names its pid in a
-  // handoff file. Adopt that pid instead of spawning: measured 2026-11-29
-  // 06:53Z, the supervisor spawned a duplicate 2 s after the swap had already
-  // started the replacement (not yet listening on :54370, so the port-based
-  // adoption missed it), and the duplicate cost a restart backoff.
+  // handoff file (and reserves the restart before it stops the old one); see
+  // `engineRestartDecision` in supervisor-policy.mjs for the measured races.
   const handoff = readEngineHandoff();
-  if (handoff && enginePidAlive(handoff.pid)) {
+  const since = waitedSince || Date.now();
+  const decision = engineRestartDecision({ handoff, pidAlive: enginePidAlive, waitedMs: Date.now() - since });
+  if (decision.action === "adopt") {
     clearEngineHandoff();
-    adoptedEnginePid = handoff.pid;
-    log(`adopted swap-started engine pid=${handoff.pid} (handoff file)`);
-    watchAdoptedEngine(handoff.pid, { graceMs: ENGINE_STARTUP_GRACE_MS });
+    adoptedEnginePid = decision.pid;
+    log(`adopted swap-started engine pid=${decision.pid} (handoff file)`);
+    watchAdoptedEngine(decision.pid, { graceMs: ENGINE_STARTUP_GRACE_MS });
     return;
+  }
+  if (decision.action === "wait") {
+    if (!waitedSince) log("a swap reserved the engine restart; waiting for it to name the new engine");
+    setTimeout(() => {
+      if (stopping || !existsSync(flag) || adoptedEnginePid) return;
+      respawnEngineAfterDeath(startedAt, since);
+    }, 100).unref?.();
+    return;
+  }
+  if (decision.gaveUpOnReservation) {
+    log("the swap never named its engine; respawning");
+    clearEngineHandoff();
   }
   const attempt = nextAttempt(restarts.get("engine"), Date.now() - startedAt);
   restarts.set("engine", attempt);
@@ -528,13 +540,14 @@ function engineStdio() {
   }
 }
 
-/** The engine a planned swap just started, if the handoff is still fresh. */
+/** The engine a planned swap just started (or reserved), if the handoff is still fresh. */
 function readEngineHandoff() {
   try {
     const data = JSON.parse(readFileSync(ENGINE_HANDOFF_PATH, "utf8"));
-    const pid = Number(data?.pid);
-    if (!pid || Date.now() > Number(data?.until || 0)) return null;
-    return { pid };
+    if (Date.now() > Number(data?.until || 0)) return null;
+    const pid = Number(data?.pid) || 0;
+    if (pid) return { pid, reserved: false };
+    return data?.reserved === true ? { pid: 0, reserved: true } : null;
   } catch {
     return null;
   }

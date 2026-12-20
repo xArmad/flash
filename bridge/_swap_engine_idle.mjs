@@ -218,8 +218,16 @@ export async function runSwap(deps) {
     return 12;
   }
   try {
+    // Reserve the respawn BEFORE the stop (see the start below): the
+    // supervisor sees the death within ~130 ms and must find this, not spawn.
+    config.reserveHandoff?.();
+  } catch (error) {
+    log(`could not reserve the engine handoff (${error?.message || error})`);
+  }
+  try {
     await stopEngine(pid);
   } catch (error) {
+    try { config.clearHandoff?.(); } catch { /* expires on its own */ }
     alert(`could not stop engine pid ${pid}: ${error?.message || error} — the new binary is in place and starts on the next respawn`);
     return 11;
   }
@@ -237,17 +245,26 @@ export async function runSwap(deps) {
   // engine itself listens 0.25 s after it starts. During those seconds every
   // Cursor request fails with ECONNREFUSED. The supervisor adopts an engine it
   // finds on :54370, so starting it here leaves supervision unchanged.
+  //
+  // The supervisor must know a swap is in progress BEFORE the old engine
+  // dies. Measured 2026-12-19 01:00:23Z: the handoff was written after the
+  // new engine started (180 ms after the stop), but the supervisor saw the
+  // death 133 ms after the stop, found no handoff, and spawned a second
+  // engine. Both raced for :54370/:55613; the swap's engine lost, fell back to
+  // random ports (60576/60579), and became the one that survived. The judge,
+  // which calls :55613, then failed with "the engine's external API is off or
+  // has no key" and paused the goal. So the handoff is a reservation written
+  // before the stop, and names the real pid as soon as it exists.
   const quickStart = clock();
   let startedPid = 0;
   try {
     startedPid = config.startEngine ? await config.startEngine() : 0;
   } catch (error) {
     log(`direct start failed (${error?.message || error}); the supervisor's respawn will start it`);
+    try { config.clearHandoff?.(); } catch { /* the reservation expires on its own */ }
   }
   if (startedPid) {
     log(`started engine pid=${startedPid} ${clock() - quickStart}ms after the stop`);
-    // Tell the supervisor which engine to adopt, so it does not spawn a second
-    // one while this one is still starting (it is not on :54370 yet).
     try {
       config.writeHandoff?.(startedPid);
     } catch (error) {
@@ -455,6 +472,18 @@ async function main() {
           path.join(HERE, "engine-handoff.json"),
           JSON.stringify({ pid, until: Date.now() + 60_000 }),
         );
+      },
+      // Written before the old engine is stopped: "a swap is starting the
+      // next engine; do not spawn one". No pid yet. Short-lived (20 s), so a
+      // swap that dies here leaves the supervisor to respawn as usual.
+      reserveHandoff: () => {
+        writeFileSync(
+          path.join(HERE, "engine-handoff.json"),
+          JSON.stringify({ pid: 0, reserved: true, until: Date.now() + 20_000 }),
+        );
+      },
+      clearHandoff: () => {
+        try { unlinkSync(path.join(HERE, "engine-handoff.json")); } catch { /* already gone */ }
       },
     },
     engineState: async (port) => {

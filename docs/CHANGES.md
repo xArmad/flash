@@ -1,5 +1,36 @@
 # Changes
 
+## 2026-12-20 - 255: the goal judge follows the engine's port; a swap can no longer start two engines
+
+**Owner.** "why did it pause bro, figure it out and fix it". The goal paused with "the engine's
+external API is off or has no key".
+
+**Measured.** The external API was on and keyed. The engine was on `:60576`, not `:55613`, and the
+judge only ever called `:55613`. Why it moved: at the 2026-12-19 01:00:23Z engine swap, the
+supervisor saw the old engine die 133 ms after the stop, found no handoff file yet, and spawned a
+second engine; the swap's own engine started 180 ms after the stop and only then wrote the
+handoff. Both raced for `:54370`/`:55613`; one bound them, the other fell back to random ports
+(`configured service port unavailable; selecting a random port`) and wrote `:60576`/`:60579` to
+`network_ports`. That one survived (it is also what came back after the 2026-12-20 reboot, since
+the engine re-reads its saved ports). Every caller with `55613` typed in lost the engine.
+
+**Change.**
+- `engine-port.mjs`: one reader for the engine's real control port, from the engine's own
+  `network_ports` record (async SQLite, no child process). `goal-ask.mjs`, `goal-judge.mjs`,
+  `chat-watchdog.mjs` and `_route_claude_native.mjs` use it instead of `55613`.
+- The swap writes a **reservation** to `engine-handoff.json` before it stops the old engine, and
+  names the pid once its engine starts. `supervisor-policy.mjs` `engineRestartDecision`: adopt a
+  named live pid; wait (up to 5 s) on a reservation instead of spawning; otherwise spawn as before.
+
+**Proof.** `_proof_swap_engine_idle.mjs`: the reservation precedes the stop (red on the old file:
+`events=stop,start,handoff`). `_proof_supervisor_policy.mjs`: a reserved restart waits, a named
+engine is adopted, an unnamed reservation stops blocking after 5 s, a dead pid is never adopted.
+`_proof_goal_judge_exports.mjs` G0: the judge follows the recorded port (`:60576`), the env override
+still wins, an unreadable store falls back to `:55613`. Offline proofs 139/139. Live: the port
+resolves to 60576 and a judge call answers the verdict JSON.
+
+The supervisor change loads on the next Flash off/on; the judge fix is live now.
+
 ## 2026-12-19 - 254: the goal judge has no output cap
 
 **Owner.** The goal paused itself: "evaluation failed: judge exited 2 ... goal-ask: no OpenCode

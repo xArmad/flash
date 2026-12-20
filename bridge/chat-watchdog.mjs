@@ -33,7 +33,9 @@ const CONVERSATION = arg("--conversation", "");
 const IDLE_SECONDS = Number(arg("--idle-seconds", "240"));
 const HOST = "http://127.0.0.1:8766";
 const GOOGLE = "http://127.0.0.1:8772";
-const ENGINE = "http://127.0.0.1:55613";
+// The engine's control port is read from its own record (engine-port.mjs): it
+// moves when the configured port is taken (2026-12-19, :55613 -> :60576).
+import { engineServiceBase } from "./engine-port.mjs";
 const LOG_DIR = "C:\\Users\\armad\\.cursor-byok-v3\\logs";
 const WATCH_LOG = join(import.meta.dirname, "chat-watchdog.log");
 const STATE = join(import.meta.dirname, "chat-watchdog-state.json");
@@ -115,7 +117,7 @@ async function repair() {
   }
   const host = await getJson(`${HOST}/health`);
   actions.push(`host ${host.ok ? "answering" : `DOWN (${host.status})`}`);
-  const engine = await getJson(`${ENGINE}/__byok-api__/healthz`);
+  const engine = await getJson(`${await engineServiceBase()}/__byok-api__/healthz`);
   actions.push(`engine ${engine.ok ? "answering" : `DOWN (${engine.status})`}`);
   if (host.ok) {
     try {

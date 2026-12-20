@@ -220,7 +220,7 @@ export async function askDeepSeek({ prompt, model = process.env.FLASH_GOAL_DS_MO
   let level;
   try { level = judgeEffort(effort || process.env.FLASH_GOAL_DS_EFFORT || ""); }
   catch (error) { return { ok: false, error: safeError(error) }; }
-  const base = engine || engineBase();
+  const base = engine || await engineBase();
   const key = await engineExternalKey(base);
   if (!key) {
     return { ok: false, error: "the engine's external API is off or has no key; turn it on in Flash's settings" };
@@ -265,13 +265,15 @@ export async function askDeepSeek({ prompt, model = process.env.FLASH_GOAL_DS_MO
   }
 }
 
-/** The engine's local API base. FLASH_GOAL_DS_PORT points a proof at a fake. */
-export function engineBase() {
-  return `http://127.0.0.1:${Number(process.env.FLASH_GOAL_DS_PORT) || 55613}`;
+/** The engine's local API base, at the port the engine actually bound (engine-port.mjs). */
+export async function engineBase() {
+  const { engineServiceBase } = await import("./engine-port.mjs");
+  return engineServiceBase();
 }
 
 /** The engine's external-API key, read through the engine's control route. */
-export async function engineExternalKey(base = engineBase()) {
+export async function engineExternalKey(base) {
+  base = base || await engineBase();
   try {
     const r = await fetch(`${base}/__byok-api__/api/settings/external-api`, {
       signal: AbortSignal.timeout(5000),

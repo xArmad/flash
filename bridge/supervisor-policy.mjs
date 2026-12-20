@@ -39,6 +39,34 @@ export function nextAttempt(previous, uptimeMs) {
   return (Number(previous) || 0) + 1;
 }
 
+/**
+ * How long a reserved engine restart waits for the swap to name its engine.
+ * The swap starts it ~200 ms after the stop; past this the supervisor
+ * respawns as it always did.
+ */
+export const HANDOFF_WAIT_MS = 5000;
+
+/**
+ * What the supervisor does when its engine has died, given the swap's handoff
+ * file (`handoff`: null, `{pid}` or `{reserved: true}`) and how long it has
+ * already waited on a reservation.
+ *
+ *   adopt   the swap started this engine; watch it, spawn nothing
+ *   wait    the swap reserved the restart before stopping the old engine and
+ *           has not named the new one yet; ask again shortly
+ *   spawn   no swap owns this restart (or it never named its engine in time)
+ *
+ * Measured 2026-12-19 01:00:23Z: the supervisor saw the death 133 ms after the
+ * stop, before the swap named its engine (180 ms), and spawned a second one.
+ * Both raced for :54370/:55613; the survivor fell back to :60576 and every
+ * caller of :55613, the goal judge first, lost the engine.
+ */
+export function engineRestartDecision({ handoff, pidAlive, waitedMs = 0 }) {
+  if (handoff?.pid && pidAlive(handoff.pid)) return { action: "adopt", pid: handoff.pid };
+  if (handoff?.reserved && waitedMs < HANDOFF_WAIT_MS) return { action: "wait" };
+  return { action: "spawn", gaveUpOnReservation: Boolean(handoff?.reserved) };
+}
+
 function probeHolder(port, timeoutMs) {
   return new Promise((resolve) => {
     let text = "";

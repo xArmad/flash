@@ -64,7 +64,8 @@ function readJson(file, fallback = null) {
  * a file behind.
  */
 async function engineExternalApi() {
-  const port = Number(process.env.FLASH_GOAL_DS_PORT) || 55613;
+  const { engineServicePort } = await import("./engine-port.mjs");
+  const port = await engineServicePort();
   try {
     const r = await fetch(`http://127.0.0.1:${port}/__byok-api__/api/settings/external-api`, {
       signal: AbortSignal.timeout(5000),

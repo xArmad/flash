@@ -5,9 +5,11 @@
 import net from "node:net";
 import {
   acquireSupervisorLock,
+  engineRestartDecision,
   restartDelay,
   nextAttempt,
   FIRST_DELAY_MS,
+  HANDOFF_WAIT_MS,
   MAX_DELAY_MS,
   STABLE_MS,
 } from "./supervisor-policy.mjs";
@@ -58,6 +60,21 @@ const quiet = await acquireSupervisorLock(PORT, 555, 500);
 const took = Date.now() - started;
 check("silent holder resolves as foreign within the bound", quiet.foreign === true && took < 2000, `${took} ms`);
 silent.close();
+
+// 6. A swap's handoff decides the engine restart (2026-12-19 01:00:23Z: the
+// supervisor spawned a second engine 133 ms after the stop, the two raced for
+// :54370/:55613, the survivor ran on :60576 and the goal judge lost it).
+const alive = (pid) => pid === 222;
+const noHandoff = engineRestartDecision({ handoff: null, pidAlive: alive });
+check("no handoff: the supervisor respawns", noHandoff.action === "spawn" && !noHandoff.gaveUpOnReservation, JSON.stringify(noHandoff));
+const named = engineRestartDecision({ handoff: { pid: 222, reserved: false }, pidAlive: alive });
+check("a named, live swap engine is adopted", named.action === "adopt" && named.pid === 222, JSON.stringify(named));
+const reserved = engineRestartDecision({ handoff: { pid: 0, reserved: true }, pidAlive: alive, waitedMs: 133 });
+check("a reserved restart waits instead of spawning a second engine", reserved.action === "wait", JSON.stringify(reserved));
+const gaveUp = engineRestartDecision({ handoff: { pid: 0, reserved: true }, pidAlive: alive, waitedMs: HANDOFF_WAIT_MS });
+check("a reservation that is never named stops blocking the respawn", gaveUp.action === "spawn" && gaveUp.gaveUpOnReservation, JSON.stringify(gaveUp));
+const dead = engineRestartDecision({ handoff: { pid: 999, reserved: false }, pidAlive: alive });
+check("a handoff naming a dead pid is not adopted", dead.action === "spawn", JSON.stringify(dead));
 
 console.log(failed ? `${failed} check(s) failed` : "all checks passed");
 process.exit(failed ? 1 : 0);

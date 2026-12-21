@@ -1,5 +1,26 @@
 # Changes
 
+## 2026-12-21 - 258 (research): Qwen4-35B-A3B uncensored variants audited against this machine
+
+**Owner.** Add Qwen4-35B-A3B to Flash, but first research it online: "find the best uncensored
+version and why and a minimum of 100 models and facts/research done on all of them".
+
+**Measured.** Hugging Face API (2026-12-21): 4,497 Qwen4-named repos, 4,150 named 35B-A3B, 1,833
+uncensored-class. Cards and recursive trees read for 158 repos (140 top uncensored + 18 baselines;
+140 uncensored repos hold 1,328 GGUF files, plus 25 Basalt, 35 safetensors, 22 LoRA, 1 MLX). This
+machine: RTX 5080 16,303 MiB, Ryzen 9 9900X3D 12c/24t, 31.1 GiB RAM, C: ~12 GB free (NVMe), E:
+103 GB free (USB); Ollama 0.24.0 (Qwen4 needs 0.40.21+), no llama.cpp. Best quality-preserving
+uncensored build: `OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v3-GGUF` UD-Q3_K_XL (19.36 GB +
+11.52 GB PLE; refusals 206/208→2/208, thinking 50/50→0/47; MMLU-14,042 81.58→81.51%, p=0.693;
+HumanEval 90.04→92.48%; 0 routed experts touched). Fallbacks: `OpenUncensored` (cleanest ablation:
+BF16 refusals 97/100→2/100; Q4_K_M 1/100 off, 0/100 on; MMLU-300 70.0→71.3%, p=0.65) and
+`AtomicChat` (16.5M downloads; v6 −19.1% tokens / −17.1% time). Disk is the blocker: ~12 GB free
+cannot hold even an IQ2_XXS split pair.
+
+**Left.** Flash code untouched (research only). Adding a local provider needs ~35–45 GB freed on
+C: and a current llama.cpp CUDA build (b12973+). Full 140-row table and sources at
+`docs/research/qwen4-35b-a3b-local-uncensored-research-2026-12-21.md` (gitignored local notes).
+
 ## 2026-12-21 - 257: a failed invoke ends the invocation, so a chat is never left on "Planning next moves"
 
 **Owner.** "some of the chats are stuck in "planning next moves" and "taking longer than

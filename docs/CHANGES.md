@@ -1,5 +1,22 @@
 # Changes
 
+## 2026-12-21 - 258m (optimization): launcher picks the batched DFlash 2 drafter for multi-slot runs (+3% C=4, +49% C=8)
+
+**Owner.** Goal loop (judge asked for more progress).
+
+**Found in source + measured.** In `Session::draft_batch` the default `dmtp` drafter loops per slot
+(`mtp.draft_seq` + `dmtp.draft` + `cudaStreamSynchronize` in `take()` for each), while `--drafter dflash2`
+calls one `dflash2.draft_batch(sb, an, ps, nd, ...)` CUDA graph for all slots. Measured ABAB:
+- C=8: dmtp 736 tok/s vs **dflash2 1,099 tok/s** (+49%), same 4.0 rows/window per slot;
+- C=4: dmtp 1,082 vs **dflash2 1,119** (+3%);
+- solo: dmtp 713/246 vs dflash2 686/224 numbers/prose -> dmtp stays the solo default.
+The launcher `start-qwen4-basalt.ps1` now appends `--drafter dflash2` when `MaxRunning >= 2`. Verified via
+the default launcher: `drafter=dflash2` in the start line, 4 concurrent = 1,102 tok/s aggregate (2,400 tok in
+2.2 s). Also tried and rejected: `BASALT_EXP_DRAFT_COST=1` (C=4 1,048 vs 1,201; C=8 878); desktop VRAM hold
+is Chrome pid 22888 at 4.45 GB + dwm 5.3 GB — user's browser, left alone.
+
+**Left.** C=4 aggregate now ~1,100-1,450 in the spill state (median ~1,320 earlier); solo unchanged.
+
 ## 2026-12-21 - 258l (research): measured new-main C=4 aggregate (1,251-1,446, median ~1,320); VRAM pressure analysis
 
 **Owner.** Goal loop.

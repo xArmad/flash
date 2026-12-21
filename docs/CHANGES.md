@@ -1,5 +1,26 @@
 # Changes
 
+## 2026-12-21 - 258r (research): spill-state profile — why the desktop VRAM hold halves throughput
+
+**Owner.** Goal loop.
+
+**Profile (C=4 + dflash2 + pool-workers 12, --decode-timing) in the current spill state:**
+- `decode timing: 77 windows, 7.79 tok/window, 29.8 ms/window: shared verify 25.0 ms` vs morning resident
+  `13.1 ms/window, verify 11.8 ms` — the 2x window cost is the spill penalty, not the drafter.
+- `decode expert cache hit rate: 99.5%` (lookups miss ~0.5%) → CPU expert pool computes those rows
+  (q8_1 activations, CPU STQ dequant) and the window waits on them.
+- `shared swaps copied ~1,205 MiB in, 0.0 out` per request (not per window).
+- Cluster: 3 elastic-KV reallocations at request start (`6761->6731 slots, 38-48 ms`).
+**Tried this round:** `--adapt-swaps 0` (822/693 tok/s C=4 vs base 1,075/903 — worse: no rotation of hot experts),
+`--adapt-swaps 8/16` (1,184/1,208 once; ABAB repeat flipped 702 vs 1,105 and 903 vs 714 → noise, not adopted),
+`--adapt-swaps 12 pool-workers 12 auto prefill` already default. Windows GPU reset hotkey and DWM restart
+reclaimed only ~90-110 MiB; `Win32_Perf` confirms Chrome pid 22888 holds 4,622 MB (the VRAM blocker),
+DWM 670 MB after restart, Cursor 355 MB, Spotify 293 MB.
+**Blocker for 10x shown with numbers:** full residency needs ~13.1 GiB free VRAM; only 10.4 GiB is free
+(Chrome 4.6 GB). Under spill the engine's device-planned MoE tail caps rounds at 32 rows
+(`kVerifyDmMaxRows=32`, `kDmCap=256`, one entry per thread in `dec_moe_plan.cuh` — a deep kernel rewrite to lift).
+Without either, best = 1,502 tok/s (9.4x); typical spill ~1,000-1,200.
+
 ## 2026-12-21 - 258o/p/q (optimization): VRAM-aware launcher — prefill auto, pool-workers 12 under spill, Defender exclusions
 
 **Owner.** Goal loop.

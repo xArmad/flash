@@ -1,5 +1,26 @@
 # Changes
 
+## 2026-12-21 - 258j (research): open-scope source dive into batch draft windows (no net gain; reverted)
+
+**Owner.** `/goal amend` — "Nothing is out of scope if it'll help us."
+
+**Measured.** Read the native Basalt source (`src/program/serve/batch_round.cpp`, `slot_window.cpp`,
+`src/models/qwen4exp/serve/session.cpp`, `include/basalt/core/draft_cum.hpp`) and instrumented
+`slot_window_begin` (temporary env-gated debug print, since reverted):
+- At C=4 each slot gets `own=8, n_dr=7, most=8` → T=8 (7.79 rows/window).
+- At C=8 every slot showed `own=8, n_dr=7, most=4, limit=4` → T forced to 4 by the window planner's
+  row-share cap (`full_window_rows(cap, slots)` where `cap` comes from `round_rows`/`window_rows`), not by
+  draft confidence or the adaptive threshold. `--spec 8`, `--vram-reserve-mib 256`, `--max-context 8192` and
+  `--prefill 16384/8192` did not lift it (C=8 stayed ~1,068-1,194 tok/s aggregate with dl ~4.4-4.9).
+- Patched `plan_windows` to force `confident=true` for full-draft batch rounds (rebuilt, tested): no change at
+  C=4/C=8 because the `limit` cap short-circuits before the confident branch. Reverted both patches, rebuilt
+  the clean native binary (qwen4exp, AVX-512, arch 120) and smoke-tested the default launcher (12+7 = 19,
+  284 tok/s on a tiny prompt, stopped).
+- Confirmed no CLI/env knob exists for `window_rows` (`--window-rows` absent).
+
+**Left.** C=4 with full windows stays the fastest concurrency mode (1,247-1,258 tok/s aggregate); the batch
+planner's row-share cap is engine policy, not a tunable. Nothing running.
+
 ## 2026-12-21 - 258i (research): decode-window profile + exhaustive sweep (all levers confirmed)
 
 **Owner.** Goal loop (judge asked for more optimization work).

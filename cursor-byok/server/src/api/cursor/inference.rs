@@ -4031,6 +4031,10 @@ fn decode_image(value: &str) -> Option<Vec<u8>> {
     base64::engine::general_purpose::STANDARD.decode(encoded).ok()
 }
 
+/// A Context menu value from the picker: `131072`, `512k`, `1m` -> that many
+/// tokens. A value that names no size (`dynamic`, a row's own no-cap choice)
+/// parses to None, i.e. no cap requested: the trim falls back to the row's
+/// configured `context_window_tokens`.
 fn parse_context(value: &str) -> Option<u64> {
     let value = value.trim().to_ascii_lowercase();
     let (number, multiplier) = match value.strip_suffix('m') {
@@ -4508,6 +4512,25 @@ mod tests {
         assert!(trimmed.estimated_tokens <= trimmed.budget);
     }
 
+    /// A row's context choice that is not a size ("dynamic": no cap, the
+    /// server sizes the window itself) parses to no requested window, so the
+    /// trim uses the row's own configured window; fixed caps still parse.
+    #[test]
+    fn a_dynamic_context_choice_requests_no_cap_and_a_numeric_choice_is_a_cap() {
+        assert_eq!(parse_context("dynamic"), None);
+        assert_eq!(parse_context("131072"), Some(131_072));
+        assert_eq!(parse_context("512k"), Some(512_000));
+        let configured = Some(1_048_576);
+        assert_eq!(
+            context_budget(configured, parse_context("dynamic"), None),
+            context_budget(configured, None, None)
+        );
+        assert_eq!(
+            context_budget(configured, parse_context("131072"), None),
+            context_budget(Some(131_072), None, None)
+        );
+    }
+
     #[test]
     fn a_looser_measurement_never_stops_a_trim() {
         assert_eq!(undercount_permille(Some(MeasuredContext { tokens: 500, estimated: 1_000 })), 1_000);
@@ -4930,6 +4953,8 @@ mod tests {
             anthropic_thinking_effort: Some("xhigh".into()),
             thinking_budget_tokens: None,
             reasoning_levels_json: crate::model::published::claude(),
+
+            context_options_json: None,
             created_at_ms: 0,
             updated_at_ms: 0,
         };
@@ -5121,6 +5146,7 @@ mod tests {
             } else {
                 crate::model::published::opencode_flash()
             },
+            context_options_json: None,
             created_at_ms: 0,
             updated_at_ms: 0,
         })

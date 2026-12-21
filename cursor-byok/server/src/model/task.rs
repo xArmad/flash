@@ -252,6 +252,7 @@ mod tests {
             } else {
                 crate::model::published::opencode_flash()
             },
+            context_options_json: None,
             created_at_ms: 0,
             updated_at_ms: 0,
         }

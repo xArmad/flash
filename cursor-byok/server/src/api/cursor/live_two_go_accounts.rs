@@ -111,6 +111,8 @@ print(json.dumps(out))
             anthropic_thinking_effort: None,
             thinking_budget_tokens: None,
             reasoning_levels_json: row["reasoning_levels_json"].as_str().map(str::to_owned),
+
+            context_options_json: None,
             created_at_ms: row["created_at_ms"].as_i64().unwrap_or(0),
             updated_at_ms: row["updated_at_ms"].as_i64().unwrap_or(0),
         }

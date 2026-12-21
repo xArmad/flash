@@ -155,6 +155,11 @@ pub struct ModelConfig {
     /// The provider's published levels for this model (see `tuning::for_model`).
     /// Written only by the bridge syncs; the settings UI never changes it.
     pub reasoning_levels_json: Option<String>,
+    /// The row's own Context menu options, as JSON `[{"value","label"}, ...]`
+    /// (see `tuning::for_model`). Written only by a bridge sync for a provider
+    /// that offers more than one context choice; NULL keeps the single window
+    /// derived from `context_window_tokens`.
+    pub context_options_json: Option<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }
@@ -548,6 +553,8 @@ mod tests {
             anthropic_thinking_effort: None,
             thinking_budget_tokens: None,
             reasoning_levels_json: None,
+
+            context_options_json: None,
             created_at_ms: 0,
             updated_at_ms: 0,
         }

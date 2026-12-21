@@ -9,6 +9,10 @@
 //! - The Context menu has exactly one entry: the row's own
 //!   `context_window_tokens`, which the bridge sync wrote from the provider's
 //!   published window. There is no list of standard sizes and no "Custom".
+//!   A row whose provider offers a choice (the local Qwen4 server: no cap, or a
+//!   fixed cap) carries that choice list in `context_options_json`, written by
+//!   the same bridge sync; the menu is exactly that list and the first entry is
+//!   the default.
 //! - The Effort menu is exactly the row's `reasoning_levels_json`, which the
 //!   bridge sync wrote from what the provider publishes for that model
 //!   (Anthropic `/v1/models` capabilities, OpenCode's catalogue, Oathbreaker's
@@ -124,6 +128,42 @@ pub(crate) mod published {
     }
 }
 
+/// A row's own Context menu options, from `context_options_json`:
+/// `[{"value":"dynamic","label":"Dynamic"},{"value":"131072","label":"128K"}]`.
+/// Unknown shapes, malformed JSON or an empty list yield nothing (the row
+/// falls back to the single window from `context_window_tokens`). The first
+/// entry is the row's default context. Values and labels are trimmed; an
+/// entry without a value is dropped, one without a label uses its value.
+pub fn context_options(model: &ModelConfig) -> Option<Vec<(String, String)>> {
+    let raw = model.context_options_json.as_deref()?;
+    let value = serde_json::from_str::<serde_json::Value>(raw).ok()?;
+    let mut options: Vec<(String, String)> = Vec::new();
+    for entry in value.as_array().into_iter().flatten() {
+        let Some(id) = entry
+            .get("value")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        let label = entry
+            .get("label")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .unwrap_or(id);
+        if options.iter().any(|(known, _)| known == id) {
+            continue;
+        }
+        options.push((id.to_ascii_lowercase(), label.to_owned()));
+    }
+    if options.is_empty() {
+        return None;
+    }
+    Some(options)
+}
+
 pub fn for_model(model: &ModelConfig) -> ModelTuning {
     let source = model
         .group_name
@@ -146,15 +186,30 @@ pub fn for_model(model: &ModelConfig) -> ModelTuning {
         .find(|level| efforts.iter().any(|(id, _)| id == level))
         .or_else(|| efforts.first().map(|(id, _)| (*id).to_owned()))
         .unwrap_or_default();
-    let (contexts, context_tooltip) = match model.context_window_tokens {
-        Some(tokens) => (
-            vec![context_choice(tokens)],
-            format!("The window {source} publishes for this model: {tokens} tokens. No other size is offered."),
-        ),
-        None => (
-            vec![(UNKNOWN_CONTEXT.to_owned(), "Provider limit".to_owned())],
-            format!("{source} has not published a window for this model, so none is claimed. History is kept to the engine's conservative budget until it does."),
-        ),
+    let (contexts, context_tooltip) = match context_options(model) {
+        Some(options) => {
+            let names = options
+                .iter()
+                .map(|(_, label)| label.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            (
+                options,
+                format!(
+                    "The context choices {source} offers for this model: {names}. The first is the default; the row's other context values are fixed caps."
+                ),
+            )
+        }
+        None => match model.context_window_tokens {
+            Some(tokens) => (
+                vec![context_choice(tokens)],
+                format!("The window {source} publishes for this model: {tokens} tokens. No other size is offered."),
+            ),
+            None => (
+                vec![(UNKNOWN_CONTEXT.to_owned(), "Provider limit".to_owned())],
+                format!("{source} has not published a window for this model, so none is claimed. History is kept to the engine's conservative budget until it does."),
+            ),
+        },
     };
     let effort_tooltip = if efforts.is_empty() {
         String::new()
@@ -207,6 +262,8 @@ mod tests {
             anthropic_thinking_effort: None,
             thinking_budget_tokens: None,
             reasoning_levels_json: None,
+
+            context_options_json: None,
             created_at_ms: 0,
             updated_at_ms: 0,
         }
@@ -309,5 +366,46 @@ mod tests {
         assert!(!is_free_model("subq-savant-1.4"));
         assert!(!is_free_model("deepseek-v4.1-flash"));
         assert!(!is_free_model("free-tier"));
+    }
+
+    /// A row whose provider offers a choice of context (the local Qwen4 server:
+    /// Dynamic or a fixed cap) shows exactly the stored options, in order, with
+    /// the first as its default; a malformed or empty list keeps the single
+    /// window from `context_window_tokens`.
+    #[test]
+    fn a_rows_own_context_options_are_offered_in_order_and_the_first_is_the_default() {
+        let mut model = row("qwen4-35b-a3b-uncensored", "http://127.0.0.1:8081/v1");
+        model.context_window_tokens = Some(1_048_576);
+        model.context_options_json = Some(
+            json!([
+                {"value": "dynamic", "label": "Dynamic"},
+                {"value": "131072", "label": "128K"},
+                {"value": "524288", "label": "512K"}
+            ])
+            .to_string(),
+        );
+        let tuning = for_model(&model);
+        assert_eq!(
+            tuning.contexts,
+            vec![
+                ("dynamic".to_string(), "Dynamic".to_string()),
+                ("131072".to_string(), "128K".to_string()),
+                ("524288".to_string(), "512K".to_string()),
+            ]
+        );
+        assert_eq!(tuning.default_context, "dynamic");
+        assert!(tuning.context_tooltip.contains("Dynamic"), "{}", tuning.context_tooltip);
+
+        // A label left out is the value; an entry without a value is dropped.
+        model.context_options_json = Some(json!([{"value": "dynamic"}, {"label": "No value"}]).to_string());
+        let tuning = for_model(&model);
+        assert_eq!(tuning.contexts, vec![("dynamic".to_string(), "dynamic".to_string())]);
+
+        // Malformed or empty: back to the one real window.
+        model.context_options_json = Some("not json".into());
+        assert_eq!(for_model(&model).contexts, vec![context_choice(1_048_576)]);
+        model.context_options_json = Some("[]".into());
+        assert_eq!(for_model(&model).contexts, vec![context_choice(1_048_576)]);
+        assert_eq!(for_model(&model).default_context, context_choice(1_048_576).0);
     }
 }

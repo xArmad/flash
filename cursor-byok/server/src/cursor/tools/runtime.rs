@@ -566,6 +566,8 @@ mod tests {
             anthropic_thinking_effort: None,
             thinking_budget_tokens: None,
             reasoning_levels_json: crate::model::published::opencode_flash(),
+
+            context_options_json: None,
             created_at_ms: 0,
             updated_at_ms: 0,
         })

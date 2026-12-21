@@ -991,6 +991,8 @@ mod tests {
             anthropic_thinking_effort: None,
             thinking_budget_tokens: None,
             reasoning_levels_json: None,
+
+            context_options_json: None,
             created_at_ms: 0,
             updated_at_ms: 0,
         }
@@ -1088,6 +1090,70 @@ mod tests {
             high.legacy_slug.as_deref(),
             Some("50c3a7ec6f19bdaa-4194304-high")
         );
+    }
+
+    /// A row that carries its own Context options (the local Qwen4 row:
+    /// "dynamic" first, then real fixed caps) shows exactly those values in the
+    /// Context menu, keeps the first as its default, and each context gets its
+    /// own variants beside the published efforts.
+    #[test]
+    fn a_rows_own_context_options_become_the_context_menu_and_the_default_variant() {
+        let mut row = model();
+        row.model_hash = "q4q4q4q4q4q4q4q4".into();
+        row.model_id = "qwen4-35b-a3b-uncensored".into();
+        row.display_name = "Qwen4 35B A3B Uncensored".into();
+        row.base_url = "http://127.0.0.1:8081/v1".into();
+        row.context_window_tokens = Some(1_048_576);
+        row.context_options_json = Some(
+            serde_json::json!([
+                {"value": "dynamic", "label": "Dynamic"},
+                {"value": "1048576", "label": "1M"},
+                {"value": "131072", "label": "128K"}
+            ])
+            .to_string(),
+        );
+        row.reasoning_levels_json = Some(
+            r#"{"levels":["xhigh","high","low","none"],"default":"xhigh"}"#.into(),
+        );
+        let card = available_model(&row);
+        assert_eq!(context_values(&card), ["dynamic", "1048576", "131072"]);
+        let context_labels = |card: &AvailableModel| {
+            card.parameter_definitions
+                .iter()
+                .find(|parameter| parameter.id == "context")
+                .and_then(|parameter| parameter.parameter_type.as_ref())
+                .and_then(|kind| kind.enum_parameter.as_ref())
+                .map(|parameter| {
+                    parameter
+                        .values
+                        .iter()
+                        .map(|value| value.display_name.clone().unwrap_or_default())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        };
+        assert_eq!(context_labels(&card), ["Dynamic", "1M", "128K"]);
+        assert_eq!(reasoning_values(&card), ["xhigh", "high", "low", "none"]);
+        let context_of = |variant: &ModelVariant| {
+            variant
+                .parameter_values
+                .iter()
+                .find(|value| value.id == "context")
+                .map(|value| value.value.clone())
+        };
+        let default = card
+            .variants
+            .iter()
+            .find(|variant| variant.is_default_non_max_config == Some(true))
+            .expect("qwen4 default");
+        assert_eq!(context_of(default).as_deref(), Some("dynamic"));
+        assert_eq!(
+            default.legacy_slug.as_deref(),
+            Some("q4q4q4q4q4q4q4q4-dynamic-xhigh")
+        );
+        // every context gets a variant for every published effort
+        assert!(card.variants.iter().any(|variant| context_of(variant).as_deref() == Some("131072")));
+        assert_eq!(card.variants.len(), 3 * 4);
     }
 
     #[test]

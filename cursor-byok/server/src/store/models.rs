@@ -16,7 +16,7 @@ const MODEL_COLUMNS: &str = r#"
     openai_extra_params_json, custom_headers_enabled, custom_headers_json,
     anthropic_extra_params_enabled, anthropic_extra_params_json, context_window_tokens,
     max_completion_tokens, anthropic_max_tokens, anthropic_thinking_effort,
-    thinking_budget_tokens, reasoning_levels_json, created_at_ms, updated_at_ms
+    thinking_budget_tokens, reasoning_levels_json, context_options_json, created_at_ms, updated_at_ms
 "#;
 
 impl Store {
@@ -366,6 +366,7 @@ fn model_from_row(row: sqlx::sqlite::SqliteRow) -> Result<ModelConfig> {
         anthropic_thinking_effort: row.try_get("anthropic_thinking_effort")?,
         thinking_budget_tokens: optional_u64(&row, "thinking_budget_tokens")?,
         reasoning_levels_json: row.try_get("reasoning_levels_json")?,
+        context_options_json: row.try_get("context_options_json")?,
         created_at_ms: row.try_get("created_at_ms")?,
         updated_at_ms: row.try_get("updated_at_ms")?,
     })

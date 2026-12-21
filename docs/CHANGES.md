@@ -1,5 +1,25 @@
 # Changes
 
+## 2026-12-21 - 258g (research): Basalt built from source for this PC; launcher uses it
+
+**Owner.** `/goal resume` — keep pushing the goal (admin session still open).
+
+**Measured.** Built Basalt from main `b2a8fef` (2026-12-21) with Ninja + MSVC 19.50 + CUDA 13.5, `-DBASALT_MODELS=qwen4exp`
+(511 targets; only Qwen4 kernels; config reports "x86-64, AVX2 / AVX-512 CPU kernels; CUDA arch 120"), `bin\basalt.exe`
+217 MB, `basalt doctor`: no problems found. Hardlinked the STQ pack into `basalt-native-src\models\`. `start-qwen4-basalt.ps1`
+now defaults to the PC-native build (`-Release` switches back to the v0.10.0 release build, which stays on disk).
+Benchmarked native vs release in the same session: native decode 741.4 / 732.2 tok/s, prefill 8502 / 8474 tok/s; release
+earlier in the same session 767.0 / 757.9 decode, 8789 / 8728 prefill — same within run-to-run noise (±5%). Launcher
+verified end to end: health ok, alias `qwen4-35b-a3b-uncensored`, math 576 ms, code 107 ms/385 tok/s, image 501 ms.
+Also explored: expert-cache slot count via `--vram-reserve-mib` (700/300: 764.5 tok/s, 1500: 741, 2500: 730) — full
+residency (10,240 slots = 100% hit) is best; GPUs at 98% util, 2.9 GHz, 55 °C, 380 W cap, no throttle; earlier 985 tok/s
+runs were a cold-start transient (now steady 730-770 on the greedy numbers prompt). llama-bench in llama.cpp has no
+`--moe-cache-mib` option (server-only), so not tested there — llama.cpp stays the legacy path (~130 tok/s).
+
+**Left.** Everything user-facing is now built for this PC: Basalt from source (qwen4exp-only, AVX-512, arch 120) and
+llama.cpp from source (sm_120a, native Zen 5), both with CUDA 13.5, plus the tuned launchers. Literal 10x single-stream
+decode remains beyond the card's ~1,140 tok/s bandwidth ceiling at 2.25 bpw.
+
 ## 2026-12-21 - 258f (research): PC-native llama.cpp build, power limit, research round
 
 **Owner.** Reopened Cursor/Grok Build as Administrator; `/goal amend` — research modern techniques,

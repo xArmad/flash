@@ -1,5 +1,31 @@
 # Changes
 
+## 2026-12-21 - 258f (research): PC-native llama.cpp build, power limit, research round
+
+**Owner.** Reopened Cursor/Grok Build as Administrator; `/goal amend` — research modern techniques,
+push SOTA, speed up iteration.
+
+**Measured.** With admin rights: installed CUDA Toolkit 13.5 (nvcc 13.5.79) and built llama.cpp from
+master 20dfac5 (2026-12-21) for this PC only — `-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120
+-DGGML_NATIVE=ON` (CUDA 13.5 auto-promotes 120 to `sm_120a`; ggml-cuda.dll 69.7 MB vs 218 MB multi-arch
+prebuilt), Ninja Release, 371 targets; `start-qwen4.ps1 -Legacy` now uses it. Benchmarked native vs prebuilt
+b13566 back-to-back on the IQ2_XXS GGUF: pp512 4869-5077 vs 5076-5092, tg128 132.6-133.5 vs 130.1-133.4 —
+parity (prebuilt already had native sm_120a). Raised GPU power limit 360 -> 380 W (maximum).
+Head-to-head same prompts, warm (Basalt STQ launcher vs native llama.cpp -Legacy): math 93 ms/306 tok/s vs
+193 ms/130; code 100 ms/397 vs 255 ms/116; explain 933 ms/221 vs 1488 ms/119 (1.6-2.6x wall-time).
+Basalt long-context (46.7K prompt): decode 348 tok/s default, 382 with `--adapt-every 3 --adapt-swaps 32
+--adapt-decay 0.98`, 380 with `--resident-budget-gib 10`; prefill ~8.7-8.9K. Spec sweep with w6 config:
+10: 903, 12: 949, 16: 834, 24: 691, 8: 727 (A/B 12 vs 8: 725/755 vs 754/753 — default 8 kept).
+Research: CCAMoE (cache-only drafting, 2.33x), SS-MoE (3.72x), MoE-Spec (expert budgeting +10-30%),
+LuckySpec (verification-time pruning +5.9-12.3% Qwen4 on 24GB L4), DFlash/DFlash2 (6x lossless; llama.cpp
+PR #27342 1.85x), llama.cpp `--moe-cache-mib` (2.2x), `--moe-cache-prefetch` PR #35007 (+22-24% prefill,
+open), Qwen4Exp MTP PRs #27836/#33702. Basalt issues #1626 (adaptive tuning +40-70% long ctx), #3214
+(resident-budget workaround), #2337 (`spec: 1` for 8 concurrent). Basalt main has newer commits but no
+newer Windows release than v0.10.0.
+
+**Left.** Literal 10x single-stream still not reached: RTX 5080 bandwidth ceiling ~1,140 tok/s no-draft at
+2.25 bpw; current best 976-990 greedy = 86% of bound. Everything else is now custom to this PC.
+
 ## 2026-12-21 - 258e (research): Qwen4-35B-A3B fully optimized for this PC (Basalt STQ)
 
 **Owner.** "FULLY optimize it for my PC, so custom EVERYTHING for this PC, from the llama.cpp to everything

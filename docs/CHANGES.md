@@ -1,5 +1,18 @@
 # Changes
 
+## 2026-12-21 - 258c (research): plain-English Qwen4 guide for the owner
+
+**Owner.** "None of it is understandable to me" — the dashboard used UD, IQ2, XXS, KV and six unrelated
+charts without explaining any of them.
+
+**Measured.** Wrote `docs/research/qwen4-35b-a3b-guide-2026-12-21.html`: a 16-row glossary in plain
+words (GGUF, quant, UD, IQ2, XXS, KLD, VRAM/RAM, offload, PLE, token/context, KV cache, tok/s, MTP,
+mmproj, abliterated…), three single-question charts (fits my card? how fast? how much memory?), three
+concrete download picks with the numbers in words, and a 4-step next action. Verified in browser:
+3 charts, 18 table rows, no horizontal overflow. Reference dashboard kept as the later detail page.
+
+**Left.** No Flash code changed.
+
 ## 2026-12-21 - 258b (research): Qwen4-35B-A3B stats dashboard and tables
 
 **Owner.** "charts/graphs/tables that show me what all the stats I can look at, like amount of

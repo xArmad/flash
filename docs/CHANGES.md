@@ -1,5 +1,37 @@
 # Changes
 
+## 2026-12-21 - 258u (optimization): DYNAMIC resource mode — max quality + max possible context, auto-adapting to free VRAM
+
+**Owner.** Goal loop (user goal: make everything dynamic to available resources, fastest settings + max quality possible at all times).
+
+**Shipped.**
+- `start-qwen4-basalt.ps1` / `start-qwen4.ps1` new defaults:
+  - `Ctx = 1048576` (model's native max; engine elastic KV ceiling is recomputed from free VRAM at every
+    load — ~482-491K tokens now with desktop holding ~5 GB, up to ~1M when VRAM is freed; verified `kv ...
+    elastic slots=8 ceiling=482304`).
+  - `Effort = max` (`--reasoning-effort max` server default: thinking on at top tier when a request doesn't
+    say otherwise; per-request `enable_thinking:false` / `reasoning_effort` still overrides).
+  - `IdleUnload = 900` (`--idle-unload 900`: frees all VRAM after 15 min idle; next request reloads ~13 s and
+    re-sizes to then-current VRAM).
+  - `-Watch` on by default -> `qwen4-watch.ps1` hidden background watcher (also runnable standalone).
+- New `qwen4-watch.ps1`: polls `/v1/status` + `nvidia-smi memory.free` every 15 s; if loaded, in_flight==0,
+  loaded >= 60 s and free VRAM < 1500 MiB -> `POST /v1/unload` (gives VRAM back to desktop apps; next request
+  auto-loads). Logs to `%TEMP%\qwen4-research\qwen4-watch.log`. Exits after 8 unreachable polls.
+- Workers auto (6 resident / 12 spill), prefill auto, drafter dflash2 (>=2 slots), vision dynamic unchanged.
+
+**Verified end-to-end (default launcher `start-qwen4.ps1`):**
+- Start line: `ctx=1048576 workers=12 [auto(10969 MiB free)] prefill=auto effort=max max-running=8
+  drafter=dflash2 idle-unload=900s watcher=on vision=True`; loaded 9.6 s; status.context
+  `{"native":1048576,"max_positions":1048576,"elastic_kv_ceiling":486400}`.
+- Default chat (no effort flag) produced reasoning_content (effort max default active): 430 tok/s, 92 tokens.
+- Watcher: `13:49:20 loaded in_flight=0 freeVram=810` -> after 60 s -> `13:50:22 low free VRAM (764 MiB <
+  1500 MiB) with model idle -> POST /v1/unload -> unloaded`; free VRAM rose to 11,006 MiB; next chat request
+  auto-reloaded and answered OK in 14.2 s.
+- Bench through dynamic launcher: numbers 716/674, prose 242/226, code 433/372, prefill 8439/8465 tok/s,
+  C=8 aggregate 1343 (machine currently ~11 GB free vs 13-14 GB when 1,599 was measured).
+
+**Left.** Nothing; model/context/effort/workers/prefill/idle/watcher all follow available resources automatically.
+
 ## 2026-12-21 - 258s (optimization): PC source patch — host-planned 64-row MoE tail when experts spill → C=8 aggregate 1,440–1,615 tok/s (10×)
 
 **Owner.** Goal loop (judge: 10× still unmet).

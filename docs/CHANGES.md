@@ -1,5 +1,26 @@
 # Changes
 
+## 2026-12-21 - 258h (research): concurrency sweet spot found — default --max-running 4; per-window analysis
+
+**Owner.** Goal loop (judge: need new optimization).
+
+**Measured.** Basalt STQ decode with drafting off (`--spec 0`): 159.5 tok/s (6.27 ms/token; 599 windows/600 tok).
+With DFlash 2 drafting on: ~745-767 tok/s steady (77 windows/600 tok = 7.79 tok/window, ~8.1-8.7 ms/window) — a window
+of ~8 rows costs only ~1.4x a single token, so drafting gives ~4.7-4.8x. DFlash 2 drafts a causal block of 7 tokens
+(+ MTP first token in dmtp), so larger `--spec` values do not raise tokens/window (A/B spec 12 vs 8: tie) and the
+8-row window is the drafter's design limit. `--kv nvfp4` vs int8 on this card: prose 240 vs 259, code 471 vs 472,
+numbers 747 vs 745 -> int8 kept (no gain here unlike the RTX 5090 docs).
+**Concurrency sweep** (structured 600-token prompt, max-context 16384, int8, pool-workers 6, prefill 32768):
+C=1: 692 tok/s agg (745 per-req); **C=4: 1258 agg (1.8x; per-req 338-360)**; C=8: 1138; C=16: 1027; C=32: 1072.
+Expert cache: 10,240 slots at C<=16, 10,210 at C=32 (so ~all experts stay in VRAM up to 16 slots). `--spec 1`
+(drafting off) at C=8: 531 agg -> much worse than drafting-on (1138). `start-qwen4-basalt.ps1` and
+`start-qwen4.ps1` now default to `--max-running 4` (`-MaxRunning` option; 1 for lowest memory/latency).
+Verified on the default launcher: start log `max-running=4`, `slots 4 x up to 65536 ctx`, solo math 299 tok/s,
+4 concurrent 1,174 tok/s aggregate (2.0s for 2,400 tokens).
+
+**Left.** Everything remains PC-built (Basalt native + llama.cpp native); literal 10x single-stream still bounded by
+the drafter block size and the ~1,140 tok/s memory ceiling.
+
 ## 2026-12-21 - 258g (research): Basalt built from source for this PC; launcher uses it
 
 **Owner.** `/goal resume` — keep pushing the goal (admin session still open).

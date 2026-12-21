@@ -2162,12 +2162,18 @@ impl InferenceRegistry {
             Some(inf::run_inference_client_message::Message::InvokeModel(invoke)) => {
                 let session = session.clone();
                 tokio::spawn(async move {
+                    let invocation_id = invoke.invocation_id.clone();
                     if let Err(error) = session.invoke(invoke).await {
                         tracing::warn!(
                             request_id = session.request_id,
                             error = %error,
                             "Cursor RunInference invoke failed"
                         );
+                        // Every `?` inside `invoke` lands here. Logging it alone
+                        // left Cursor waiting for an InvocationEnd that never
+                        // came: eight chats sat on "Planning next moves" for an
+                        // hour after a burst of store errors (2026-12-20).
+                        session.end_error(&invocation_id, &error.to_string());
                     }
                 });
             }
@@ -7973,6 +7979,85 @@ mod tests {
             matches!(events.recv().await, Ok(SessionEvent::Close)),
             "a FinishRun on a live session must still end its SSE"
         );
+    }
+
+    /// 2026-12-20 22:59-23:00Z: eight chats sat on "Planning next moves" for
+    /// over an hour. Each `invoke` failed on a store error ("pool timed out
+    /// while waiting for an open connection"), the error was only logged, and
+    /// Cursor was never told the invocation ended, so it waited forever. Any
+    /// error out of `invoke` must end the invocation for Cursor.
+    #[tokio::test]
+    async fn a_store_error_inside_invoke_still_ends_the_invocation() {
+        let store = retry_test_store().await;
+        let row = store
+            .create_model(&fallback_model_input("Only route", "only-model"))
+            .await
+            .unwrap();
+        let registry = InferenceRegistry::new(
+            store.clone(),
+            Arc::new(RefusingProvider),
+            crate::api::cursor::beacon::RuntimeBeacon::headless(),
+        );
+        registry
+            .append(
+                "store-fail",
+                inf::RunInferenceClientMessage {
+                    message: Some(inf::run_inference_client_message::Message::RunRequest(
+                        inf::RunInferenceRunRequest {
+                            conversation_id: "conversation-store-fail".into(),
+                            requested_model: Some(inf::InferenceRequestedModel {
+                                model_id: row.model_hash.clone(),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        },
+                    )),
+                },
+            )
+            .await
+            .unwrap();
+        let mut events = registry.events_for_test("store-fail").await;
+        // Every later query now fails, as it did when the pool was exhausted.
+        store.pool().close().await;
+        let mut request = inf::InferenceStreamRequest {
+            conversation_id: Some("conversation-store-fail".into()),
+            ..Default::default()
+        };
+        request.model_id = Some(row.model_hash.clone());
+        request.messages.push(text_message(0, "hello".into()));
+        registry
+            .append(
+                "store-fail",
+                inf::RunInferenceClientMessage {
+                    message: Some(inf::run_inference_client_message::Message::InvokeModel(
+                        inf::RunInferenceInvokeModel {
+                            invocation_id: "store-fail-0".into(),
+                            request: Some(request),
+                            ..Default::default()
+                        },
+                    )),
+                },
+            )
+            .await
+            .unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match events.recv().await {
+                    Ok(SessionEvent::Message(message)) => {
+                        if let Some(inf::run_inference_server_message::Message::InvocationEnd(end)) = message.message {
+                            return Some(end);
+                        }
+                    }
+                    Ok(SessionEvent::Close) | Err(_) => return None,
+                    Ok(_) => {}
+                }
+            }
+        })
+        .await
+        .expect("Cursor must be told the invocation ended, not left waiting");
+        let end = ended.expect("the invocation must end with an InvocationEnd, not a silent close");
+        assert_eq!(end.invocation_id, "store-fail-0");
+        assert!(end.error.is_some(), "the end must carry the error");
     }
 
     /// Cursor's resume guard ("turn-runner.ts", `Vqh = 2`) counts one strike

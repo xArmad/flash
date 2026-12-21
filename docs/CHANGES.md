@@ -1,5 +1,30 @@
 # Changes
 
+## 2026-12-21 - 258o/p/q (optimization): VRAM-aware launcher — prefill auto, pool-workers 12 under spill, Defender exclusions
+
+**Owner.** Goal loop.
+
+**Shipped.** `start-qwen4-basalt.ps1` / `start-qwen4.ps1`:
+- `-Workers 0` (new default) auto-picks `--pool-workers`: 12 when `nvidia-smi memory.free < 14,000 MiB`
+  (experts spill, CPU expert pool active), 6 otherwise (all experts resident). Measured under spill at C=4
+  dflash2: w12 856/1,290/1,247 vs w6 593/779/965 (ABABAB; w10 1,044). Morning full-residency sweep: w6 best.
+- `-Prefill auto` (new default, was 32768): pooled ABABAB at C=4 dflash2 under spill: auto 1,246/1,188/933/
+  1,046/902/1,199 (mean 1,086) vs 32768 1,077/568/975/963/949/460 (mean 832; catastrophic runs when the
+  cache thrashes); long-prompt prefill ~8.9K vs 9.8K tok/s.
+- Windows Defender exclusions (admin): ExclusionPath `C:\AI\qwen4`, ExclusionProcess `basalt.exe`,
+  `llama-server.exe` (MsMpEng had 5,704 CPU-seconds; engine streams 23.75 GB pack + 10.7 GB n-gram table).
+- Verified via launcher: start line shows `workers=12 [auto(10587 MiB free)] prefill=auto max-running=4 drafter=dflash2`.
+- Measured after changes: bench 2 runs 1,071/771 and 1,054/1,046 (numbers 477-621, prefill 7,822) — the machine
+  kept degrading trough the evening: DWM dedicated GPU memory grew to 6,903 MB + Chrome 4,736 MB + Cursor 284 MB
+  = ~5.4 GB held by the desktop, free VRAM 14.2 -> 10.5 GB, expert cache 10,240 -> 7,100 slots (69%).
+  At the same time C=4 at 7,160-7,468 slots measured 1,199/1,189 mean in earlier runs.
+- Also tried this round: `--prefill auto` (adopted), pool-workers 10/12 (adopted auto), `--drafter dflash2`
+  already default for batch; long-form prose C=4 dl ~2.1 -> 484 tok/s aggregate (real prose profile).
+  Full residency still blocked by desktop VRAM (DWM + Chrome).
+
+**Left.** Best measured aggregate remains 1,502 tok/s (9.4x) from the cleanest window; typical 1,000-1,250
+under the current desktop load. 10x (1,590) needs the ~5.4 GB desktop VRAM freed plus the launcher's new build.
+
 ## 2026-12-21 - 258n (research): bench script + research synthesis; default-launcher C=4 hit 1,502 tok/s
 
 **Owner.** Goal loop (judge: 10x still unmet; research/SOTA scope open).

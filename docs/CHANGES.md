@@ -1,5 +1,25 @@
 # Changes
 
+## 2026-12-21 - 257: a failed invoke ends the invocation, so a chat is never left on "Planning next moves"
+
+**Owner.** "some of the chats are stuck in "planning next moves" and "taking longer than
+expected". Find those chats and see what's wrong and fix it".
+
+**Measured.** From the engine log, eight runs (conversations c2f4b6b9, 948ae242, 56d8ba65,
+18d919d6, dbe984f7, b14314de, 87f68cf6, 1f42c27b) had "Cursor RunInference invoke failed ...
+database error: pool timed out while waiting for an open connection" between 22:59:21 and
+23:00:18Z on 2026-12-20 as their last event, and nothing after, for over an hour. `invoke` returned
+the error, the spawn around it only logged it, and Cursor never received an `InvocationEnd`, so it
+waited forever. The pool exhaustion itself was fixed in 256.
+
+**Change.** Every error out of `invoke` now ends that invocation with the error (`end_error`), so
+Cursor gets an answer and can retry. Both fallible steps in `invoke` run before any frame is sent, so
+an invocation that already ended is never ended twice.
+
+**Proof.** `a_store_error_inside_invoke_still_ends_the_invocation` closes the store's pool mid-run:
+it timed out waiting on the old code and gets an `InvocationEnd` with the error on the new. Engine
+suite 526/526. Engine commit `3f51f6b`.
+
 ## 2026-12-20 - 256: the engine no longer runs out of database connections
 
 **Owner.** "it paused again, figure it out and fix it". Pause reason: "goal-ask: no OpenCode row

@@ -1,5 +1,22 @@
 # Changes
 
+## 2026-12-21 - 258l (research): measured new-main C=4 aggregate (1,251-1,446, median ~1,320); VRAM pressure analysis
+
+**Owner.** Goal loop.
+
+**Measured.** On the main `d38b01e` native build, four repeated C=4 runs (numbers prompt, 600 tok each):
+1,251 / 1,295 / 1,343 / 1,446 tok/s aggregate (per-req 346-428), plus 1,488 in an earlier run — median
+~1,320 = ~8.3x the 159 baseline. C=5 similar (1,159-1,401), C=6 much worse (716, dl ~5.3). Under the current
+~5 GB desktop VRAM hold, the expert cache auto-sizes to ~7.4-7.7K slots (~73%) and `window_rows` is capped
+at 32 rows by `kVerifyDmMaxRows` in the partial-resident path, so C=4 x 8 rows fills the window.
+Under spill, `--pool-workers 12` (800/263/484) beat w6 (718/245/391) in one sweep but ABAB was noisy
+(w6 945/305/558 vs w12 800/269/486) -> default kept at 6. `--vram-reserve-mib 256` and `--adapt-*` worse
+under spill. Earlier full-residency sweep confirmed w6 best when all experts fit.
+No smaller uncensored STQ pack exists (2.00bpw is stock/censored only; abliterated/Sushi lowest is 2.25bpw).
+
+**Left.** Best reliable number is C=4 ~1,250-1,450 tok/s aggregate (~7.9-9.1x); solo 725-800 greedy under
+the reduced-VRAM state (4.6-5.0x), up from 159. README updated with the VRAM-pressure note.
+
 ## 2026-12-21 - 258k (optimization): native Basalt advanced to main d38b01e — ~7-10% faster ABBA vs v0.10.0
 
 **Owner.** Goal loop (judge asked for more progress).

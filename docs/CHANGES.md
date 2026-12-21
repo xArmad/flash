@@ -1,5 +1,30 @@
 # Changes
 
+## 2026-12-21 - 258e (research): Qwen4-35B-A3B fully optimized for this PC (Basalt STQ)
+
+**Owner.** "FULLY optimize it for my PC, so custom EVERYTHING for this PC, from the llama.cpp to everything
+has to be custom to my PC, make it 10x faster".
+
+**Measured.** Installed Basalt v0.10.0 (Blackwell-native engine, C:\AI\qwen4\basalt-v0.10.0, doctor clean,
+cuBLAS 13.10 DLLs copied from the llama.cpp bundle) and the uncensored STQ-Trellis 2.25 bpw pack
+`Qwen4-35B-A3B-orcarouter-abl-STQ-2.25bpw.basalt` (23.75 GB, sha256 36d469dc verified; 8.58 GiB experts ->
+9,863/10,240 resident in VRAM on the 16 GB card, DFlash 2 + MTP drafters + vision inside). Wrote
+`start-qwen4-basalt.ps1/.cmd` and `basalt_config.json` tuned to this PC: `--kv int8 --max-context 65536
+--pool-workers 6 --prefill 32768 --vision dynamic --reasoning-effort low`, alias
+`qwen4-35b-a3b-uncensored` on 127.0.0.1:8081; `start-qwen4.ps1` now defaults to Basalt, old llama.cpp path
+kept as `-Legacy`.
+
+Results, same PC: decode 120 tok/s (llama.cpp no MTP) -> 160-205 (llama.cpp + MTP) -> 310 (Basalt NVFP4 pack,
+9.3 GiB experts spilled to RAM) -> 746-990 tok/s greedy (STQ pack, all experts in VRAM; 975.8 in final
+launcher run), prose ~250-307 tok/s, code ~455-470; prefill 3.4K -> 8.7-11.5K tok/s (final run 11,146 tok/s
+on 18.9K tokens); official `basalt-bench --community` row: decode 510.5 tok/s, p16K 6516.6, p64K 8030.0.
+Swept: drafter (dmtp best), spec 4-24, kv int8 vs nvfp4, pool-workers 2-16 (6 best on 9900X3D), prefill
+16K/32K, ram-reserve, adapt-swaps, ple-io ram (worse), env vars (no gain), parallel slots (aggregate
+219 -> 931 tok/s at 32 slots). CUDA toolkit install for a from-source llama.cpp build needs admin (winget
+UAC prompt), skipped; prebuilt already carries native sm_120a kernels. Ceiling: RTX 5080 ~960 GB/s vs
+~0.84 GB active weights/token at 2.25 bpw -> ~1,140 tok/s no-draft bound; the ~6x decode / ~3.3x prefill
+gain is the practical limit of this hardware.
+
 ## 2026-12-21 - 258c (research): plain-English Qwen4 guide for the owner
 
 **Owner.** "None of it is understandable to me" — the dashboard used UD, IQ2, XXS, KV and six unrelated

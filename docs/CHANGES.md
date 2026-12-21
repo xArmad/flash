@@ -1,5 +1,25 @@
 # Changes
 
+## 2026-12-21 - 258x (research): prefill fixed cost root-caused; load-time flags tested (mmap / resident-budget rejected)
+
+**Owner.** Goal loop (user: "10x everything incl. prefill").
+
+**Root cause of the batched prompt path's ~350-400 ms fixed per-request cost:** for any chunk with a few hundred+
+tokens, all 256 experts of every layer are routed, so the STQ prompt path dequantizes essentially all 10,240
+experts to fp16 per chunk (`exl3_dequant_*_f16_multi`, DQ ring of 8, kDqBatch=4; ~6.3 MB fp16 per expert =
+~64 GB written+read per chunk → ~350-400 ms at VRAM bandwidth) before the per-expert cuBLASLt fp16 GEMMs.
+That cost is per chunk and independent of token count → short/medium prompts are dominated by it; long prompts
+amortize it (chunk auto 20-32K tokens → 2-3 chunks). `--short-read 256` (shipped 258w) is near the optimal
+crossover: decode-window path ≈ 30 ms + 1.3 ms/token vs prompt path ≈ 350 ms + 0.08 ms/token → ~262 tokens.
+
+**Load-time experiments (all rejected, noisy desktop state):**
+- `--mmap-experts`: load 19.4 → 13.0 s, but decode 745 → 566 tok/s and 47K prefill 8,106 → 5,621 tok/s (page-cache
+  reads instead of the pinned RAM complement). Not adopted.
+- `--resident-budget-gib 4`: one batch load 19.4 → 12.1 s with same speed; ABAB repeat flipped (budget-4
+  15.9/14.3 s, default 16.0/21.0 s) and a later pair 9.8/13.6 s vs 6.1/6.1 s → noise from desktop RAM/VRAM
+  state; RAM complement 7.9-8.9 GiB cut to 4.0 GiB. Not adopted.
+- `--short-read` crossover verified: 200/256/320 swept; 256 best (84 tok 133-139 ms, 137 195-203 ms, 216 271-278 ms).
+
 ## 2026-12-21 - 258w (optimization): "everything" audit — prefill deep dive + `--short-read 256` win + legacy ctx fix
 
 **Owner.** Goal loop (user: "10x everything, not just tok/s, for example the prefill").

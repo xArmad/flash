@@ -1,5 +1,20 @@
 # Changes
 
+## 2026-12-21 - 258b (research): Qwen4-35B-A3B stats dashboard and tables
+
+**Owner.** "charts/graphs/tables that show me what all the stats I can look at, like amount of
+resource usage and what return of tok/s I get and what volume of context it's running at".
+
+**Measured.** Hardware totals only: RTX 5080 16,303 MiB VRAM, Ryzen 9 9900X3D 12c/24t, 31.1 GiB
+RAM, C: 149.5 GB free, E: 103.1 GB free. Built a self-contained HTML dashboard
+(`docs/research/qwen4-35b-a3b-stats-dashboard-2026-12-21.html`) with 7 SVG charts and 3 tables:
+21-tier quant ladder vs the 16 GB VRAM line, KLD curve, KV cache by context length (Q8/FP16 to 1M),
+measured RTX 5080 tok/s by config, disk fit, top uncensored repos, MTP speedups, per-context VRAM
+estimates. Rendered in browser: 7 SVGs, 21 quant rows, 6 configs, 4 VRAM rows, no NaN. Companion
+markdown tables (`qwen4-35b-a3b-stats-tables-2026-12-21.md`).
+
+**Left.** No Flash code changed. Earlier memo's stale "~12 GB free on C:" corrected to 149.5 GB.
+
 ## 2026-12-21 - 258 (research): Qwen4-35B-A3B uncensored variants audited against this machine
 
 **Owner.** Add Qwen4-35B-A3B to Flash, but first research it online: "find the best uncensored

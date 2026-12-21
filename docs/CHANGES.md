@@ -1,5 +1,24 @@
 # Changes
 
+## 2026-12-21 - 258k (optimization): native Basalt advanced to main d38b01e — ~7-10% faster ABBA vs v0.10.0
+
+**Owner.** Goal loop (judge asked for more progress).
+
+**Measured.** Fetched Basalt main again: 20+ new commits since our b2a8fef (2026-12-21 12:16 EST) with
+decode-relevant qwen4exp kernel work (`8a6c36b` two blocks share an SM for Q8 head column groups,
+`3c74e17` NVFP4 decode MoE bulk TMA tiles, `2cd3629` GDN decode heads paired per cluster, `48462df`
+5120-wide BF16 window norm in registers, `ca3ed6c`/`c2c2986` prompt kernels). Fast-forwarded the native
+source to `d38b01e` and rebuilt (293 targets, qwen4exp only, AVX-512, CUDA arch 120).
+ABBA vs old v0.10.0 release on the same machine state (numbers / prose / code):
+- old-1: 623 / 219 / 380 tok/s; **new-1: 670 / 222 / 399**; **new-2: 690 / 229 / 420**; old-2: 571 / 192 / 337
+- ~+7-10% decode on the new main build (same prompt, same run conditions).
+Note: desktop apps now hold ~5 GB VRAM (Chrome/Claude/Cursor/WebView/NVIDIA Overlay), so the expert cache
+auto-sized to ~7.8K slots instead of 10,240 (everything ~20-25% slower than this morning's clean-VRAM
+numbers). New build adopted as the default launcher target; smoke-tested (12+7=19, 250 tok/s).
+
+**Left.** Machine VRAM is the current bottleneck; with VRAM freed the new build should reach ~800+ tok/s
+greedy on this card.
+
 ## 2026-12-21 - 258j (research): open-scope source dive into batch draft windows (no net gain; reverted)
 
 **Owner.** `/goal amend` — "Nothing is out of scope if it'll help us."

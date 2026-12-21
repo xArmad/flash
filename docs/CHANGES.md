@@ -1,5 +1,27 @@
 # Changes
 
+## 2026-12-21 - 258i (research): decode-window profile + exhaustive sweep (all levers confirmed)
+
+**Owner.** Goal loop (judge asked for more optimization work).
+
+**Measured (`--decode-timing --profile --wait-stats` on the native build, STQ 2.25bpw):**
+- Greedy numbers prompt: 77 windows, 7.79 tokens/window, **13.14 ms/window** (shared verify 11.82 ms, host 0.53 ms).
+- Prose (temp 0.7): 457 windows, 2.17 tok/window, 10.34 ms/window (verify 9.12 ms).
+- Drafting off (`--spec 0`): **159.5 tok/s** (6.27 ms/token, 599 windows) → DFlash 2 drafting is a **4.8x** multiplier; an 8-row
+  window costs only ~1.4x a single token (fixed ~9 ms/verify + ~0.5 ms/row).
+- DFlash 2 block = 8 (`dflash2.block 8`, 5 layers, window 2048) → ~7.8 rows/window is the drafter's design cap.
+
+**Swept and rejected (no gain / worse):**
+- `--spec 12/16/24` solo: 949/834/691 vs 727-767 (spec 8). At C=4: spec 12/16 1,193/1,196 vs 1,247 (spec 8).
+- `--drafter dflash2` (no MTP first token): A/B tie with default dmtp (729/738 vs 756/741 numbers; 245/248 vs 250/249 prose; 478/482 vs 477/476 code).
+- `--drafter mtp` at spec 8/16/24: 661-688 tok/s vs 767 (dmtp).
+- `--draft-vocab` trimmed to 16K / 4K ids (pack's base tier is 40,282 of 106,056): 16K tie on numbers (738 vs 735) but worse on prose (231 vs 239) and code (450 vs 478); 4K much worse.
+- `--kv nvfp4`: prose 240 vs int8 259, code 471 vs 472, numbers 747 vs 745 → int8 kept.
+- `--pool-workers 0/1`: 574-653 vs 733-866 with 6; `--vision dynamic` on/off ABAB: tie (733/724, 686 vs 644 numbers; prose tie) → vision is free.
+- Concurrency detail (structured prompt): C=4 keeps 7.79 rows/slot → 1,247-1,258 tok/s aggregate; C=6 drops to ~5.3-5.9 rows/slot (1,155) and C=8 to ~4.4-4.9 (1,104) — the engine's cost-aware draft policy deliberately shrinks per-slot windows past 4 slots. C=4 remains the default.
+
+**Left.** No further usable headroom found in Basalt's exposed knobs or the native build; the per-window verify (~9-12 ms) is the floor.
+
 ## 2026-12-21 - 258h (research): concurrency sweet spot found — default --max-running 4; per-window analysis
 
 **Owner.** Goal loop (judge: need new optimization).

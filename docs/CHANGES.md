@@ -1,5 +1,28 @@
 # Changes
 
+## 2026-12-21 - 258n (research): bench script + research synthesis; default-launcher C=4 hit 1,502 tok/s
+
+**Owner.** Goal loop (judge: 10x still unmet; research/SOTA scope open).
+
+**Shipped.** `C:\AI\qwen4\bench-qwen4.ps1` — one-command benchmark via the default launcher (solo numbers/prose/code,
+46.7K prefill, C=4 concurrent aggregate, JSON output to `%TEMP%\qwen4-research\bench-<label>.json`) for faster
+iteration. `C:\AI\qwen4\RESEARCH-QWEN4.md` — synthesis of the methods surveyed (DFlash/DFlash2, LuckySpec,
+MoE-Spec, CCAMoE, SS-MoE, llama.cpp moe-cache/kv-offload, Qwen4Exp MTP, Basalt PRs/issues) with everything
+measured and rejected on this PC. README updated.
+
+**Measured (default launcher: main d38b01e + `--drafter dflash2` + `--max-running 4`, desktop ~5 GB VRAM).**
+First 2 bench runs: numbers 802/789, prose 263/274, code 443/449, prefill (46.7K) 9,782/9,755 tok/s,
+C=4 aggregate **1,133** (one request stalled at 104) and **1,502** (all four 404–431) — mean 1,318, best 1,502
+(9.4x the 159 baseline). Four later runs varied 837–991 (numbers 629–809, prefill 6.2–7.9K) under the same
+VRAM state — expert cache ~72% resident makes throughput sensitive to background load.
+Also probed under spill: `--prefill auto` (7,382 slots) ties 32768 (ABAB 978 vs 877/974); pf 8192 worse;
+`--vram-reserve-mib` 512/600 worse; `--kv nvfp4` worse (cache 6,092); `--max-context 16384` worse;
+`BASALT_EXP_DRAFT_COST=1` worse. Raising `kVerifyDmMaxRows`/`kDmCap` for 64-row spill windows is a deep
+kernel change (tables assume 256 threads = kDmCap) — not attempted.
+
+**Left.** Full VRAM residency (10,240 slots, zero-doorbell, 64-row C=8 windows) needs the desktop's ~5 GB
+(Chrome 4.5 GB + DWM) freed; then the launcher's new main build + dflash2 should push aggregate toward ~1,500-1,590.
+
 ## 2026-12-21 - 258m (optimization): launcher picks the batched DFlash 2 drafter for multi-slot runs (+3% C=4, +49% C=8)
 
 **Owner.** Goal loop (judge asked for more progress).

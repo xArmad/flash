@@ -12,7 +12,8 @@ guess work".
   running Basalt server's own `/v1/models` + `/v1/status` (never typed from memory). Context menu =
   `context_options_json`: `dynamic` (label "Dynamic", default) first, then real fixed caps 1M (1,048,576 native),
   512K, 256K, 128K, 64K (never above the published `context_length`). Efforts = the published
-  `reasoning.supported_efforts` verbatim (`xhigh, high, low, none`, default `xhigh`). Display "Qwen4 35B A3B
+  `reasoning.supported_efforts` (`xhigh, high, low, none`, default `xhigh`; listed ascending as None, Low, High,
+  xHigh). Display "Qwen4 35B A3B
   Uncensored", group "Local", sort 17, base `http://127.0.0.1:8081/v1`. A down server never edits/hides the row; a
   store without the new column is left alone (engine update pending). Tooltip states the live `elastic_kv_ceiling`.
 - `bridge/provider-host.mjs`: `syncQwen4` at start + every 5 min (same pattern as Oathbreaker).
@@ -34,9 +35,11 @@ guess work".
   aborted on an idle engine; `realEnginePid` now uses the same service port the idle poll reads. Then the swap
   fired on an idle moment: engine pid 30512 → 32572, live binary sha256 `c53a0653…`, migration 14
   "model context options" applied (`success:1`, `context_options_json` present), the waiter ran
-  `qwen4-rows.mjs` → row added `eb21e5f83acfea6d` (Dynamic + 1M/512K/256K/128K/64K; efforts xhigh/high/low/none,
+  `qwen4-rows.mjs` → row added `eb21e5f83acfea6d` (Dynamic + 64K/128K/256K/512K/1M; efforts none/low/high/xhigh,
   default xhigh; group Local; sort 17), and the live `AvailableModels` protobuf now contains
-  "Qwen4 35B A3B Uncensored", `qwen4-35b-a3b-uncensored`, Dynamic, 512K, 256K, 128K, 64K, xHigh, None, Local.
+  "Qwen4 35B A3B Uncensored", `qwen4-35b-a3b-uncensored`, Dynamic, 64K, 128K, 256K, 512K, 1M, None, Low, High,
+  xHigh, Local. (Owner: "the order is upside down" — both lists were descending; caps and efforts are now sorted
+  ascending, Dynamic first, default unchanged.)
   (A detached waiter `post_swap_sync.mjs` ran the row sync as soon as the column existed.)
 
 ## 2026-12-21 - 258y (safety): bigger RAM/VRAM safety gap + faster (5 s) RAM+VRAM watcher — fixes the 1M-test freeze

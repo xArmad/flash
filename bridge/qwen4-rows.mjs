@@ -17,12 +17,13 @@
  *
  * The Context menu (engine: `tuning::context_options`) is the row's own
  * `context_options_json`: first "dynamic" (no cap - the local server's elastic
- * KV sizes the window to the VRAM free at load), then real fixed caps (the
- * model's native window and the powers of two below it).
+ * KV sizes the window to the VRAM free at load), then real fixed caps
+ * ascending (64K, 128K, 256K, 512K, 1M - the powers of two up to the native
+ * window).
  *
  * The Effort menu is the server's `reasoning.supported_efforts` verbatim (the
- * Qwen4 template's real levels: xhigh, high, low, none) with the server's
- * default first when it is listed there. Nothing else is offered.
+ * Qwen4 template's real levels: none, low, high, xhigh), listed ascending;
+ * the server's default (xhigh) stays the default. Nothing else is offered.
  */
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -41,8 +42,17 @@ export const QWEN4_ORDER = 17;
 /** The local server ignores the key; the engine requires a non-empty one. */
 export const QWEN4_API_KEY = "local";
 export const QWEN4_ENDPOINT = "/v1/chat/completions";
-/** The fixed caps offered beside Dynamic: the native window and the powers of two below it. */
-export const QWEN4_CAPS = [1_048_576, 524_288, 262_144, 131_072, 65_536];
+/** The fixed caps offered beside Dynamic: powers of two up to the native window, smallest first (picker order). */
+export const QWEN4_CAPS = [65_536, 131_072, 262_144, 524_288, 1_048_576];
+
+/** Ascending effort order for the picker (None -> Low -> High -> xHigh); unknown names keep their order at the end. */
+const EFFORT_RANK = { off: 0, none: 0, minimal: 1, low: 2, medium: 3, high: 4, xhigh: 5, max: 6 };
+export function sortEffortsAscending(efforts) {
+  return efforts
+    .map((name, index) => ({ name, index, rank: EFFORT_RANK[String(name).trim().toLowerCase()] ?? 99 }))
+    .sort((a, b) => a.rank - b.rank || a.index - b.index)
+    .map((entry) => entry.name);
+}
 
 const ENGINE_DB = process.env.FLASH_BYOK_DB || path.join(os.homedir(), ".cursor-byok-v3", "cursor-byok.db");
 
@@ -57,7 +67,7 @@ export function qwen4RowHash(key = QWEN4_API_KEY, displayName = QWEN4_DISPLAY) {
   return createHash("sha256").update(parts.join("\n")).digest().subarray(0, 8).toString("hex");
 }
 
-/** Standard power-of-two cap label: 1M, 512K, 256K, 128K, 64K. */
+/** Standard power-of-two cap label: 64K, 128K, 256K, 512K, 1M. */
 export function capLabel(tokens) {
   if (tokens >= 1_048_576 && tokens % 1_048_576 === 0) return `${tokens / 1_048_576}M`;
   if (tokens >= 1_024 && tokens % 1_024 === 0) return `${tokens / 1_024}K`;
@@ -66,9 +76,9 @@ export function capLabel(tokens) {
 }
 
 /**
- * The Context menu: Dynamic (no cap) first, then the real fixed caps, largest
- * first, never above the model's native window. `native` is the server's
- * published `context_length`.
+ * The Context menu: Dynamic (no cap) first, then the real fixed caps, smallest
+ * first (64K, 128K, 256K, 512K, 1M), never above the model's native window.
+ * `native` is the server's published `context_length`.
  */
 export function contextOptions(native) {
   const n = Number(native) > 0 ? Number(native) : 0;
@@ -87,7 +97,7 @@ export function parseQwen4Models(body) {
   const list = Array.isArray(body?.data) ? body.data : Array.isArray(body?.models) ? body.models : [];
   const m = list.find((x) => x?.id === QWEN4_MODEL_ID);
   if (!m) return { ok: false, entry: null, why: `${QWEN4_MODEL_ID} is not listed` };
-  const efforts = (m.reasoning?.supported_efforts || []).filter((s) => typeof s === "string" && s.trim());
+  const efforts = sortEffortsAscending((m.reasoning?.supported_efforts || []).filter((s) => typeof s === "string" && s.trim()));
   if (!efforts.length) return { ok: false, entry: null, why: "the server published no reasoning efforts" };
   const context = Number(m.context_length || m.meta?.n_ctx) || null;
   if (!context) return { ok: false, entry: null, why: "the server published no context_length" };
@@ -145,11 +155,12 @@ export function reconcileQwen4Row(db, { entry = null, ceiling = null, now = Date
   if (!entry) return { action: "kept", hash: have?.model_hash || null };
 
   const display = QWEN4_DISPLAY;
+  const efforts = sortEffortsAscending(entry.efforts || []);
   const options = contextOptions(entry.context);
   const optionsDoc = JSON.stringify(options);
-  const levelsDoc = JSON.stringify({ levels: entry.efforts, default: entry.defaultEffort || entry.efforts[0] });
-  const defaultEffort = entry.efforts.includes(entry.defaultEffort) ? entry.defaultEffort : entry.efforts[0];
-  const tooltip = qwen4Tooltip({ ...entry, defaultEffort, ceiling });
+  const levelsDoc = JSON.stringify({ levels: efforts, default: entry.defaultEffort || efforts[0] });
+  const defaultEffort = efforts.includes(entry.defaultEffort) ? entry.defaultEffort : efforts[0];
+  const tooltip = qwen4Tooltip({ ...entry, efforts, defaultEffort, ceiling });
   const contextNative = Number(entry.context);
 
   if (!have) {

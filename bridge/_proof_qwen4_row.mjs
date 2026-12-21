@@ -65,26 +65,26 @@ function freshDb() {
 }
 const row = (db) => db.prepare("select * from model_configs where model_id = ?").get(q.QWEN4_MODEL_ID);
 
-await check("Q1 the Context menu is Dynamic first, then the real caps, largest first", () => {
+await check("Q1 the Context menu is Dynamic first, then the real caps, smallest first", () => {
   const opts = q.contextOptions(1_048_576);
   assert.deepEqual(opts[0], { value: "dynamic", label: "Dynamic" });
   assert.deepEqual(opts.slice(1), [
-    { value: "1048576", label: "1M" },
-    { value: "524288", label: "512K" },
-    { value: "262144", label: "256K" },
-    { value: "131072", label: "128K" },
     { value: "65536", label: "64K" },
+    { value: "131072", label: "128K" },
+    { value: "262144", label: "256K" },
+    { value: "524288", label: "512K" },
+    { value: "1048576", label: "1M" },
   ]);
   // never above the provider's native window
   const small = q.contextOptions(131_072);
-  assert.deepEqual(small.map((o) => o.value), ["dynamic", "131072", "65536"]);
+  assert.deepEqual(small.map((o) => o.value), ["dynamic", "65536", "131072"]);
 });
 
-await check("Q2 the server's published facts parse: context, efforts, default", () => {
+await check("Q2 the server's published facts parse: context, efforts ascending, default", () => {
   const parsed = q.parseQwen4Models(MODELS);
   assert.equal(parsed.ok, true);
   assert.equal(parsed.entry.context, 1_048_576);
-  assert.deepEqual(parsed.entry.efforts, ["xhigh", "high", "low", "none"]);
+  assert.deepEqual(parsed.entry.efforts, ["none", "low", "high", "xhigh"]);
   assert.equal(parsed.entry.defaultEffort, "xhigh");
   assert.equal(q.parseQwen4Models({ data: [] }).ok, false, "an unlisted model is not invented");
 });
@@ -104,12 +104,13 @@ await check("Q3 a fresh store gets one Qwen4 row with the real context options a
     assert.equal(got.group_name, "Local");
     assert.equal(got.hidden, 0);
     assert.deepEqual(JSON.parse(got.reasoning_levels_json), {
-      levels: ["xhigh", "high", "low", "none"],
+      levels: ["none", "low", "high", "xhigh"],
       default: "xhigh",
     });
     const opts = JSON.parse(got.context_options_json);
     assert.equal(opts[0].label, "Dynamic");
-    assert.equal(opts[1].value, "1048576");
+    assert.equal(opts[1].value, "65536");
+    assert.equal(opts[opts.length - 1].value, "1048576");
     assert.match(got.tooltip_data, /Dynamic/);
     assert.match(got.tooltip_data, /601,088/);
     // stable: a second reconcile with the same facts keeps the row and its hash
@@ -137,7 +138,7 @@ await check("Q4 a down server never edits or hides the row; a changed effort lis
       entry: { ...entry, efforts: ["high", "low", "none"], defaultEffort: "high" }, ceiling: null, now: 3000,
     });
     assert.equal(changed.action, "updated");
-    assert.deepEqual(JSON.parse(row(db).reasoning_levels_json), { levels: ["high", "low", "none"], default: "high" });
+    assert.deepEqual(JSON.parse(row(db).reasoning_levels_json), { levels: ["none", "low", "high"], default: "high" });
     assert.equal(row(db).reasoning_effort, "high");
   } finally { done(); }
 });

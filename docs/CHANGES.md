@@ -1,5 +1,24 @@
 # Changes
 
+## 2026-12-21 - 258y (safety): bigger RAM/VRAM safety gap + faster (5 s) RAM+VRAM watcher — fixes the 1M-test freeze
+
+**Report.** The 1M-context tests (`--kv-resident 32768`, `--max-context 1048576`) pinned the streamed KV in host RAM
+(up to ~11.8 GiB int8) on top of the 8.9 GiB expert RAM copy → free RAM fell under the 2 GiB guard, Windows paged
+(38 GiB pagefile) → machine freeze. Separately the default config left only 2.6–3.3 GiB RAM free after load
+(`--ram-reserve-mib 2048`) and the watcher polled every 15 s watching only VRAM.
+
+**Changes:**
+- Launcher defaults now leave a real gap for the desktop: `--ram-reserve-mib 4096` (engine RAM guard floor 4 GiB;
+  RAM free after load 5.1–6.0 GiB vs 2.6–3.3 GiB; decode 737 vs 750 tok/s → no cost), `--vram-reserve-mib 1024`
+  (VRAM free after load ~1.0–1.3 GiB vs ~0.75 GiB), `--checkpoint-pool-mib 1024` (pinned checkpoint pool capped
+  at 1 GiB instead of up to 4 GiB; was seen at 1.45–2.34 GiB page-locked). New launcher params: `-RamReserveMiB`,
+  `-VramReserveMiB`, `-CheckpointPoolMiB` (wrapper passes them too).
+- `qwen4-watch.ps1` rewritten: poll every **5 s** (was 15); watches free physical RAM (GlobalMemoryStatusEx, fast,
+  no CIM) as well as free VRAM. Unload when loaded + in_flight==0 and (VRAM < 700 MiB or RAM < 2500 MiB) after
+  the 60 s grace; immediate unload when VRAM < 400 MiB or RAM < 1200 MiB. Verified: 3 s poll triggered
+  "critical resources → POST /v1/unload → unloaded"; RAM 5,828 → 14,490 MiB, VRAM 1,284 → 12,336 MiB freed.
+- README: dynamic-mode bullets updated, new options documented, note explaining the 1M `--kv-resident` freeze.
+
 ## 2026-12-21 - 258x (research): prefill fixed cost root-caused; load-time flags tested (mmap / resident-budget rejected)
 
 **Owner.** Goal loop (user: "10x everything incl. prefill").

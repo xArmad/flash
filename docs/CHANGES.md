@@ -29,9 +29,15 @@ guess work".
   `inference` (dynamic = no cap, numeric = cap).
 - Verified: `cargo check --tests` clean; `cargo test -p cursor-server --lib` **528 passed, 0 failed** (1 ignored);
   migration tests 4/4; release `cursor-byok-desktop.exe` sha256 `c53a0653…`.
-- Rollout: `_swap_engine_idle.mjs --approved` (6 s idle window) staged the build and swaps it in at the first
-  quiet moment (engine busy with live chats during 22:40–22:50); the new engine applies migration 0014 on start,
-  and a detached waiter runs `qwen4-rows.mjs` as soon as the column exists.
+- Rollout (verified live 2026-12-21 22:54): found + fixed a port bug in `_swap_engine_idle.mjs` — its pid
+  lookup asked `:55613`/`:54370` while the live engine answered on `:60576` (its `network_ports`), so it had
+  aborted on an idle engine; `realEnginePid` now uses the same service port the idle poll reads. Then the swap
+  fired on an idle moment: engine pid 30512 → 32572, live binary sha256 `c53a0653…`, migration 14
+  "model context options" applied (`success:1`, `context_options_json` present), the waiter ran
+  `qwen4-rows.mjs` → row added `eb21e5f83acfea6d` (Dynamic + 1M/512K/256K/128K/64K; efforts xhigh/high/low/none,
+  default xhigh; group Local; sort 17), and the live `AvailableModels` protobuf now contains
+  "Qwen4 35B A3B Uncensored", `qwen4-35b-a3b-uncensored`, Dynamic, 512K, 256K, 128K, 64K, xHigh, None, Local.
+  (A detached waiter `post_swap_sync.mjs` ran the row sync as soon as the column existed.)
 
 ## 2026-12-21 - 258y (safety): bigger RAM/VRAM safety gap + faster (5 s) RAM+VRAM watcher — fixes the 1M-test freeze
 

@@ -374,15 +374,20 @@ export function readDbRunningCalls(env = process.env) {
   }
 }
 
-function realEnginePid() {
+function realEnginePid(servicePort) {
   // The proxy port Cursor uses is not fixed: the engine takes 54370 when it is
   // free and a random port otherwise (measured 2026-12-04: 54370 was held by a
   // leftover, the live engine listens on 65180, and this lookup refused to
   // swap). Ask the engine itself who it is; netstat on a fixed port is the
   // fallback only.
   return (async () => {
+    // Same service port the idle poll reads (FLASH_SERVICE_PORT or the port the
+    // engine recorded in network_ports in its settings) - not a constant:
+    // 2026-12-21 the live engine answered on 60576 while 55613/54370 were dead,
+    // and the swap said "no engine listening on :54370" on an idle engine.
+    const port = Number(servicePort) > 0 ? Number(servicePort) : Number(process.env.FLASH_SERVICE_PORT) || 55613;
     try {
-      const response = await fetch("http://127.0.0.1:55613/__byok-api__/api/engine-state", {
+      const response = await fetch(`http://127.0.0.1:${port}/__byok-api__/api/engine-state`, {
         signal: AbortSignal.timeout(2000),
       });
       if (response.ok) {
@@ -517,7 +522,7 @@ async function main() {
       }
     },
     dbRunningCalls: () => readDbRunningCalls(env),
-    enginePid: realEnginePid,
+    enginePid: () => realEnginePid(readServicePort(env)),
     stopEngine: (pid) => { process.kill(pid); },
     pidAlive: (pid) => {
       if (!pid) return false;

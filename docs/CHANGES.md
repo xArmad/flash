@@ -28,6 +28,28 @@ markdown tables (`qwen4-35b-a3b-stats-tables-2026-12-21.md`).
 
 **Left.** No Flash code changed. Earlier memo's stale "~12 GB free on C:" corrected to 149.5 GB.
 
+## 2026-12-21 - 258d (research): IQ2_XXS downloaded and launched locally; Q3_K_XL removed
+
+**Owner.** "get these 2, set it up but don't do anything to flash yet" then "remove UD-Q3_K_XL and focus on UD-IQ2_XXS".
+
+**Measured.** Downloaded to `C:\AI\qwen4`: AtomicChat `AD-IQ2_XXS` (10.82 + 10.73 GB) + BF16 mmproj
+(0.84 GB) and llama.cpp b13566 win-cuda-13.5-x64 (322 MB). Smoke-tested on RTX 5080 16 GB: loads in
+6–8 s, text 159 tok/s at 64K, image→"Red" correct. Context/speed: 32K 146, 64K 122 (with vision),
+128K 114 text-only / 27 with vision (spills). Tunables: `--fit on` (decides GPU/CPU split; `-ot`
+makes it abort), `-lzm auto` (keeps the 20B PLE table on SSD), `--spec-type draft-mtp
+--spec-draft-n-max 2` (60–70% draft acceptance). `C:\AI\llama.cpp` b9245 predates Qwen4, so b13566
+is installed beside it. UD-Q3_K_XL (Heretic v3 v3 29.6 GB) measured 13–18 tok/s on this card —
+weights exceed free VRAM — and was deleted.
+
+**Change.** `C:\AI\qwen4\start-qwen4.ps1` (+ `.cmd`): starts b13566 llama-server on
+127.0.0.1:8081, alias `qwen4-35b-a3b-uncensored`, default ctx=65536 with vision, flags
+`--fit on --fit-target 1024 -ctk q8_0 -ctv q8_0 --flash-attn on -np 1 --cache-reuse 256 --metrics
+--mmproj … --image-min-tokens 1024`; switches `-Ctx 32768` or `-TextOnly`. Verified running: health
+ok, alias listed, text + image answers above, no leftovers after stop.
+
+**Left.** Flash untouched, as asked. `C:\AI\llama-swap\config.yaml` not edited; a `qwen4-iq2-xxs`
+entry there needs a port managed by llama-swap.
+
 ## 2026-12-21 - 258 (research): Qwen4-35B-A3B uncensored variants audited against this machine
 
 **Owner.** Add Qwen4-35B-A3B to Flash, but first research it online: "find the best uncensored

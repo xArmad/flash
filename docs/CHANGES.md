@@ -1,5 +1,40 @@
 # Changes
 
+## 2026-12-21 - 258w (optimization): "everything" audit — prefill deep dive + `--short-read 256` win + legacy ctx fix
+
+**Owner.** Goal loop (user: "10x everything, not just tok/s, for example the prefill").
+
+**Audit (llama.cpp legacy vs Basalt dynamic, same PC, same prompts):**
+- Decode greedy 600: 207 → 771 tok/s (3.7×); C=8 aggregate 1,343–1,615 (10× vs 159); 47K-context decode 216 → 746 (3.5×).
+- Prefill curve (prompt tokens): 47K 4,007 → 10,724–11,002 (2.7×); 12.8K 3,604 → 8,362 (2.3×); 6.3K 3,544 → 6,437
+  (1.8×); 3.1K 3,281 → 4,255 (1.3×); **1.8K 3,149 → 2,821 (0.90× slower)**; **808 2,521 → 1,452 (0.58×)**;
+  **227 1,031 → 496 (0.48×)**. Short prompt (36 tok) prompt time 411 → 38.8 ms; but the batched prompt path
+  has a **~350–400 ms fixed cost per request** (80 tok in 377 ms; repeatable on same 615-tok prompt: ~515 ms),
+  while llama.cpp has ~50–100 ms fixed → Basalt prefill is SLOWER than llama.cpp for prompts below ~2K tokens.
+- Load: 8.1 s vs 15.8–18.2 s (2× slower; includes ~4 s prompt-path warm at load + weight reads). Vision: 1.13 s
+  wall (1,434 prompt tok in 703 ms). 8 concurrent 2.5K prompts: prompt reads serialize (~520 ms each; agg 4.2K/s).
+
+**Prefill deep dive (knobs swept on STQ pack; all equal or worse than default `auto`):** `--prefill`
+16384/24576/32768/65536/auto:N (auto best; explicit 32768 gets clamped to 16384 → 8.5K vs 10.7–11.4K),
+`--prefill-cpu-share` 0/1.0 (same), `--pool-workers` 8/24 (same/worse), `--max-running 1` (10,053 ≈ same),
+`--ple-io ram` (won't load: RAM guard, 982 MiB free), explicit `--expert-cache` 4000/5200 (small prompts a bit
+faster ~433 vs 511 ms but 47K worse 7956 vs 9476). Source: STQ takes `compute_fp16` — dequant trellis→fp16
+(`exl3_dequant_*_f16_multi`, DQ=8 ring) + per-expert cuBLASLt `Gemm::f16`; GPU 97% util, ~300 W, 2.89 GHz →
+compute-bound. FP4 prompt products only for NVFP4 (`fp4_l`) and MXFP8 packs (`mx8_l`), not STQ; the museglimmer
+STQ→MXFP8 prompt kernel (`stq_prompt_mxfp8.cu`) is a separate dense path, not wired for qwen4exp MoE.
+NVFP4 backup pack (spilled) prefill 5,976 tok/s → STQ remains fastest. `--stage-timing` needs `--no-capture --no-pool`.
+
+**Shipped:**
+- `--short-read 256` (was engine default 64) added to both launchers (`-ShortRead`, default 256): prompts
+  ≤~250 tokens read via decode-window path: 84 tok 295→133 ms, 137 tok 329→195 ms, 216 tok 358→272 ms
+  (1.3–2.2× faster prompt latency; above ~300 tok the batched prompt path is kept).
+- Fixed regression from dynamic mode: `-Ctx 1048576` default leaked into the legacy llama.cpp path
+  (`-c 1048576` → 6–20 tok/s). Legacy now keeps its own 64K default unless -Ctx passed explicitly.
+- README: "everything" scorecard + prefill notes.
+
+**Left.** Prefill for medium prompts (0.6–2K tok) is still slower than llama.cpp (fixed prompt-path cost +
+dequant GEMM); 10× prefill would need STQ MXFP8/FP4 prompt kernels not present for qwen4exp.
+
 ## 2026-12-21 - 258u (optimization): DYNAMIC resource mode — max quality + max possible context, auto-adapting to free VRAM
 
 **Owner.** Goal loop (user goal: make everything dynamic to available resources, fastest settings + max quality possible at all times).

@@ -330,6 +330,22 @@ export function startProviderHost({
     void syncOathbreaker();
     const obTimer = setInterval(() => { void syncOathbreaker(); }, 15 * 60_000);
     if (typeof obTimer.unref === "function") obTimer.unref();
+    // The local Qwen4 row (qwen4-rows.mjs): reads the running Basalt server's
+    // own /v1/models + /v1/status (context, its real efforts, the live elastic
+    // ceiling) and reconciles the one row. A server that is not running leaves
+    // the row exactly as it is.
+    const syncQwen4 = async () => {
+      try {
+        const { syncQwen4Row } = await import("./qwen4-rows.mjs");
+        const result = await syncQwen4Row({ log: logLine });
+        if (result.action === "added" || result.action === "updated") void syncClaude();
+      } catch (error) {
+        logLine(`qwen4 row sync failed: ${String(error?.message || error)}`);
+      }
+    };
+    void syncQwen4();
+    const qwen4Timer = setInterval(() => { void syncQwen4(); }, 5 * 60_000);
+    if (typeof qwen4Timer.unref === "function") qwen4Timer.unref();
   }
 
   // 2026-11-18: the host watched nothing. The supervisor adopts a detached

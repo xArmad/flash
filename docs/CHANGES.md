@@ -1,5 +1,38 @@
 # Changes
 
+## 2026-12-21 - 258z (feature): the local Qwen4 model as a Flash picker row — Dynamic context + real caps, real efforts
+
+**Ask (owner).** "add it to flash and do not lie about its context window or efforts so put the real options there,
+and for the dynamic context mode, just name it dynamic inside of the context window options and then put real
+context windows as options in case i want to put a cap on it instead of making it dynamic. verify everything, no
+guess work".
+
+**Bridge (reversecursor):**
+- `bridge/qwen4-rows.mjs` (new): reconciles ONE `model_configs` row for `qwen4-35b-a3b-uncensored` from the
+  running Basalt server's own `/v1/models` + `/v1/status` (never typed from memory). Context menu =
+  `context_options_json`: `dynamic` (label "Dynamic", default) first, then real fixed caps 1M (1,048,576 native),
+  512K, 256K, 128K, 64K (never above the published `context_length`). Efforts = the published
+  `reasoning.supported_efforts` verbatim (`xhigh, high, low, none`, default `xhigh`). Display "Qwen4 35B A3B
+  Uncensored", group "Local", sort 17, base `http://127.0.0.1:8081/v1`. A down server never edits/hides the row; a
+  store without the new column is left alone (engine update pending). Tooltip states the live `elastic_kv_ceiling`.
+- `bridge/provider-host.mjs`: `syncQwen4` at start + every 5 min (same pattern as Oathbreaker).
+- `bridge/_proof_qwen4_row.mjs` (new, offline, temp sqlite store + fake server): 5/5 PASS (context options order and
+  labels, parsing, fresh row fields, stable re-sync + ceiling-only update, down-server safety, changed efforts).
+
+**Engine (cursor-byok, commit `d77b71f`):**
+- migration `0014_model_context_options.sql` → `model_configs.context_options_json TEXT`.
+- `ModelConfig.context_options_json` + `store/models.rs` read; `tuning::context_options()` parses
+  `[{"value","label"}]` into the Context enum; first entry is the row's default; tooltip lists the choices.
+  `parse_context("dynamic")` → None ("no cap requested"): trim falls back to the row's `context_window_tokens`
+  (1,048,576 native); a numeric cap still parses. Tests added: `tuning` (options order/labels/fallback),
+  `model_catalog` (Context enum values+labels, default variant `…-dynamic-xhigh`, 3×4 variants),
+  `inference` (dynamic = no cap, numeric = cap).
+- Verified: `cargo check --tests` clean; `cargo test -p cursor-server --lib` **528 passed, 0 failed** (1 ignored);
+  migration tests 4/4; release `cursor-byok-desktop.exe` sha256 `c53a0653…`.
+- Rollout: `_swap_engine_idle.mjs --approved` (6 s idle window) staged the build and swaps it in at the first
+  quiet moment (engine busy with live chats during 22:40–22:50); the new engine applies migration 0014 on start,
+  and a detached waiter runs `qwen4-rows.mjs` as soon as the column exists.
+
 ## 2026-12-21 - 258y (safety): bigger RAM/VRAM safety gap + faster (5 s) RAM+VRAM watcher — fixes the 1M-test freeze
 
 **Report.** The 1M-context tests (`--kv-resident 32768`, `--max-context 1048576`) pinned the streamed KV in host RAM

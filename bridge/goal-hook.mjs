@@ -425,15 +425,20 @@ export function askJudge(prompt, judgeCmd) {
   if (judgeCmd === undefined && !process.env.FLASH_GOAL_JUDGE) {
     try {
       const cfg = readJson(path.join(path.dirname(goal.goalDir()), "goal-judge.json"));
-      if (cfg?.judge === "deepseek") {
+      // deepseek and qwen are both engine-routed: the same routed-ask route
+      // (engine's account chain for DeepSeek, the local Qwen4 row for qwen).
+      if (cfg?.judge === "deepseek" || cfg?.judge === "qwen") {
         const args = [path.join(HERE, "goal-ask.mjs"), "--deepseek"];
         if (cfg.model) args.push("--model", String(cfg.model));
         // Sanitise here: the hook reads the file itself rather than running the
         // CLI, so an effort written by hand or by an older version ("medium")
         // reached goal-ask, which refused it, and EVERY judged turn failed with
         // "judge exited 2" until the file was fixed. Unknown means the default.
-        const effort = usableEffort(cfg.effort, "deepseek");
+        // Each judge validates against its OWN scale (DeepSeek low/high/max,
+        // Qwen4 low/high/xhigh) - usableEffort does that split.
+        const effort = usableEffort(cfg.effort, cfg.judge);
         if (effort) args.push("--effort", effort);
+        if (cfg.judge === "qwen") args.push("--qwen");
         const res = spawnSync(process.execPath, args, opts);
         if (res.error) throw new Error(`judge failed to start: ${res.error.message}`);
         if (res.status !== 0) throw judgeExitError(res);

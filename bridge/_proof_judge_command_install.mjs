@@ -60,11 +60,12 @@ check("V4 the command names every verb and the settings file", () => {
   }
 });
 
-check("V5 effort is DeepSeek-only and lists exactly low/high/max", () => {
+check("V5 effort is for DeepSeek and Qwen only and lists both scales", () => {
   const text = fs.readFileSync(userFile, "utf8");
-  assert.match(text, /Effort applies to\s+DeepSeek only/i);
-  assert.match(text, /low, high, and max/);
-  assert.ok(!/effort medium/.test(text), "medium is offered but DeepSeek does not accept it");
+  assert.match(text, /Effort applies to\s+DeepSeek and Qwen only/i);
+  assert.match(text, /low, high,\s+and max/);
+  assert.match(text, /low, high, and xhigh/);
+  assert.ok(!/effort medium/.test(text), "medium is offered but neither row accepts it");
 });
 
 check("V6 the front matter is one Cursor loads", () => {

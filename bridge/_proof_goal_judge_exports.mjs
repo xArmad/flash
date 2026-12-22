@@ -676,12 +676,28 @@ await check("K goal-judge: show, both providers, model with spaces, effort forms
   assert.equal(r.status, 0, r.stderr);
   let shown = JSON.parse(r.stdout);
   assert.equal(shown.judge, "claude", "an absent config must default to claude");
-  assert.equal(shown.commands.provider, "node bridge/goal-judge.mjs deepseek");
+  assert.deepEqual(shown.commands.providers, ["node bridge/goal-judge.mjs deepseek", "node bridge/goal-judge.mjs qwen"]);
 
   r = await cli(["deepseek"]);
   assert.equal(r.status, 0, r.stderr);
   assert.equal(JSON.parse(fs.readFileSync(cfg, "utf8")).judge, "deepseek");
   assert.equal(JSON.parse(fs.readFileSync(cfg, "utf8")).effort, "high", "deepseek must default to effort high");
+
+  // qwen: the local Qwen4 row, engine-routed like deepseek, its own effort scale.
+  r = await cli(["qwen"]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(JSON.parse(fs.readFileSync(cfg, "utf8")).judge, "qwen");
+  assert.equal(JSON.parse(fs.readFileSync(cfg, "utf8")).model, "qwen4-35b-a3b-uncensored");
+  assert.equal(JSON.parse(fs.readFileSync(cfg, "utf8")).effort, "xhigh", "qwen must default to effort xhigh");
+  r = await cli(["effort", "low"]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(JSON.parse(fs.readFileSync(cfg, "utf8")).effort, "low");
+  r = await cli(["effort", "xhigh"]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(JSON.parse(fs.readFileSync(cfg, "utf8")).effort, "xhigh", "qwen's own top level must be accepted");
+  r = await cli(["effort", "max"]);
+  assert.equal(r.status, 64, "max is a DeepSeek level, not one of Qwen's low/high/xhigh");
+  assert.match(r.stdout, /effort must be one of: low, high, xhigh/);
 
   r = await cli(["claude"]);
   assert.equal(r.status, 0, r.stderr);
@@ -697,7 +713,7 @@ await check("K goal-judge: show, both providers, model with spaces, effort forms
 
   r = await cli(["effort", "low"]);
   assert.equal(r.status, 64, "effort on a Claude judge must be refused");
-  assert.match(r.stdout, /effort applies to DeepSeek only/);
+  assert.match(r.stdout, /effort applies to engine-routed judges/);
 
   await cli(["deepseek"]);
   for (const level of ["low", "HIGH", " max "]) {

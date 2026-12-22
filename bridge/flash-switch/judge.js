@@ -18,8 +18,11 @@ const { spawn } = require("child_process");
 
 const JUDGES = {
   deepseek: { label: "DeepSeek", model: "deepseek-v4.1-flash", effort: "high" },
+  qwen: { label: "Qwen4 (local)", model: "qwen4-35b-a3b-uncensored", effort: "xhigh" },
   claude: { label: "Claude Haiku", model: "claude-haiku-5-5", effort: "" },
 };
+/** Judges the engine routes (routed-ask): they take a reasoning effort; Claude does not. */
+const ENGINE_JUDGES = ["deepseek", "qwen"];
 
 /**
  * The picker's own name for a model id, from the snapshot the provider host
@@ -45,8 +48,17 @@ const EFFORTS = {
   low: "Fastest and cheapest; fine for clear-cut conditions.",
   high: "Provider default. Best balance for judging; recommended.",
   max: "Deepest reasoning; can spend the whole budget and return empty text.",
+  xhigh: "Qwen4's default: deepest thinking the local row offers (its top level; no 'max').",
 };
 const EFFORT_ORDER = ["low", "high", "max"];
+const EFFORT_ORDER_QWEN = ["low", "high", "xhigh"];
+
+/** The levels a judge accepts: DeepSeek low/high/max, Qwen4 low/high/xhigh, Claude none. */
+function effortLevels(judge) {
+  if (judge === "qwen") return EFFORT_ORDER_QWEN;
+  if (judge === "deepseek") return EFFORT_ORDER;
+  return [];
+}
 
 function flashRoot() {
   return process.env.FLASH_ROOT || path.resolve(__dirname, "..", "..");
@@ -59,7 +71,8 @@ function configFile() {
 function readConfig({ readFile = (p) => fs.readFileSync(p, "utf8") } = {}) {
   try {
     const cfg = JSON.parse(readFile(configFile()));
-    const judge = cfg.judge === "deepseek" ? "deepseek" : "claude";
+    const raw = String(cfg.judge || "");
+    const judge = Object.prototype.hasOwnProperty.call(JUDGES, raw) ? raw : "claude";
     const defaults = JUDGES[judge];
     return {
       judge,
@@ -94,10 +107,13 @@ function probe({ flashRoot: root = flashRoot(), exec = spawn, config = null } = 
     const chosen = config || readConfig();
     const args = [script];
     const env = { ...process.env };
-    if (chosen.judge === "deepseek") args.push("--deepseek");
+    // deepseek and qwen both go through the engine's routed-ask (--deepseek is
+    // the engine flag; the model id chooses the row).
+    if (ENGINE_JUDGES.includes(chosen.judge)) args.push("--deepseek");
+    if (chosen.judge === "qwen") args.push("--qwen");
     if (chosen.model) args.push("--model", String(chosen.model));
     // goal-ask reads effort from the environment (it has no --effort flag).
-    if (chosen.judge === "deepseek" && chosen.effort) env.FLASH_GOAL_DS_EFFORT = String(chosen.effort);
+    if (ENGINE_JUDGES.includes(chosen.judge) && chosen.effort) env.FLASH_GOAL_DS_EFFORT = String(chosen.effort);
     let out = "";
     let err = "";
     const child = exec(process.execPath, args, { windowsHide: true, env });
@@ -142,23 +158,31 @@ async function pickJudge(values = {}, options = {}) {
     },
     {
       action: "judge",
+      value: "qwen",
+      label: `$(chip) ${judgeLabel("qwen", JUDGES.qwen.model, labels)}`,
+      description: cfg.judge === "qwen" ? "active" : "local Basalt server, free and private",
+      detail: "The local Qwen4 35B A3B Uncensored row through the engine's routed-ask (127.0.0.1:8081): no account, no usage; the model must be loaded or loadable.",
+    },
+    {
+      action: "judge",
       value: "claude",
       label: `$(sparkle) ${judgeLabel("claude", JUDGES.claude.model, labels)}`,
       description: cfg.judge === "claude" ? "active" : "counts against your Claude usage",
       detail: "Through Flash's transport. Fine when OpenCode rows are all busy.",
     },
     { action: "separator", label: "$(symbol-color) Reasoning effort", kind: -1 },
-    // Effort is a DeepSeek-only setting: Claude accepts no reasoning level, so the
-    // picker must not offer three rows that a Claude judge would silently ignore.
-    ...(cfg.judge === "deepseek"
-      ? EFFORT_ORDER.map((level) => ({
+    // Effort is for engine-routed judges only (DeepSeek low/high/max, Qwen4
+    // low/high/xhigh): Claude accepts no reasoning level, so the picker must
+    // not offer rows that a Claude judge would silently ignore.
+    ...(effortLevels(cfg.judge).length
+      ? effortLevels(cfg.judge).map((level) => ({
           action: "effort",
           value: level,
           label: `${cfg.effort === level ? "$(check)" : "$(circle-outline)"} effort ${level}`,
           description: cfg.effort === level ? "active" : "",
           detail: EFFORTS[level],
         }))
-      : [{ action: "separator", label: "$(circle-slash) effort is DeepSeek only", description: "switch to DeepSeek to choose one", kind: -1 }]),
+      : [{ action: "separator", label: "$(circle-slash) effort is for DeepSeek and Qwen only", description: "switch to DeepSeek or Qwen to choose one", kind: -1 }]),
     { action: "separator", label: "$(symbol-color) More", kind: -1 },
     {
       action: "model",
@@ -200,7 +224,7 @@ async function askModel(current, { showInputBox } = {}) {
     title: "Flash: Goal judge model",
     prompt: "Model id for the selected provider",
     value: current,
-    placeHolder: "deepseek-v4.1-flash  ·  claude-haiku-5-5",
+    placeHolder: "deepseek-v4.1-flash  ·  qwen4-35b-a3b-uncensored  ·  claude-haiku-5-5",
   });
   return typeof value === "string" && value.trim() ? value.trim() : "";
 }

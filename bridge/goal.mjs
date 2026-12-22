@@ -125,9 +125,15 @@ export const STALL_LIMIT = Number(process.env.FLASH_GOAL_STALL_LIMIT ?? 3);
  * reasoning level and every other value means the provider default.
  */
 export function usableEffort(value, judge) {
-  if (judge !== "deepseek") return "";
+  // Until 2026-12-22 only DeepSeek was engine-routed and the only judge that
+  // took a reasoning level. The local Qwen4 row is engine-routed too and
+  // publishes low/high/xhigh (its own scale, no "max"); its default is xhigh.
+  const levels = judge === "deepseek" ? ["low", "high", "max"]
+    : judge === "qwen" ? ["low", "high", "xhigh"]
+    : null;
+  if (!levels) return "";
   const level = String(value ?? "").trim().toLowerCase();
-  return ["low", "high", "max"].includes(level) ? level : "";
+  return levels.includes(level) ? level : "";
 }
 
 /** Every goal currently active, oldest first (for `list`, `status`, and warnings). */
@@ -1358,7 +1364,7 @@ export function followupFor(goal) {
         `${goal.lastReason || ""}\n` +
         `Nothing is wrong with the work or with you: the judge that verifies this goal is on a quota that is spent. ` +
         `Stop working on this goal until the owner resumes it with /goal resume (after the quota resets) or switches the judge ` +
-        `(node bridge/goal-judge.mjs claude|deepseek). Do not retry the judge and do not change the goal.`
+        `(node bridge/goal-judge.mjs claude|deepseek|qwen). Do not retry the judge and do not change the goal.`
       ).trim();
     }
     return `Goal paused: ${goal.condition}\n\n${goal.lastReason || ""}`.trim();

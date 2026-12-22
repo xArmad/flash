@@ -42,7 +42,7 @@ const checkAsync = async (name, fn) => {
 };
 
 /** The picker's names, as the provider host's snapshot publishes them. */
-let pickerNames = { "deepseek-v4.1-flash": "DeepSeek V4.1 Flash 1214", "claude-haiku-5-5": "Haiku 5.5" };
+let pickerNames = { "deepseek-v4.1-flash": "DeepSeek V4.1 Flash 1214", "claude-haiku-5-5": "Haiku 5.5", "qwen4-35b-a3b-uncensored": "Qwen4 35B A3B Uncensored" };
 const readLabels = () => JSON.stringify({ labels: pickerNames });
 
 /** A recorder standing in for the settings file. */
@@ -175,7 +175,7 @@ await checkAsync("C10 a Claude judge is offered no effort row (it has no reasoni
   const s = store({ judge: "claude", model: "claude-haiku-5-5", effort: "" });
   await judge.pickJudge(s, { showQuickPick: async (items) => { seen = items; return null; } });
   assert.ok(!seen.some((i) => i.action === "effort"), "effort rows are offered for a Claude judge");
-  assert.ok(seen.some((i) => /effort is DeepSeek only/.test(i.label)), "nothing says why effort is missing");
+  assert.ok(seen.some((i) => /effort is for DeepSeek and Qwen only/.test(i.label)), "nothing says why effort is missing");
 });
 
 await checkAsync("C11 a DeepSeek judge is offered all three efforts", async () => {
@@ -184,6 +184,23 @@ await checkAsync("C11 a DeepSeek judge is offered all three efforts", async () =
   await judge.pickJudge(s, { showQuickPick: async (items) => { seen = items; return null; } });
   const levels = seen.filter((i) => i.action === "effort").map((i) => i.value);
   assert.deepEqual(levels, ["low", "high", "max"]);
+});
+
+await checkAsync("C11b a Qwen judge is in the picker, writes its own row and effort scale", async () => {
+  let seen = null;
+  const s = store({ judge: "qwen", model: "qwen4-35b-a3b-uncensored", effort: "xhigh" });
+  await judge.pickJudge(s, { showQuickPick: async (items) => { seen = items; return null; } });
+  const row = seen.find((i) => i.action === "judge" && i.value === "qwen");
+  assert.ok(row, "no Qwen row in the judge picker");
+  assert.match(row.label, /Qwen4 35B A3B Uncensored/, `qwen row label: ${row.label}`);
+  assert.equal(row.description, "active");
+  const levels = seen.filter((i) => i.action === "effort").map((i) => i.value);
+  assert.deepEqual(levels, ["low", "high", "xhigh"], "qwen's own effort scale must be offered");
+  // choosing Qwen writes the row, default model and default effort
+  const pick = await judge.pickJudge(s, { showQuickPick: async (items) => items.find((i) => i.value === "qwen") });
+  assert.equal(pick.action, "judge");
+  assert.deepEqual({ judge: s.current().judge, model: s.current().model, effort: s.current().effort },
+    { judge: "qwen", model: "qwen4-35b-a3b-uncensored", effort: "xhigh" });
 });
 
 // "Test the judge" must exercise the chosen judge. goal-ask has no --probe flag
@@ -235,7 +252,7 @@ await checkAsync("C13 the judge menu takes the picker's name, so a provider rena
   assert.match(await labelsFor(), /DeepSeek$/, "with no snapshot the menu must fall back to the provider family, not a stale typed name");
   const source = fs.readFileSync(path.join(HERE, "flash-switch", "judge.js"), "utf8");
   assert.ok(!/V4\.1 Flash/.test(source), "judge.js types a checkpoint name again");
-  pickerNames = { "deepseek-v4.1-flash": "DeepSeek V4.1 Flash 1214", "claude-haiku-5-5": "Haiku 5.5" };
+  pickerNames = { "deepseek-v4.1-flash": "DeepSeek V4.1 Flash 1214", "claude-haiku-5-5": "Haiku 5.5", "qwen4-35b-a3b-uncensored": "Qwen4 35B A3B Uncensored" };
 });
 
 console.log(`judge command: ${pass}/${pass + fail} passed`);

@@ -1,5 +1,39 @@
 # Changes
 
+## 2026-12-22 - 258ac (feature): Qwen4 as a third goal judge (CLI, hook, palette picker, /judge); judge switched to qwen
+
+**Ask (owner).** "change the /goal judge to qwen and also when I tried to change it myself, there was like no dropdown for me to select".
+
+**Cause.** The judge system knew only two providers everywhere: `goal-judge.mjs`'s `JUDGES`/`DEFAULTS`
+(`claude`, `deepseek`), the `/judge` command template (only `deepseek | claude` verbs), `goal-hook.mjs`
+(`cfg.judge === "deepseek"` branch), `goal.mjs usableEffort` (DeepSeek-only), and the Flash palette picker
+`flash-switch/judge.js` (two judge rows). So `/judge qwen` and the picker had nothing to select for Qwen.
+
+**Change.** `qwen` is a third judge, engine-routed like `deepseek` (routed-ask → the local Qwen4 row):
+- `goal-judge.mjs`: `qwen` in `JUDGES`/`DEFAULTS` (model `qwen4-35b-a3b-uncensored`, effort `xhigh` — the
+  row's own default), per-judge effort scales (deepseek low|high|max, qwen low|high|xhigh), `probe` and
+  `show` handle qwen, `commands.providers` lists the other two providers.
+- `goal-ask.mjs`: `--qwen` (defaults to the Qwen4 row), `judgeEffort(value, judge)` per judge
+  (`QWEN_EFFORTS = low|high|xhigh`), `askDeepSeek({ judge })`, `probeJudge` treats every non-claude judge as
+  engine-routed.
+- `goal-hook.mjs`: `cfg.judge` `qwen` runs `goal-ask.mjs --deepseek --model <cfg.model> --effort <lvl> --qwen`
+  with `usableEffort(effort, cfg.judge)`.
+- `goal.mjs`: `usableEffort` accepts qwen's low|high|xhigh and names `qwen` in the resume hint.
+- `flash-switch/judge.js`: third picker row "Qwen4 35B A3B Uncensored" (from the labels snapshot), effort rows
+  per judge (`effortLevels`), probe passes `--deepseek --qwen` and effort env for both engine judges,
+  `readConfig` accepts any known judge key.
+- `_install_judge_command.mjs` + installed `~/.cursor/commands/judge.md` and `.cursor/commands/judge.md`:
+  `qwen` verb, effort both scales.
+- Proofs updated for the new contract (`_proof_judge_command` C11b qwen picker; `_proof_goal_judge_exports`
+  K qwen CLI, effort scales; `_proof_judge_command_install` V5): **judge command 14/14, exports 62/62,
+  provider 18/18, switch 5/5, round2 17/17, install 9/9, visibility 5/5, deepseek 3/3**.
+
+**Switched.** `node bridge/goal-judge.mjs qwen` → `bridge/state/goal-judge.json` =
+`{judge:"qwen", model:"qwen4-35b-a3b-uncensored", effort:"xhigh"}`. Live probe `--probe` → `ok:true`,
+answered by "Qwen4 35B A3B Uncensored", effort xhigh; the hook's own `askJudge` path returned a real verdict.
+Reload the Cursor window for the updated palette picker (flash-switch is a junction to the live files; the
+loaded module keeps the old two-row picker until the extension host reloads).
+
 ## 2026-12-22 - 258ab (fix): Qwen4 calls stopped by the RAM guard ("RAM low … request stopped"); subagents failing; launcher gains --resident-budget-gib 5
 
 **Symptom (owner).** After the 00:31 fix the Qwen4 chat worked for a while, then every Qwen4 call failed and its

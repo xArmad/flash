@@ -65,16 +65,21 @@ function arg(name, fallback = "") {
  * DeepSeek effort is low | high | max and nothing else. Anything else is refused
  * by the provider's own validator mid-call, which spent a request to learn it;
  * refuse before spending one. Empty means "the provider's default".
+ *
+ * Qwen4 is a different family: its local row publishes low | high | xhigh (no
+ * max) with xhigh as the default (2026-12-22, the row's reasoning_levels_json).
  */
 export const EFFORTS = ["low", "high", "max"];
+export const QWEN_EFFORTS = ["low", "high", "xhigh"];
 /** The largest delay AbortSignal.timeout() and undici accept (2^31-1 ms). */
 const MAX_TIMER_MS = 2147483647;
 
-export function judgeEffort(value) {
+export function judgeEffort(value, judge = "deepseek") {
   const level = String(value ?? "").trim().toLowerCase();
   if (!level) return "";
-  if (!EFFORTS.includes(level)) {
-    throw new Error(`effort must be one of ${EFFORTS.join(" | ")} (or empty for the provider default), got ${JSON.stringify(String(value))}`);
+  const allowed = judge === "qwen" ? QWEN_EFFORTS : EFFORTS;
+  if (!allowed.includes(level)) {
+    throw new Error(`effort must be one of ${allowed.join(" | ")} (or empty for the provider default), got ${JSON.stringify(String(value))}`);
   }
   return level;
 }
@@ -216,9 +221,9 @@ export function candidates() {
  * `allQuota` keep the hook's contract: `allQuota` is true only when the engine
  * reports that every account of the chain is cooling.
  */
-export async function askDeepSeek({ prompt, model = process.env.FLASH_GOAL_DS_MODEL || "deepseek-v4.1-flash", effort = "", engine = "" } = {}) {
+export async function askDeepSeek({ prompt, model = process.env.FLASH_GOAL_DS_MODEL || "deepseek-v4.1-flash", effort = "", engine = "", judge = "deepseek" } = {}) {
   let level;
-  try { level = judgeEffort(effort || process.env.FLASH_GOAL_DS_EFFORT || ""); }
+  try { level = judgeEffort(effort || process.env.FLASH_GOAL_DS_EFFORT || "", judge); }
   catch (error) { return { ok: false, error: safeError(error) }; }
   const base = engine || await engineBase();
   const key = await engineExternalKey(base);
@@ -338,9 +343,11 @@ export async function probeJudge({ judge = "deepseek", model = "", effort = "" }
   // from one whose answers the hook rejects - and now that it grades the answer
   // it would fail every healthy judge. Ask for the verdict itself.
   const prompt = 'Reply with one JSON object and nothing else: {"met": true, "impossible": false, "reason": "probe"}';
-  return judge === "deepseek"
-    ? askDeepSeek({ prompt, model: model || "deepseek-v4.1-flash", effort })
-    : ask({ prompt, model: model || DEFAULT_MODEL });
+  // claude goes to Flash's transport; every engine-routed judge (deepseek,
+  // qwen) goes through the engine's routed-ask with its own model and effort.
+  if (judge === "claude") return ask({ prompt, model: model || DEFAULT_MODEL });
+  const fallbackModel = judge === "qwen" ? "qwen4-35b-a3b-uncensored" : "deepseek-v4.1-flash";
+  return askDeepSeek({ prompt, model: model || fallbackModel, effort, judge });
 }
 
 /** The answer text, whether the endpoint answered one JSON object or an SSE
@@ -394,15 +401,23 @@ export function usageFromResponse(text) {
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))) {
   const prompt = readStdin();
   if (!prompt.trim()) { process.stderr.write("goal-ask: empty prompt\n"); process.exit(2); }
-  const useDeepSeek = process.env.FLASH_GOAL_DS === "1" || process.argv.includes("--deepseek");
+  const useDeepSeek = process.env.FLASH_GOAL_DS === "1" || process.argv.includes("--deepseek") || process.argv.includes("--qwen");
+  const qwenFlag = process.argv.includes("--qwen");
+  // A bare --qwen defaults to the local Qwen4 row; --model still overrides.
+  const engineModel = arg("--model", qwenFlag ? "qwen4-35b-a3b-uncensored" : (process.env.FLASH_GOAL_DS_MODEL || "deepseek-v4.1-flash"));
+  // The Qwen4 row publishes its own effort scale (low/high/xhigh). Select it
+  // from the explicit flag or the qwen4 model id, so a stored qwen config can
+  // never be validated against DeepSeek's low/high/max list.
+  const engineJudge = qwenFlag || /^qwen4/i.test(engineModel) ? "qwen" : "deepseek";
   const result = useDeepSeek
     ? await askDeepSeek({
       prompt,
-      model: arg("--model", process.env.FLASH_GOAL_DS_MODEL || "deepseek-v4.1-flash"),
+      model: engineModel,
       // The hook passes --effort; without this the stored effort was silently
       // dropped and every call used the provider default. FLASH_GOAL_DS_EFFORT
       // stays the fallback the /judge command uses.
       effort: arg("--effort", ""),
+      judge: engineJudge,
     })
     : await ask({ prompt, model: arg("--model", DEFAULT_MODEL), url: arg("--url", "") });
   if (!result.ok) {

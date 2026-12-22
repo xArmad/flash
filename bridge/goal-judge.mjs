@@ -4,9 +4,10 @@
  *
  *   node bridge/goal-judge.mjs                       show
  *   node bridge/goal-judge.mjs deepseek              judge on DeepSeek (engine route)
+ *   node bridge/goal-judge.mjs qwen                  judge on the local Qwen4 row (engine route)
  *   node bridge/goal-judge.mjs claude                judge on Claude Haiku
  *   node bridge/goal-judge.mjs model <id>            any model id on the chosen provider
- *   node bridge/goal-judge.mjs effort <low|high|max> DeepSeek reasoning effort
+ *   node bridge/goal-judge.mjs effort <level>        reasoning effort (deepseek: low|high|max, qwen: low|high|xhigh)
  *   node bridge/goal-judge.mjs --probe               one live call, printed
  *
  * Why DeepSeek goes through the engine: the engine owns the OpenCode account
@@ -33,10 +34,13 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 // owner's settings file. Production always uses <bridge>/state/goal-judge.json.
 const CONFIG = process.env.FLASH_GOAL_JUDGE_STATE || path.join(HERE, "state", "goal-judge.json");
 const VALID_EFFORT = ["low", "high", "max"];
+const VALID_EFFORT_QWEN = ["low", "high", "xhigh"];
+const ENGINE_JUDGES = ["deepseek", "qwen"];
 
 const JUDGES = {
   claude: { label: "Claude Haiku 5.5 (Flash transport :8771)", env: {} },
   deepseek: { label: "DeepSeek (the chat's own OpenCode routing)", env: { FLASH_GOAL_DS: "1", FLASH_GOAL_DS_MODEL: "deepseek-v4.1-flash" } },
+  qwen: { label: "Qwen4 35B A3B Uncensored (local Basalt server, engine route)", env: { FLASH_GOAL_DS: "1", FLASH_GOAL_DS_MODEL: "qwen4-35b-a3b-uncensored" } },
 };
 
 /**
@@ -84,13 +88,29 @@ const DEFAULTS = {
   // level above it, and max on a small budget can spend the whole completion on
   // reasoning and return empty content (documented DeepSeek behaviour).
   deepseek: { model: "deepseek-v4.1-flash", effort: "high" },
+  // The local Qwen4 row publishes low/high/xhigh with xhigh as its default
+  // (reasoning_levels_json), so xhigh is the honest default for this judge.
+  qwen: { model: "qwen4-35b-a3b-uncensored", effort: "xhigh" },
 };
+
+/** The effort levels a judge accepts: DeepSeek and Qwen4 have different scales. */
+function validEfforts(judge) {
+  if (judge === "qwen") return VALID_EFFORT_QWEN;
+  if (judge === "deepseek") return VALID_EFFORT;
+  return [];
+}
+
+/** The label for a judge, from the picker's own snapshot where it has one. */
+function judgeLabel(judge, model) {
+  const name = pickerName(model);
+  return name ? `${name} · ${JUDGES[judge].label}` : JUDGES[judge].label;
+}
 
 function current() {
   const cfg = readJson(CONFIG);
   const corrupted = fs.existsSync(CONFIG) && cfg === null;
   const value = cfg || {};
-  const judge = value.judge === "deepseek" ? "deepseek" : "claude";
+  const judge = value.judge === "deepseek" ? "deepseek" : value.judge === "qwen" ? "qwen" : "claude";
   const d = DEFAULTS[judge];
   // A value written by hand (or by an older version) has reached the request
   // body before: "medium" is refused by DeepSeek's validator mid-call. Unknown
@@ -186,13 +206,13 @@ async function probe(cfg) {
   // though the hook then fails on "answer is not a verdict". The same parser the
   // hook uses decides here, so a green probe cannot lie.
   const { parseVerdict } = await import("./goal.mjs");
-  if (cfg.judge === "deepseek") {
+  if (ENGINE_JUDGES.includes(cfg.judge)) {
     const ext = await engineExternalApi();
     if (!ext.enabled || !ext.hasKey) {
       return { ...cfg, ok: false, why: `engine external API is off (enabled=${ext.enabled}, key=${ext.hasKey}); turn it on in Flash's settings, then re-run --probe` };
     }
     const { probeJudge } = await import("./goal-ask.mjs");
-    const res = await probeJudge({ judge: "deepseek", model: cfg.model, effort: cfg.effort });
+    const res = await probeJudge({ judge: cfg.judge, model: cfg.model, effort: cfg.effort });
     const verdict = res.ok ? parseVerdict(res.answer) : null;
     return {
       ...cfg,
@@ -240,18 +260,21 @@ function commit(next) {
 if (!arg || arg === "show") {
   const cfg = current();
   const ext = await engineExternalApi();
+  const because = cfg.judge === "claude"
+    ? "Claude Haiku through Flash's transport; counts against your Claude usage"
+    : cfg.judge === "qwen"
+      ? "The local Qwen4 35B A3B Uncensored row (Basalt on 127.0.0.1:8081) through the engine's routed-ask: no account, no cooldown, no usage; the model must be loaded or loadable"
+      : "DeepSeek through the engine's own route policy: the same account chain, cooldowns and hand-over a chat uses";
   console.log(JSON.stringify({
     ...cfg,
-    label: pickerName(cfg.model) ? `${pickerName(cfg.model)} · ${JUDGES[cfg.judge].label}` : JUDGES[cfg.judge].label,
-    because: cfg.judge === "claude"
-      ? "Claude Haiku through Flash's transport; counts against your Claude usage"
-      : "DeepSeek through the engine's own route policy: the same account chain, cooldowns and hand-over a chat uses",
+    label: judgeLabel(cfg.judge, cfg.model),
+    because,
     engineExternalApi: ext,
-    effortChoices: cfg.judge === "deepseek" ? ["low", "high", "max", "(empty = provider default)"] : [],
+    effortChoices: validEfforts(cfg.judge).length ? [...validEfforts(cfg.judge), "(empty = provider default)"] : [],
     commands: {
-      provider: cfg.judge === "claude" ? "node bridge/goal-judge.mjs deepseek" : "node bridge/goal-judge.mjs claude",
+      providers: Object.keys(JUDGES).filter((name) => name !== cfg.judge).map((name) => `node bridge/goal-judge.mjs ${name}`),
       model: "node bridge/goal-judge.mjs model <id>",
-      effort: "node bridge/goal-judge.mjs effort <low|high|max>",
+      effort: `node bridge/goal-judge.mjs effort <${validEfforts(cfg.judge).join("|") || "low|high|max"}>`,
       probe: "node bridge/goal-judge.mjs --probe",
     },
   }, null, 2));
@@ -268,8 +291,8 @@ if (!arg || arg === "show") {
   if (cfg) {
     console.log(`judge -> ${arg} (${cfg.model}${cfg.effort ? `, effort ${cfg.effort}` : ""})`);
     const ext = await engineExternalApi();
-    if (arg === "deepseek" && (!ext.enabled || !ext.hasKey)) {
-      console.log(`engine external API: enabled=${ext.enabled}, key=${ext.hasKey} — DeepSeek cannot answer until that is on (Flash settings).`);
+    if (ENGINE_JUDGES.includes(arg) && (!ext.enabled || !ext.hasKey)) {
+      console.log(`engine external API: enabled=${ext.enabled}, key=${ext.hasKey} — ${arg === "qwen" ? "Qwen4" : "DeepSeek"} cannot answer until that is on (Flash settings).`);
     }
     console.log("Restart Cursor (or log out and back in) for new chats to use it.");
   }
@@ -289,25 +312,26 @@ if (!arg || arg === "show") {
     const next = commit({ judge: cfg.judge, model: id });
     if (next) {
       console.log(`judge model -> ${next.model} (judge ${next.judge}${next.effort ? `, effort ${next.effort}` : ""})`);
-      if (cfg.rejectedEffort !== undefined) console.log(`ignored effort ${JSON.stringify(cfg.rejectedEffort)}: it is not low, high or max`);
+      if (cfg.rejectedEffort !== undefined) console.log(`ignored effort ${JSON.stringify(cfg.rejectedEffort)}: it is not ${validEfforts(cfg.judge).join(", ") || "a level this judge accepts"}`);
     }
   }
 } else if (arg === "effort") {
   const cfg = current();
   const level = value.trim().toLowerCase();
-  if (cfg.judge !== "deepseek" && level) {
-    console.log(`effort applies to DeepSeek only; the judge is ${cfg.judge}. Run "node bridge/goal-judge.mjs deepseek" first.`);
+  const levels = validEfforts(cfg.judge);
+  if (!levels.length && level) {
+    console.log(`effort applies to engine-routed judges (deepseek, qwen) only; the judge is ${cfg.judge}. Run "node bridge/goal-judge.mjs deepseek" or "node bridge/goal-judge.mjs qwen" first.`);
     process.exitCode = 64;
-  } else if (cfg.judge === "deepseek" && level && !VALID_EFFORT.includes(level)) {
+  } else if (levels.length && level && !levels.includes(level)) {
     // An explicit value is never silently emptied: the owner wrote a level and
     // must learn it was rejected, not find the judge moved to the default.
-    console.log(`effort must be one of: ${VALID_EFFORT.join(", ")} (or empty for the provider default)`);
+    console.log(`effort must be one of: ${levels.join(", ")} (or empty for the provider default)`);
     process.exitCode = 64;
   } else {
     const next = commit({ judge: cfg.judge, effort: level });
     if (next) console.log(`judge effort -> ${next.effort || "(provider default)"}`);
   }
 } else {
-  console.log("usage: node bridge/goal-judge.mjs [show|claude|deepseek|model <id>|effort <level>|--probe]");
+  console.log("usage: node bridge/goal-judge.mjs [show|claude|deepseek|qwen|model <id>|effort <level>|--probe]");
   process.exitCode = 64;
 }

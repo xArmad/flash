@@ -346,6 +346,21 @@ export function startProviderHost({
     void syncQwen4();
     const qwen4Timer = setInterval(() => { void syncQwen4(); }, 5 * 60_000);
     if (typeof qwen4Timer.unref === "function") qwen4Timer.unref();
+    // The local Muse-Glimmer row (museglimmer-rows.mjs): same pattern as
+    // Qwen4, from its own server on :8082 (context, its real efforts; no
+    // elastic KV so no Dynamic option). A down server leaves the row as is.
+    const syncMuseglimmer = async () => {
+      try {
+        const { syncMuseRow } = await import("./museglimmer-rows.mjs");
+        const result = await syncMuseRow({ log: logLine });
+        if (result.action === "added" || result.action === "updated") void syncClaude();
+      } catch (error) {
+        logLine(`museglimmer row sync failed: ${String(error?.message || error)}`);
+      }
+    };
+    void syncMuseglimmer();
+    const museTimer = setInterval(() => { void syncMuseglimmer(); }, 5 * 60_000);
+    if (typeof museTimer.unref === "function") museTimer.unref();
   }
 
   // 2026-11-18: the host watched nothing. The supervisor adopts a detached

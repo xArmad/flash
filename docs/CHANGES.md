@@ -1,5 +1,57 @@
 # Changes
 
+## 2026-12-22 - 258ae (feature): Muse-Glimmer 1.5 30B Uncensored as a Flash picker row — real context sizes, real efforts, end-to-end tested
+
+**Ask.** Owner: "Put it in flash, do not fake effort levels or context sizes. Make sure it works end-to-end and test for EVERYTHING. verify everything, no guess work and no none-verified work/changes."
+
+**Bridge (reversecursor):**
+- `bridge/museglimmer-rows.mjs` (new, mirrors `qwen4-rows.mjs`): reconciles ONE `model_configs` row for
+  `museglimmer-30b-uncensored` from the running Muse-Glimmer Basalt server (`http://127.0.0.1:8082/v1`, `start-museglimmer.ps1`)
+  `/v1/models` + `/v1/status` — never typed from memory. Facts read live (2026-12-22): `context_length` 131072,
+  `reasoning.supported_efforts` `["xhigh","high","medium","low","none"]`, `default_effort` `"xhigh"`,
+  `elastic_kv_ceiling` null (no elastic KV). So the Context menu has **no "Dynamic"** option: the served window
+  (131072 = "128K", default/first) and real smaller caps 64K/32K/16K; never a size above the served window.
+  Effort levels = the server's published list verbatim, ascending (None, Low, Medium, High, xHigh), default xHigh.
+  Display "Muse-Glimmer 1.5 30B Uncensored", group "Local", sort 18, key `local`, `/v1/chat/completions`.
+  A down server never edits/hides the row; a server relaunched at another `--max-context` rewrites the row in place.
+- `bridge/provider-host.mjs`: `syncMuseglimmer` at start + every 5 min (same pattern as Qwen4/Oathbreaker);
+  `hot-reload-modules.mjs` picks it up from the import graph (41 modules now).
+- `bridge/_proof_museglimmer_row.mjs` (new, offline, temp sqlite store + fake server): **5/5 PASS** (M1 no Dynamic
+  and never above the served window; M2 parse; M3 fresh row + stable re-sync; M4 down-server safety + changed
+  effort list + relaunch at a smaller context; M5 sync entry point). `_proof_qwen4_row.mjs` still 5/5.
+
+**Live verification (all measured, 2026-12-22):**
+- Row added to the engine store: `32dd5b4a51d67410` "Muse-Glimmer 1.5 30B Uncensored", base `http://127.0.0.1:8082/v1`,
+  group Local, sort 18; `reasoning_levels_json` `{"levels":["none","low","medium","high","xhigh"],"default":"xhigh"}`;
+  `context_options_json` `[{"value":"131072","label":"128K"},{"value":"65536","label":"64K"},{"value":"32768","label":"32K"},{"value":"16384","label":"16K"}]`;
+  `context_window_tokens` 131072; tooltip states the served window, "no elastic KV" and the effort list.
+- Engine `AvailableModels` protobuf (POST `:60576/aiserver.v1.AiService/AvailableModels`, decoded): the Muse card is
+  present with Context enum 128K/64K/32K/16K, Effort enum None/Low/Medium/High/xHigh, **20 variants** (4 contexts × 5
+  efforts), default variant `32dd5b4a51d67410-131072-xhigh` flagged `is_default_non_max_config=1` and
+  `is_default_max_config=1`; Qwen4 row still there.
+- End-to-end through the engine (`POST /__byok-api__/api/routed-ask` model `32dd5b4a51d67410`): 200, answer from
+  "Muse-Glimmer 1.5 30B Uncensored" (e.g. "What is 2+2?" → `4`, total 301 tok, reasoning 126). **Every published
+  effort level** routed through the engine and answered 391 for 17×23: none=48 tok (38 reasoning), low=56 (46),
+  medium=70 (60), high=216 (206), xhigh=88 (78) — effort reaches the server (Muse template effort map: low=8,
+  medium=32, high=256, xhigh=512; `none` maps to its lowest strength). Context caps were verified in the catalog
+  and by the engine's `parse_context` path (numeric value = trim cap, same mechanism as Qwen4; no "dynamic" here).
+- Provider host hot-reloaded (`_reload_slot_now.mjs` detached: revision `48a31f45cb5e6ed5` → `95ed77e6e649b9af`,
+  slot pid 28088 → 40864, smoke ok); new host logged `museglimmer rows: server unreachable: fetch failed (row kept
+  as it is)` (Muse server down) and `qwen4 row: updated eb21e5f83acfea6d`; Qwen4 routed-ask after reload answered
+  correctly. (The recurring `go rows sync failed: UNIQUE constraint failed` lines are pre-existing — logged since
+  2026-12-09, 54 entries, mostly "database is locked"; not caused by this change.)
+- VRAM reality (measured on the RTX 5080 16 GB with the desktop apps): the 2.50bpw weights are 9.0 GiB on the card.
+  `--max-running 1`, ctx 131072, vision dynamic, reserve 300 **loaded at 12,655 MiB free** (4 s, 1 slot, 2,538 MiB
+  free after) and **failed at 10,271 MiB** ("needs 2343 MiB, 1107 MiB available"); `--max-running 8` loaded at
+  13,501 MiB free and failed at 13,060 ("2 slots of 8 ... needs 1030 MiB of KV, 14 MiB available"). When Chrome
+  held 4.1 GB (free ~10.9 GiB) every 128K config failed; only ctx 16384 + `--vision off` + reserve 64 + 1 slot
+  loaded — that lean config is what carried the end-to-end tests (then stopped; Qwen4 restored on :8081).
+- `start-museglimmer.ps1` updated to the measured facts: default `MaxRunning` 8 → **1** (the config verified at
+  12,655 MiB free), guard threshold 12000 → **12600 MiB** with the measured numbers in the message/header
+  (previously it would have let a start through at 12.1–13.4 GiB where 8 slots fail). Parse-checked; guard
+  refusal re-tested live (with Qwen4 loaded: "only 1041 MiB free now …", exit 1); Qwen4 restored on :8081 (loaded
+  13 s, elastic 460,288).
+
 ## 2026-12-22 - 258ad (A/B test): Qwen4 STQ-2.25bpw vs Muse-Glimmer-1.5-30B Unbound STQ-2.50bpw — same harness, same PC, measured
 
 **Ask.** Owner: "Go ahead and you do the A/B testing. verify everything, no guess work and no none-verified work/changes."

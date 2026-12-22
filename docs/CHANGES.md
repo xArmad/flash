@@ -1,5 +1,24 @@
 # Changes
 
+## 2026-12-22 - 258af (fix): Muse-Glimmer Context menu reads ascending (16K, 32K, 64K, 128K) with 128K still the default
+
+**Ask (owner, screenshot of the picker):** "The context window order is flipped" — the Muse-Glimmer row's Context menu listed 128K, 64K, 32K, 16K (descending) while Effort listed None→xHigh (ascending).
+
+**Cause.** The engine (`tuning.rs`) took a row's Context menu from `context_options_json` and made the **first** entry the default (`default_context: contexts[0]`, `model_catalog.rs` marks the default variant by `context == default_context`). For Qwen4 the first entry is "Dynamic" so its caps read ascending; the Muse row has no "Dynamic" (no elastic KV), so its default 128K had to be first → the menu read descending.
+
+**Engine (cursor-byok, commit `5e6483f`, release exe sha256 `72d22d9d…`):**
+- `server/src/model/tuning.rs`: `context_options()` now accepts the object form
+  `{"default":"131072","options":[{value,label},…]}` beside the old array (first = default, unchanged for Qwen4), and returns the named default. `for_model()` uses that default (configurable anywhere in the list; a default naming no listed option falls back to the first), and the context tooltip reads "The default is {label}; …" instead of "The first is the default; …".
+- Tests: new `a_rows_named_context_default_sits_anywhere_in_the_menu` (menu keeps stored order, named default wins, unknown default → first, object without options → single window) — `cargo test -p cursor-server --lib tuning` **7 passed, 0 failed**; new `a_rows_named_context_default_stays_the_default_in_an_ascending_menu` in `model_catalog.rs` (Context enum 16K/32K/64K/128K, Effort none→xhigh, default variant `…-131072-xhigh`, 20 variants) — `cargo test -p cursor-server --lib model_catalog` **12 passed, 0 failed**. `cargo build --release --features custom-protocol -p cursor-byok-desktop` exit 0 (72,771,584 bytes).
+- Swapped idle-gated (`bridge/_swap_engine_idle.mjs --approved`): live binary `0e83e4a1…` → `72d22d9d…`, engine pid 37000 → 2324 (23:23:52Z), respawned; `/__byok-api__/api/engine-state` idle on the new pid. (Full `cargo test -p cursor-server --lib` run: 301 tests then hangs on the pre-existing `api::cursor::inference::tests::a_route_with_an_expired_cooldown_is_probed_and_comes_back`; reproduced with my two source files reverted to HEAD~1 — not caused by this change.)
+
+**Bridge (reversecursor):**
+- `bridge/museglimmer-rows.mjs`: `MUSE_CAPS` ascending `[16384, 32768, 65536]`; `contextOptions(native)` returns the menu ascending (smaller caps… then the served window last); new `contextOptionsDocument(native)` stores `{"default":"<served window>","options":[…ascending…]}` so the engine knows the default is the last entry. Tooltip/header updated.
+- `bridge/_proof_museglimmer_row.mjs` updated for the ascending menu + object document (M1 asserts the exact order and `default: "131072"`; M3/M4 assert the stored doc): **5/5 PASS**; `_proof_qwen4_row.mjs` still 5/5 (array form untouched).
+- Live row re-synced from the (lazy, VRAM-free) Muse server on :8082 → `museglimmer row: updated 32dd5b4a51d67410`; `context_options_json` = `{"default":"131072","options":[{"value":"16384","label":"16K"},{"value":"32768","label":"32K"},{"value":"65536","label":"64K"},{"value":"131072","label":"128K"}]}`.
+
+**Verified live on the new engine (catalog protobuf decoded):** Muse card Context enum **`16384=16K, 32768=32K, 65536=64K, 131072=128K`** (ascending), Effort `none=None … xhigh=xHigh`, default variant `32dd5b4a51d67410-131072-xhigh` (`is_default_non_max_config=1`, `is_default_max_config=1`); Qwen4 card unchanged (`dynamic=Dynamic, 65536=64K … 1048576=1M`); Qwen4 routed-ask on the new engine answered 42; Qwen4 restored on :8081 (loaded 14 s).
+
 ## 2026-12-22 - 258ae (feature): Muse-Glimmer 1.5 30B Uncensored as a Flash picker row — real context sizes, real efforts, end-to-end tested
 
 **Ask.** Owner: "Put it in flash, do not fake effort levels or context sizes. Make sure it works end-to-end and test for EVERYTHING. verify everything, no guess work and no none-verified work/changes."

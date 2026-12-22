@@ -12,7 +12,12 @@
  *     elastic KV on this server (context.elastic_kv_ceiling is null), so the
  *     Context menu has no "Dynamic" choice: the server cannot grow or shrink
  *     its KV to free VRAM. What it offers is the fixed window it runs with
- *     (the default) and real smaller caps (the engine trims to them).
+ *     (the default) and real smaller caps (the engine trims to them), listed
+ *     ascending (16K, 32K, 64K, 128K) like the Effort menu. The default is the
+ *     largest (served) window, which is NOT the first entry of an ascending
+ *     menu, so context_options_json is the object form
+ *     `{"default":"131072","options":[...]}` (owner: "The context window
+ *     order is flipped").
  *
  * The Effort menu is the server's `reasoning.supported_efforts` verbatim
  * (listed ascending, the server's default kept), nothing else.
@@ -34,8 +39,8 @@ export const MUSE_ORDER = 18;
 /** The local server ignores the key; the engine requires a non-empty one. */
 export const MUSE_API_KEY = "local";
 export const MUSE_ENDPOINT = "/v1/chat/completions";
-/** Smaller real caps offered below the served window (powers of two, like the Qwen4 row). */
-export const MUSE_CAPS = [65_536, 32_768, 16_384];
+/** Smaller real caps offered below the served window (powers of two, ascending like the Effort menu). */
+export const MUSE_CAPS = [16_384, 32_768, 65_536];
 
 /** Ascending effort order for the picker (None -> Low -> High -> xHigh); unknown names keep their order at the end. */
 const EFFORT_RANK = { off: 0, none: 0, minimal: 1, low: 2, medium: 3, high: 4, xhigh: 5, max: 6 };
@@ -68,20 +73,29 @@ export function capLabel(tokens) {
 }
 
 /**
- * The Context menu for a fixed-window server: no "Dynamic" (the server has no
- * elastic KV), the served window itself as the default (first, what the server
- * really runs), then real smaller caps (the engine's trim budget). Never a
- * size above the served window.
+ * The Context menu for a fixed-window server, ascending (smallest cap first,
+ * the served window last) like the Effort menu: no "Dynamic" (the server has
+ * no elastic KV), the real smaller caps (the engine's trim budget) and the
+ * served window itself. Never a size above the served window.
+ *
+ * The served window is the default, which is NOT the first entry when the menu
+ * reads ascending; the stored document therefore carries it explicitly:
+ * `{default: "<window>", options: [...]}` (the engine reads a named default
+ * anywhere in the list; a bare array keeps first = default for older rows).
  * `native` is the server's published `context_length`.
  */
 export function contextOptions(native) {
   const n = Number(native) > 0 ? Number(native) : 0;
   if (!n) return [];
-  const out = [{ value: String(n), label: capLabel(n) }];
-  for (const cap of MUSE_CAPS) {
-    if (cap > 0 && cap < n && !out.some((o) => o.value === String(cap))) out.push({ value: String(cap), label: capLabel(cap) });
-  }
-  return out;
+  const values = [...new Set([...MUSE_CAPS.filter((cap) => cap > 0 && cap < n), n])].sort((a, b) => a - b);
+  return values.map((tokens) => ({ value: String(tokens), label: capLabel(tokens) }));
+}
+
+/** The `context_options_json` document for `native`: options ascending, the served window the named default. */
+export function contextOptionsDocument(native) {
+  const options = contextOptions(native);
+  if (!options.length) return null;
+  return JSON.stringify({ default: String(Number(native)), options });
 }
 
 /**
@@ -150,8 +164,7 @@ export function reconcileMuseRow(db, { entry = null, ceiling = null, now = Date.
 
   const display = MUSE_DISPLAY;
   const efforts = sortEffortsAscending(entry.efforts || []);
-  const options = contextOptions(entry.context);
-  const optionsDoc = options.length ? JSON.stringify(options) : null;
+  const optionsDoc = contextOptionsDocument(entry.context);
   const levelsDoc = JSON.stringify({ levels: efforts, default: entry.defaultEffort || efforts[0] });
   const defaultEffort = efforts.includes(entry.defaultEffort) ? entry.defaultEffort : efforts[0];
   const tooltip = museTooltip({ ...entry, efforts, defaultEffort, ceiling });

@@ -59,19 +59,25 @@ function freshDb() {
 }
 const row = (db) => db.prepare("select * from model_configs where model_id = ?").get(m.MUSE_MODEL_ID);
 
-await check("M1 the Context menu has no Dynamic (no elastic KV) and never exceeds the served window", () => {
+await check("M1 the Context menu is ascending (16K..128K), has no Dynamic (no elastic KV) and never exceeds the served window", () => {
   const opts = m.contextOptions(131_072);
   assert.deepEqual(opts, [
-    { value: "131072", label: "128K" },
-    { value: "65536", label: "64K" },
-    { value: "32768", label: "32K" },
     { value: "16384", label: "16K" },
+    { value: "32768", label: "32K" },
+    { value: "65536", label: "64K" },
+    { value: "131072", label: "128K" },
   ]);
   assert.ok(!opts.some((o) => o.value === "dynamic"), "Dynamic offered though the server has no elastic KV");
+  // the default is the served window (the last entry of the ascending menu), named explicitly
+  const doc = JSON.parse(m.contextOptionsDocument(131_072));
+  assert.equal(doc.default, "131072");
+  assert.deepEqual(doc.options.map((o) => o.value), ["16384", "32768", "65536", "131072"]);
   // a smaller served window offers only smaller caps; never anything above it
   const small = m.contextOptions(32_768);
-  assert.deepEqual(small.map((o) => o.value), ["32768", "16384"]);
+  assert.deepEqual(small.map((o) => o.value), ["16384", "32768"]);
+  assert.equal(JSON.parse(m.contextOptionsDocument(32_768)).default, "32768");
   assert.deepEqual(m.contextOptions(0), []);
+  assert.equal(m.contextOptionsDocument(0), null);
 });
 
 await check("M2 the server's published facts parse: context, efforts ascending, default", () => {
@@ -105,9 +111,9 @@ await check("M3 a fresh store gets one Muse row with the real context options an
     });
     assert.equal(got.reasoning_effort, "xhigh");
     const opts = JSON.parse(got.context_options_json);
-    assert.equal(opts[0].value, "131072");
-    assert.equal(opts[0].label, "128K");
-    assert.ok(!opts.some((o) => o.value === "dynamic"), "Dynamic in the stored menu");
+    assert.equal(opts.default, "131072");
+    assert.deepEqual(opts.options.map((o) => o.value), ["16384", "32768", "65536", "131072"]);
+    assert.ok(!opts.options.some((o) => o.value === "dynamic"), "Dynamic in the stored menu");
     assert.match(got.tooltip_data, /no elastic KV/);
     assert.match(got.tooltip_data, /131,072/);
     // stable: a second reconcile with the same facts keeps the row and its hash
@@ -136,7 +142,9 @@ await check("M4 a down server never edits or hides the row; a changed effort lis
     const smaller = m.reconcileMuseRow(db, { entry: { ...entry, context: 32_768 }, ceiling: null, now: 4000 });
     assert.equal(smaller.action, "updated");
     assert.equal(row(db).context_window_tokens, 32_768);
-    assert.deepEqual(JSON.parse(row(db).context_options_json).map((o) => o.value), ["32768", "16384"]);
+    const smallDoc = JSON.parse(row(db).context_options_json);
+    assert.equal(smallDoc.default, "32768");
+    assert.deepEqual(smallDoc.options.map((o) => o.value), ["16384", "32768"]);
   } finally { done(); }
 });
 

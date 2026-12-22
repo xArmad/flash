@@ -1,5 +1,55 @@
 # Changes
 
+## 2026-12-22 - 258ad (A/B test): Qwen4 STQ-2.25bpw vs Muse-Glimmer-1.5-30B Unbound STQ-2.50bpw — same harness, same PC, measured
+
+**Ask.** Owner: "Go ahead and you do the A/B testing. verify everything, no guess work and no none-verified work/changes."
+
+**Setup (verified).**
+- Downloaded `nokeepai/Muse-Glimmer-1.5-30B-Unbound-Basalt` → `Muse-Glimmer-1.5-30B-Unbound-STQ-2.50bpw-Attn3.00.basalt`
+  (13,313,718,850 bytes) into `C:\AI\qwen4\basalt-native-src\models\`; SHA-256 == published
+  `d9960a46…a7a06` (Get-FileHash).
+- The local Basalt build (main d38b01e + PC patch ce6d132) was compiled with `BASALT_MODELS=qwen4exp` only —
+  the pack was refused: "architecture is 'museglimmer', a Basalt model this build left out". Reconfigured the
+  same build dir with `-DBASALT_MODELS=qwen4exp;museglimmer` and rebuilt (`cmake --build build`: 69/69 targets,
+  14.4 s, links directly into `bin\basalt.exe`; new sha256 `7f6b9a2c…`). Previous qwen4-only binary backed up
+  as `bin\basalt.exe.qwen4only.bak` (sha256 `8cee3a88…`). Qwen4 re-verified on the rebuilt binary on :8081:
+  numbers prompt 190 tok @ 767.7 tok/s, content correct.
+- Muse-Glimmer 2.50bpw fit on this 16 GB card (desktop holds ~3.5–4 GB VRAM): `--spec 16` (DFlash-2 drafter,
+  1.74 GiB) does NOT fit — measured 65536 ctx needs 1965 MiB, 0 available; 196608 ctx spec 0 needs 2785 MiB,
+  2382 available; **`--max-context 131072 --spec 0 --kv int8 --vision dynamic --vram-reserve-mib 300`** loads
+  (9.0 GiB weights on card, ~2.2–2.5 GiB VRAM free after load, KV pool 1.53 GiB / 231,574 positions). With
+  `--max-running 8` it loads 8 slots (needs the card free of Qwen4 first).
+- Harness: `%TEMP%\qwen4-research\ab-test.mjs` (same prompts as `bench-qwen4.ps1`: numbers 600 tok greedy,
+  prose 1400 tok temp 0.7, code 700 tok, 41.5–46.7K-token prefill; C=8; 8-question deterministic QA), results in
+  `%TEMP%\qwen4-research\ab-muse-vs-qwen4.json`; both models on the same port (8084), same machine, same engine.
+
+**Results.**
+
+| Variant | load s | numbers tok/s | prose | code | prefill tok/s | C=8 agg | QA | VRAM free after | RAM free after |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Qwen4 2.25bpw thinking off (A-off) | 11.1 | 706.2 | 240.0 | 488.7 | 8,296.8 (46,726 tok) | 1,542.9 | 7/8 | 1,171 MiB | 5.56 GiB |
+| Qwen4 2.25bpw effort xhigh (A-xhigh) | 12.1 | 608.4 | 235.4 | 291.4 | 8,176.3 (46,726 tok) | 1,147.2 | – | 1,159 MiB | 5.30 GiB |
+| Muse-Glimmer 2.50bpw effort low (B-low) | 4.0 | 64.1 | 63.4 | 64.0 | 2,423.5 (41,564 tok) | 62 (1 slot) | 8/8 | 2,538 MiB | 11.08 GiB |
+| Muse-Glimmer 2.50bpw default effort (B-default) | 4.1 | 64.5 | 63.5 | 64.3 | 2,425.7 (41,564 tok) | 61.1 (1 slot) | – | 2,257 MiB | 11.58 GiB |
+| Muse-Glimmer 2.50bpw effort xhigh (B-xhigh) | 5.0 | 64.4 | 63.5 | 64.3 | 2,410.6 (41,564 tok) | 60.9 (1 slot) | – | 2,253 MiB | 11.67 GiB |
+| Muse-Glimmer 2.50bpw low, `--max-running 8` | – | 72.0 solo | – | – | – | **391.9** (per-req 56–67) | – | – | – |
+
+- Decode: Qwen4 is **~3.8–7× faster** (706 vs 64 numbers; 240 vs 63 prose; 489 vs 64 code). Prefill: Qwen4
+  **~3.4× faster** (8,297 vs 2,424 tok/s). C=8: Qwen4 **~3.9× more aggregate** (1,543 vs 392 tok/s with 8 slots;
+  at Muse's default 1 slot, requests queue and aggregate = 62 tok/s).
+- QA: Muse 8/8; Qwen4 7/8 (missed the two-step word problem "Alice has 3 apples and Bob has 2 more — total?" →
+  answered 5 instead of 8; other seven right). Anecdotal-level evidence, consistent with the leaderboard's
+  index gap (Muse-Glimmer-1.5-30B Uncensored Q4_K_M ~68.75 vs Qwen4 Abliterated UD-Q2_K_XL ~60.0).
+- Memory: Muse leaves ~2.2–2.5 GiB VRAM and ~11 GiB RAM free (Qwen4: ~1.2 GiB VRAM, ~5.5 GiB RAM).
+- Effort levels measurably differ by reasoning length (B-low 1,097 / B-default 799 / B-xhigh 799 think chars
+  on numbers; prose 467 / 3,888 / 2,599); throughput identical at ~64 tok/s.
+- Config limits on this PC: Muse-Glimmer 2.50bpw max context 131,072 (int8 KV), confidence/no drafter (`--spec 0`),
+  no elastic KV (Qwen4: 1,048,576 native, elastic KV ceiling 492,544–494,336).
+
+**Artifacts.** New launcher `C:\AI\qwen4\start-museglimmer.ps1` (defaults: port 8082, ctx 131072, spec 0,
+max-running 8, vram-reserve 300 — the verified-fit flags), tested: loaded in 4 s, 8 slots, "2+2" → "4" @79 tok/s.
+Qwen4 restored on :8081 (loaded 12 s) after the A/B. A/B JSON: `%TEMP%\qwen4-research\ab-muse-vs-qwen4.json`.
+
 ## 2026-12-22 - 258ac (feature): Qwen4 as a third goal judge (CLI, hook, palette picker, /judge); judge switched to qwen
 
 **Ask (owner).** "change the /goal judge to qwen and also when I tried to change it myself, there was like no dropdown for me to select".

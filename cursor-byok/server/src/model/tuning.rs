@@ -128,17 +128,37 @@ pub(crate) mod published {
     }
 }
 
-/// A row's own Context menu options, from `context_options_json`:
-/// `[{"value":"dynamic","label":"Dynamic"},{"value":"131072","label":"128K"}]`.
+/// A row's own Context menu options, from `context_options_json`, and the
+/// default the row names when it names one.
+///
+/// Two shapes are accepted:
+/// - the list `[{"value":"dynamic","label":"Dynamic"},{"value":"131072","label":"128K"}]`
+///   (the Qwen4 row): the first entry is the default;
+/// - the object `{"default":"131072","options":[{"value":"16384","label":"16K"}, ...]}`
+///   (the Muse-Glimmer row): the menu lists `options` in the order given and
+///   `default` names which one is the default, so a menu can read ascending
+///   and still open on its largest window.
+///
 /// Unknown shapes, malformed JSON or an empty list yield nothing (the row
-/// falls back to the single window from `context_window_tokens`). The first
-/// entry is the row's default context. Values and labels are trimmed; an
-/// entry without a value is dropped, one without a label uses its value.
-pub fn context_options(model: &ModelConfig) -> Option<Vec<(String, String)>> {
+/// falls back to the single window from `context_window_tokens`). Values and
+/// labels are trimmed; an entry without a value is dropped, one without a
+/// label uses its value. `default` is lower-cased like the values; a default
+/// that names no listed option is ignored (the first option is the default).
+pub fn context_options(model: &ModelConfig) -> Option<(Vec<(String, String)>, Option<String>)> {
     let raw = model.context_options_json.as_deref()?;
     let value = serde_json::from_str::<serde_json::Value>(raw).ok()?;
+    let (entries, named_default) = match &value {
+        serde_json::Value::Array(list) => (Some(list), None),
+        serde_json::Value::Object(map) => (
+            map.get("options").and_then(serde_json::Value::as_array),
+            map.get("default")
+                .and_then(serde_json::Value::as_str)
+                .map(|default| default.trim().to_ascii_lowercase()),
+        ),
+        _ => (None, None),
+    };
     let mut options: Vec<(String, String)> = Vec::new();
-    for entry in value.as_array().into_iter().flatten() {
+    for entry in entries.into_iter().flatten() {
         let Some(id) = entry
             .get("value")
             .and_then(serde_json::Value::as_str)
@@ -161,7 +181,8 @@ pub fn context_options(model: &ModelConfig) -> Option<Vec<(String, String)>> {
     if options.is_empty() {
         return None;
     }
-    Some(options)
+    let named_default = named_default.filter(|default| options.iter().any(|(id, _)| id == default));
+    Some((options, named_default))
 }
 
 pub fn for_model(model: &ModelConfig) -> ModelTuning {
@@ -186,27 +207,36 @@ pub fn for_model(model: &ModelConfig) -> ModelTuning {
         .find(|level| efforts.iter().any(|(id, _)| id == level))
         .or_else(|| efforts.first().map(|(id, _)| (*id).to_owned()))
         .unwrap_or_default();
-    let (contexts, context_tooltip) = match context_options(model) {
-        Some(options) => {
+    let (contexts, context_default, context_tooltip) = match context_options(model) {
+        Some((options, named_default)) => {
             let names = options
                 .iter()
                 .map(|(_, label)| label.as_str())
                 .collect::<Vec<_>>()
                 .join(", ");
+            let default = named_default.unwrap_or_else(|| options[0].0.clone());
+            let default_label = options
+                .iter()
+                .find(|(id, _)| *id == default)
+                .map(|(_, label)| label.clone())
+                .unwrap_or_else(|| default.clone());
             (
                 options,
+                default,
                 format!(
-                    "The context choices {source} offers for this model: {names}. The first is the default; the row's other context values are fixed caps."
+                    "The context choices {source} offers for this model: {names}. The default is {default_label}; the row's other context values are fixed caps."
                 ),
             )
         }
         None => match model.context_window_tokens {
             Some(tokens) => (
                 vec![context_choice(tokens)],
+                context_choice(tokens).0,
                 format!("The window {source} publishes for this model: {tokens} tokens. No other size is offered."),
             ),
             None => (
                 vec![(UNKNOWN_CONTEXT.to_owned(), "Provider limit".to_owned())],
+                UNKNOWN_CONTEXT.to_owned(),
                 format!("{source} has not published a window for this model, so none is claimed. History is kept to the engine's conservative budget until it does."),
             ),
         },
@@ -222,7 +252,7 @@ pub fn for_model(model: &ModelConfig) -> ModelTuning {
     ModelTuning {
         efforts,
         default_effort,
-        default_context: contexts[0].0.clone(),
+        default_context: context_default,
         contexts,
         effort_tooltip,
         context_tooltip,
@@ -407,5 +437,48 @@ mod tests {
         model.context_options_json = Some("[]".into());
         assert_eq!(for_model(&model).contexts, vec![context_choice(1_048_576)]);
         assert_eq!(for_model(&model).default_context, context_choice(1_048_576).0);
+    }
+
+    /// A row may name its default context itself so its menu can read ascending
+    /// and still open on the largest window (the Muse-Glimmer row: 16K, 32K,
+    /// 64K, 128K with 128K the default). The list is shown in its stored order,
+    /// the named default wins, and a default that names no listed option falls
+    /// back to the first entry.
+    #[test]
+    fn a_rows_named_context_default_sits_anywhere_in_the_menu() {
+        let mut model = row("museglimmer-30b-uncensored", "http://127.0.0.1:8082/v1");
+        model.context_window_tokens = Some(131_072);
+        model.context_options_json = Some(
+            json!({
+                "default": "131072",
+                "options": [
+                    {"value": "16384", "label": "16K"},
+                    {"value": "32768", "label": "32K"},
+                    {"value": "65536", "label": "64K"},
+                    {"value": "131072", "label": "128K"}
+                ]
+            })
+            .to_string(),
+        );
+        let tuning = for_model(&model);
+        assert_eq!(
+            tuning.contexts.iter().map(|(value, _)| value.as_str()).collect::<Vec<_>>(),
+            ["16384", "32768", "65536", "131072"]
+        );
+        assert_eq!(tuning.default_context, "131072");
+        assert!(tuning.context_tooltip.contains("128K"), "{}", tuning.context_tooltip);
+        assert!(!tuning.context_tooltip.contains("first is the default"), "{}", tuning.context_tooltip);
+
+        // A default that names no listed option is ignored: the first is the default.
+        model.context_options_json = Some(
+            json!({"default": "999", "options": [{"value": "16384", "label": "16K"}, {"value": "131072", "label": "128K"}]})
+                .to_string(),
+        );
+        let tuning = for_model(&model);
+        assert_eq!(tuning.default_context, "16384");
+
+        // Object without options yields nothing: back to the single window.
+        model.context_options_json = Some(json!({"default": "131072"}).to_string());
+        assert_eq!(for_model(&model).contexts, vec![context_choice(131_072)]);
     }
 }

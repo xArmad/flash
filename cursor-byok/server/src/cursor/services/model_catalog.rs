@@ -1156,6 +1156,51 @@ mod tests {
         assert_eq!(card.variants.len(), 3 * 4);
     }
 
+    /// A row that names its default context can list its menu ascending and
+    /// still open on its largest window (the Muse-Glimmer row: 16K, 32K, 64K,
+    /// 128K with 128K the default). The Context enum keeps the stored order;
+    /// the default variant is the named default, not the first entry.
+    #[test]
+    fn a_rows_named_context_default_stays_the_default_in_an_ascending_menu() {
+        let mut row = model();
+        row.model_hash = "msmsmsmsmsmsmsms".into();
+        row.model_id = "museglimmer-30b-uncensored".into();
+        row.display_name = "Muse-Glimmer 1.5 30B Uncensored".into();
+        row.base_url = "http://127.0.0.1:8082/v1".into();
+        row.context_window_tokens = Some(131_072);
+        row.context_options_json = Some(
+            serde_json::json!({
+                "default": "131072",
+                "options": [
+                    {"value": "16384", "label": "16K"},
+                    {"value": "32768", "label": "32K"},
+                    {"value": "65536", "label": "64K"},
+                    {"value": "131072", "label": "128K"}
+                ]
+            })
+            .to_string(),
+        );
+        row.reasoning_levels_json = Some(
+            r#"{"levels":["none","low","medium","high","xhigh"],"default":"xhigh"}"#.into(),
+        );
+        let card = available_model(&row);
+        assert_eq!(context_values(&card), ["16384", "32768", "65536", "131072"]);
+        assert_eq!(reasoning_values(&card), ["none", "low", "medium", "high", "xhigh"]);
+        let default = card
+            .variants
+            .iter()
+            .find(|variant| variant.is_default_non_max_config == Some(true))
+            .expect("muse default");
+        let context_of = default
+            .parameter_values
+            .iter()
+            .find(|value| value.id == "context")
+            .map(|value| value.value.clone());
+        assert_eq!(context_of.as_deref(), Some("131072"));
+        assert_eq!(default.legacy_slug.as_deref(), Some("msmsmsmsmsmsmsms-131072-xhigh"));
+        assert_eq!(card.variants.len(), 4 * 5);
+    }
+
     #[test]
     fn claude_catalog_uses_sonnet_efforts_and_flash_stays_off() {
         let mut flash = model();

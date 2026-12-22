@@ -4064,14 +4064,30 @@ fn struct_json(value: &prost_types::Struct) -> serde_json::Value {
     })
 }
 
+/// A number from a protobuf Struct (a double): every number Cursor sends in a
+/// tool's JSON schema arrives as a double, so `minItems: 1` arrives as `1.0`.
+/// A whole number that fits an integer is written back as one (`1`, not `1.0`):
+/// a JSON-schema reader such as Basalt's grammar compiler rejects `1.0` as
+/// `minItems must be a non-negative integer` (2026-12-22, every Qwen4 call
+/// failed on TodoWrite.todos).
+fn number_json(number: f64) -> serde_json::Value {
+    if number.is_finite() && number.fract() == 0.0 {
+        if number >= 0.0 && number <= u64::MAX as f64 && (number as u64) as f64 == number {
+            return serde_json::Value::Number(serde_json::Number::from(number as u64));
+        }
+        if number < 0.0 && number >= i64::MIN as f64 && (number as i64) as f64 == number {
+            return serde_json::Value::Number(serde_json::Number::from(number as i64));
+        }
+    }
+    serde_json::Number::from_f64(number)
+        .map(serde_json::Value::Number)
+        .unwrap_or(serde_json::Value::Null)
+}
+
 fn value_json(value: &prost_types::Value) -> serde_json::Value {
     match value.kind.as_ref() {
         Some(prost_types::value::Kind::NullValue(_)) | None => serde_json::Value::Null,
-        Some(prost_types::value::Kind::NumberValue(number)) => {
-            serde_json::Number::from_f64(*number)
-                .map(serde_json::Value::Number)
-                .unwrap_or(serde_json::Value::Null)
-        }
+        Some(prost_types::value::Kind::NumberValue(number)) => number_json(*number),
         Some(prost_types::value::Kind::StringValue(text)) => serde_json::Value::String(text.clone()),
         Some(prost_types::value::Kind::BoolValue(value)) => serde_json::Value::Bool(*value),
         Some(prost_types::value::Kind::StructValue(value)) => serde_json::Value::Object(
@@ -4510,6 +4526,39 @@ mod tests {
         let kept_real = estimate_context_tokens_at(&prompt, &history, 4) * real / estimated;
         assert!(kept_real <= budget + budget / 10, "kept {kept_real} real tokens against budget {budget}");
         assert!(trimmed.estimated_tokens <= trimmed.budget);
+    }
+
+    /// A tool's JSON schema arrives as a protobuf Struct, so every number in it
+    /// is a double: `minItems: 1` arrives as 1.0. The engine must send it back
+    /// as the integer 1 - Basalt's grammar compiler rejected `1.0` with
+    /// "minItems must be a non-negative integer" and every Qwen4 call failed.
+    #[test]
+    fn tool_schema_whole_number_doubles_come_back_as_integers() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "required": ["todos"],
+            "properties": {
+                "todos": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 100,
+                    "items": {"type": "object", "properties": {"id": {"type": "number", "multipleOf": 0.5}}}
+                }
+            }
+        });
+        // Cursor's wire: the JSON goes through the protobuf Struct (doubles).
+        let wire: prost_types::Struct = match json_prost_value(&schema) {
+            prost_types::Value { kind: Some(prost_types::value::Kind::StructValue(s)) } => s,
+            other => panic!("not a struct: {other:?}"),
+        };
+        let back = struct_json(&wire);
+        assert_eq!(back["properties"]["todos"]["minItems"], serde_json::json!(1));
+        assert_eq!(back["properties"]["todos"]["maxItems"], serde_json::json!(100));
+        let text = serde_json::to_string(&back).unwrap();
+        assert!(text.contains("\"minItems\":1,"), "{text}");
+        assert!(text.contains("\"multipleOf\":0.5"), "{text}");
+        // a whole-number double must not print as 1.0 anywhere in the schema
+        assert!(!text.contains(":1.0"), "{text}");
     }
 
     /// A row's context choice that is not a size ("dynamic": no cap, the

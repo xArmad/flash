@@ -1261,7 +1261,6 @@ function activate(context) {
       }
       return judge.judgeCommand({
         showQuickPick: (items, opts) => vscode.window.showQuickPick(items, opts),
-        showInputBox: (opts) => vscode.window.showInputBox(opts),
         showInformationMessage: (text) => vscode.window.showInformationMessage(text),
         showWarningMessage: (text) => vscode.window.showWarningMessage(text),
       });

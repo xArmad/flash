@@ -1,5 +1,38 @@
 # Changes
 
+## 2026-12-22 - 258ag (fix): "Change model" in the Goal Judge picker is a drop-down of the real models (no more typed model ids)
+
+**Ask (owner, screenshot of the input box).** "There's still no dropdown menu when I go change the judge, there's
+only 'recent' judges but I can't select any model and idk wtf the names of the models are supposed to be when typed
+out so i need a dropdown, not a fill-it-out".
+
+**Cause.** `bridge/flash-switch/judge.js`'s "Change model id…" action called `askModel()` → `vscode.window.showInputBox`
+(free text; the title said "Flash: Goal judge model"), so the only ways to pick a model were the three judge preset
+rows or typing a provider model id blind.
+
+**Change (`bridge/flash-switch/judge.js`).**
+- `askModel` (input box) → `pickModel` (`showQuickPick`): every model the picker lists, from the provider host's own
+  snapshot (`claude-accounts/claude-models.json`: `rows` model id → row hash, `labels` display names, Claude `models`
+  list) — label = display name, description = model id, current model checked (`$(check)`), sorted by display name,
+  `matchOnDescription: true` so typing filters by name or id. The current model stays selectable even when the
+  snapshot does not list it; dismissing returns nothing and writes nothing. `modelChoices` / `judgeFamily` exported.
+- Picking a model sets the judge that can serve it and a fitting effort (`configForModel`): `claude-*` → judge
+  `claude`, effort `""`; `qwen4*` / `museglimmer*` → judge `qwen`, effort `xhigh` (kept if valid); anything else →
+  judge `deepseek`, effort `high` (kept if valid). The menu row is now "$(list-unordered) Change model…".
+- `bridge/flash-switch/extension.js`: judge wiring no longer passes `showInputBox` (no text box path remains).
+- The picker's **active** judge row now names the model actually judging (`rowModel`), so after picking Muse-Glimmer
+  under the qwen judge the row reads "Muse-Glimmer 1.5 30B Uncensored · active" instead of the Qwen4 preset; the
+  non-active rows keep their preset names.
+- `bridge/_proof_judge_command.mjs`: C5 rewritten (dropdown: no `showInputBox` call; snapshot models present; picking
+  Muse writes `judge: qwen`, `effort: xhigh`); C14 (dropdown contents: display names, active checked, sorted,
+  current kept when unlisted, dismiss → ""); C15 (family → judge/effort mapping); C16 (active row names the real
+  model). **17/17 passed**; other judge
+  proofs unchanged: exports 62/62, provider 18/18, round2 17/17, switch 5/5, visibility 5/5, install 9/9.
+- `node --check` clean on both edited files.
+- **To see it live:** the Flash extension folder is a junction to `bridge/flash-switch`, but the running extension
+  host keeps the module it loaded at activation — reload the Cursor window (or restart the extension host) to pick
+  up the new `judge.js` (same note as 258ac).
+
 ## 2026-12-22 - 258af (fix): Muse-Glimmer Context menu reads ascending (16K, 32K, 64K, 128K) with 128K still the default
 
 **Ask (owner, screenshot of the picker):** "The context window order is flipped" — the Muse-Glimmer row's Context menu listed 128K, 64K, 32K, 16K (descending) while Effort listed None→xHigh (ascending).

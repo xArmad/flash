@@ -9,7 +9,8 @@
  *   C2  nothing is written when the picker is dismissed or a separator is chosen
  *   C3  choosing DeepSeek writes deepseek + its default model and effort
  *   C4  choosing an effort writes that level and keeps provider and model
- *   C5  "Change model id" asks once and writes exactly what was typed
+ *   C5  "Change model" is a DROP-DOWN of the picker's real models (no text
+ *       box); picking one writes it and the judge/effort follow its family
  *   C6  show and probe report without changing the file
  *   C7  a failing probe reports the reason and does not claim success
  *   C8  the command NEVER throws at the owner, even if the picker blows up
@@ -19,6 +20,10 @@
  *   C12 "Test the judge" runs goal-ask for the CHOSEN judge, with a prompt on stdin
  *   C13 the judge's name is the picker's own name for the model, so the 1017 ->
  *       1214 rename reaches the judge menu with no edit here
+ *   C14 the model dropdown lists every snapshot model by display name, the
+ *       active one checked; the current model stays selectable when unlisted
+ *   C15 picking a model picks the judge that serves it (claude -> claude,
+ *       qwen4/museglimmer -> qwen, else deepseek) and a fitting effort
  *
  * Usage: node bridge/_proof_judge_command.mjs
  */
@@ -42,7 +47,13 @@ const checkAsync = async (name, fn) => {
 };
 
 /** The picker's names, as the provider host's snapshot publishes them. */
-let pickerNames = { "deepseek-v4.1-flash": "DeepSeek V4.1 Flash 1214", "claude-haiku-5-5": "Haiku 5.5", "qwen4-35b-a3b-uncensored": "Qwen4 35B A3B Uncensored" };
+let pickerNames = {
+  "deepseek-v4.1-flash": "DeepSeek V4.1 Flash 1214",
+  "claude-haiku-5-5": "Haiku 5.5",
+  "qwen4-35b-a3b-uncensored": "Qwen4 35B A3B Uncensored",
+  "museglimmer-30b-uncensored": "Muse-Glimmer 1.5 30B Uncensored",
+  "claude-fable-5-2": "Fable 5.2",
+};
 const readLabels = () => JSON.stringify({ labels: pickerNames });
 
 /** A recorder standing in for the settings file. */
@@ -70,7 +81,7 @@ await checkAsync("C1 the picker lists providers, efforts, model, probe and show"
   // switched to Claude, whose picker correctly offers no effort rows).
   await judge.pickJudge(store(), { showQuickPick: async (items) => { seen = items; return null; } });
   const text = JSON.stringify(seen);
-  for (const must of ["DeepSeek V4.1 Flash 1214", "Haiku 5.5", "Change model id", "Test the judge", "Show current judge"]) {
+  for (const must of ["DeepSeek V4.1 Flash 1214", "Haiku 5.5", "Change model", "Test the judge", "Show current judge"]) {
     assert.ok(text.includes(must), `missing row: ${must}`);
   }
   // Effort rows are offered for DeepSeek only; a Claude store correctly omits them.
@@ -102,20 +113,33 @@ await checkAsync("C4 choosing an effort keeps provider and model", async () => {
   assert.equal(s.current().effort, "max");
 });
 
-await checkAsync("C5 Change model id asks once and writes exactly that", async () => {
+await checkAsync("C5 Change model is a dropdown of the real models and writes the picked one", async () => {
   const s = store();
-  let asked = 0;
+  const seen = [];
   const ui = {
-    showQuickPick: async (items) => items.find((i) => i.label.includes("Change model id")),
-    showInputBox: async () => { asked += 1; return "deepseek-v4.1-flash-custom"; },
+    showQuickPick: async (items) => {
+      seen.push(items);
+      // First call: the judge menu -> pick "Change model". Second: the model dropdown -> pick Muse.
+      const model = items.find((i) => i.value === "museglimmer-30b-uncensored");
+      if (model) return model;
+      return items.find((i) => String(i.label).includes("Change model"));
+    },
+    showInputBox: async () => { throw new Error("a text box was opened; the model picker must be a dropdown"); },
     readConfig: s.readConfig,
     writeConfig: s.writeConfig,
+    readLabels: s.readLabels,
     showInformationMessage: async () => {},
     showWarningMessage: async () => {},
   };
   await judge.judgeCommand(ui);
-  assert.equal(asked, 1);
-  assert.equal(s.current().model, "deepseek-v4.1-flash-custom");
+  assert.equal(seen.length, 2, `expected the menu and the model dropdown, got ${seen.length} pickers`);
+  const dropdown = JSON.stringify(seen[1]);
+  assert.ok(dropdown.includes("Muse-Glimmer 1.5 30B Uncensored"), "the dropdown lacks a model's display name");
+  assert.ok(dropdown.includes("museglimmer-30b-uncensored"), "the dropdown lacks the model id");
+  assert.ok(dropdown.includes("DeepSeek V4.1 Flash 1214"), "the dropdown lacks the DeepSeek row");
+  assert.equal(s.current().model, "museglimmer-30b-uncensored");
+  assert.equal(s.current().judge, "qwen", "a local model must route through the qwen judge");
+  assert.equal(s.current().effort, "xhigh");
 });
 
 await checkAsync("C6 show and probe report without writing", async () => {
@@ -252,7 +276,82 @@ await checkAsync("C13 the judge menu takes the picker's name, so a provider rena
   assert.match(await labelsFor(), /DeepSeek$/, "with no snapshot the menu must fall back to the provider family, not a stale typed name");
   const source = fs.readFileSync(path.join(HERE, "flash-switch", "judge.js"), "utf8");
   assert.ok(!/V4\.1 Flash/.test(source), "judge.js types a checkpoint name again");
-  pickerNames = { "deepseek-v4.1-flash": "DeepSeek V4.1 Flash 1214", "claude-haiku-5-5": "Haiku 5.5", "qwen4-35b-a3b-uncensored": "Qwen4 35B A3B Uncensored" };
+  pickerNames = {
+    "deepseek-v4.1-flash": "DeepSeek V4.1 Flash 1214",
+    "claude-haiku-5-5": "Haiku 5.5",
+    "qwen4-35b-a3b-uncensored": "Qwen4 35B A3B Uncensored",
+    "museglimmer-30b-uncensored": "Muse-Glimmer 1.5 30B Uncensored",
+    "claude-fable-5-2": "Fable 5.2",
+  };
+});
+
+await checkAsync("C14 the model dropdown lists every snapshot model by name, the active one checked", async () => {
+  const seen = [];
+  await judge.pickModel("deepseek-v4.1-flash", {
+    showQuickPick: async (items) => { seen.push(...items); return null; },
+    readLabels,
+  });
+  const labels = seen.map((i) => i.label);
+  assert.ok(labels.some((l) => l.includes("$(check) DeepSeek V4.1 Flash 1214")), `active model not checked: ${labels.join(" | ")}`);
+  assert.ok(labels.some((l) => l.includes("Muse-Glimmer 1.5 30B Uncensored")), "snapshot model missing");
+  assert.ok(labels.some((l) => l.includes("Fable 5.2")), "claude snapshot model missing");
+  // sorted by display name
+  const names = labels.map((l) => l.replace("$(check) ", "").replace("$(circle-outline) ", ""));
+  assert.deepEqual(names, [...names].sort((a, b) => a.localeCompare(b, "en", { sensitivity: "base" })));
+  // the current model stays selectable even when the snapshot does not list it
+  let extra = [];
+  await judge.pickModel("hand-written-model", { showQuickPick: async (items) => { extra = items; return null; }, readLabels });
+  assert.ok(extra.some((i) => i.value === "hand-written-model"), "the current model vanished from the dropdown");
+  // dismissed returns ""
+  assert.equal(await judge.pickModel("x", { showQuickPick: async () => null }), "");
+});
+
+await checkAsync("C15 picking a model picks the judge that serves it and a fitting effort", async () => {
+  const pick = async (from, modelId) => {
+    const s = store(from);
+    const ui = {
+      showQuickPick: async (items) => (items.some((i) => i.value === modelId)
+        ? items.find((i) => i.value === modelId)
+        : items.find((i) => String(i.label).includes("Change model"))),
+      readConfig: s.readConfig,
+      writeConfig: s.writeConfig,
+      readLabels: s.readLabels,
+      showInformationMessage: async () => {},
+      showWarningMessage: async () => {},
+    };
+    await judge.judgeCommand(ui);
+    return s.current();
+  };
+  // claude model -> claude judge, no effort
+  let c = await pick({ judge: "deepseek", model: "deepseek-v4.1-flash", effort: "high" }, "claude-fable-5-2");
+  assert.deepEqual({ judge: c.judge, model: c.model, effort: c.effort }, { judge: "claude", model: "claude-fable-5-2", effort: "" });
+  // local model -> qwen judge with xhigh
+  c = await pick({ judge: "claude", model: "claude-haiku-5-5", effort: "" }, "qwen4-35b-a3b-uncensored");
+  assert.deepEqual({ judge: c.judge, model: c.model, effort: c.effort }, { judge: "qwen", model: "qwen4-35b-a3b-uncensored", effort: "xhigh" });
+  // deepseek model -> deepseek judge, effort fitting its scale
+  c = await pick({ judge: "qwen", model: "qwen4-35b-a3b-uncensored", effort: "xhigh" }, "deepseek-v4.1-flash");
+  assert.deepEqual({ judge: c.judge, model: c.model, effort: c.effort }, { judge: "deepseek", model: "deepseek-v4.1-flash", effort: "high" });
+  // same judge keeps a valid effort (max stays max)
+  c = await pick({ judge: "deepseek", model: "x", effort: "max" }, "deepseek-v4.1-flash");
+  assert.equal(c.effort, "max");
+  // family map
+  assert.equal(judge.judgeFamily("claude-opus-5"), "claude");
+  assert.equal(judge.judgeFamily("qwen4-35b-a3b-uncensored"), "qwen");
+  assert.equal(judge.judgeFamily("museglimmer-30b-uncensored"), "qwen");
+  assert.equal(judge.judgeFamily("deepseek-v4.1-flash"), "deepseek");
+});
+
+await checkAsync("C16 the active judge row names the model actually judging (not the preset's default)", async () => {
+  let seen = null;
+  const s = store({ judge: "qwen", model: "museglimmer-30b-uncensored", effort: "xhigh" });
+  await judge.pickJudge(s, { showQuickPick: async (items) => { seen = items; return null; } });
+  const qwenRow = seen.find((i) => i.action === "judge" && i.value === "qwen");
+  assert.ok(qwenRow, "no qwen row");
+  assert.match(qwenRow.label, /Muse-Glimmer 1\.5 30B Uncensored/, `active row: ${qwenRow.label}`);
+  assert.equal(qwenRow.description, "active");
+  // the non-active rows still name their own preset models
+  const deepseekRow = seen.find((i) => i.action === "judge" && i.value === "deepseek");
+  assert.match(deepseekRow.label, /DeepSeek V4\.1 Flash 1214/, `deepseek row: ${deepseekRow.label}`);
 });
 
 console.log(`judge command: ${pass}/${pass + fail} passed`);

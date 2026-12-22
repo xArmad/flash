@@ -148,25 +148,26 @@ async function pickJudge(values = {}, options = {}) {
   // Injected by a proof; production reads the picker's own snapshot.
   const labels = values.readLabels ? { readFile: values.readLabels } : undefined;
 
+  const rowModel = (judge) => (cfg.judge === judge ? cfg.model : JUDGES[judge].model);
   const items = [
     {
       action: "judge",
       value: "deepseek",
-      label: `$(zap) ${judgeLabel("deepseek", JUDGES.deepseek.model, labels)}`,
+      label: `$(zap) ${judgeLabel("deepseek", rowModel("deepseek"), labels)}`,
       description: cfg.judge === "deepseek" ? "active" : "OpenCode accounts, rotates on its own",
       detail: "Routed exactly like a chat: same OpenCode accounts, cooldowns and hand-over. No Claude usage. Recommended.",
     },
     {
       action: "judge",
       value: "qwen",
-      label: `$(chip) ${judgeLabel("qwen", JUDGES.qwen.model, labels)}`,
+      label: `$(chip) ${judgeLabel("qwen", rowModel("qwen"), labels)}`,
       description: cfg.judge === "qwen" ? "active" : "local Basalt server, free and private",
       detail: "The local Qwen4 35B A3B Uncensored row through the engine's routed-ask (127.0.0.1:8081): no account, no usage; the model must be loaded or loadable.",
     },
     {
       action: "judge",
       value: "claude",
-      label: `$(sparkle) ${judgeLabel("claude", JUDGES.claude.model, labels)}`,
+      label: `$(sparkle) ${judgeLabel("claude", rowModel("claude"), labels)}`,
       description: cfg.judge === "claude" ? "active" : "counts against your Claude usage",
       detail: "Through Flash's transport. Fine when OpenCode rows are all busy.",
     },
@@ -186,9 +187,9 @@ async function pickJudge(values = {}, options = {}) {
     { action: "separator", label: "$(symbol-color) More", kind: -1 },
     {
       action: "model",
-      label: "$(symbol-method) Change model id…",
+      label: "$(list-unordered) Change model…",
       description: cfg.model,
-      detail: `For a model the provider rows do not cover (judge ${cfg.judge}).`,
+      detail: "Drop-down of every model the picker lists; the judge follows the model's family (Claude → Claude transport, local → Qwen, else DeepSeek route).",
     },
     { action: "probe", label: "$(beaker) Test the judge", detail: "Make one real call and report which row answered." },
     { action: "show", label: "$(info) Show current judge", description: summarize(cfg, labels) },
@@ -217,16 +218,83 @@ async function pickJudge(values = {}, options = {}) {
   return { action: null, config: cfg };
 }
 
-/** Ask once for a free-form model id (used by "Change model id…"). */
-async function askModel(current, { showInputBox } = {}) {
-  if (typeof showInputBox !== "function") throw new Error("showInputBox is required");
-  const value = await showInputBox({
+/**
+ * The model list snapshot the provider host writes (`claude-accounts/claude-models.json`):
+ * `rows` (model id -> byok row hash, one per visible picker row) and `labels`
+ * (model id -> the picker's display name), plus the Claude model list.
+ */
+function modelSnapshot({ readFile = (p) => fs.readFileSync(p, "utf8") } = {}) {
+  try {
+    const accounts = process.env.FLASH_CLAUDE_ACCOUNTS || path.join(flashRoot(), "bridge", "claude-accounts");
+    const snap = JSON.parse(readFile(path.join(accounts, "claude-models.json")));
+    return snap && typeof snap === "object" ? snap : {};
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Every model the picker lists: [{ id, label }], sorted by the picker's own
+ * name (never a typed name, so a provider rename reaches this list too).
+ */
+function modelChoices(deps) {
+  const snap = modelSnapshot(deps);
+  const labels = snap.labels && typeof snap.labels === "object" ? snap.labels : {};
+  const ids = new Set();
+  for (const id of Object.keys(snap.rows || {})) ids.add(id);
+  for (const id of Object.keys(labels)) ids.add(id);
+  for (const m of Array.isArray(snap.models) ? snap.models : []) if (m && typeof m.id === "string") ids.add(m.id);
+  const choices = [...ids].map((id) => ({
+    id,
+    label: (typeof labels[id] === "string" && labels[id].trim()) || id,
+  }));
+  choices.sort((a, b) => a.label.localeCompare(b.label, "en", { sensitivity: "base" }) || a.id.localeCompare(b.id));
+  return choices;
+}
+
+/** The judge that can serve a model: Claude rows use the Claude transport, the local rows the engine route. */
+function judgeFamily(modelId) {
+  if (/^claude-/i.test(modelId)) return "claude";
+  if (/^(qwen4|museglimmer)/i.test(String(modelId))) return "qwen";
+  return "deepseek";
+}
+
+/** The effort a judge should carry: the stored one when it fits this judge's scale, else the judge's default. */
+function effortFor(judge, current) {
+  if (judge === "claude") return "";
+  const levels = effortLevels(judge);
+  return levels.includes(String(current || "")) ? String(current) : JUDGES[judge].effort;
+}
+
+/**
+ * The model dropdown of "Change model…": every model the picker lists, by its
+ * display name (the id in the description), the current one checked. Returns
+ * the picked model id, or "" when dismissed.
+ */
+async function pickModel(current, { showQuickPick, readLabels } = {}) {
+  if (typeof showQuickPick !== "function") throw new Error("showQuickPick is required");
+  const deps = readLabels ? { readFile: readLabels } : undefined;
+  const choices = modelChoices(deps);
+  // The current model stays selectable even if the snapshot has not listed it yet.
+  if (current && !choices.some((c) => c.id === current)) choices.unshift({ id: current, label: current });
+  const items = choices.map((c) => ({
+    label: `${c.id === current ? "$(check)" : "$(circle-outline)"} ${c.label}`,
+    description: c.id === current ? `${c.id} · active` : c.id,
+    value: c.id,
+  }));
+  const picked = await showQuickPick(items, {
     title: "Flash: Goal judge model",
-    prompt: "Model id for the selected provider",
-    value: current,
-    placeHolder: "deepseek-v4.1-flash  ·  qwen4-35b-a3b-uncensored  ·  claude-haiku-5-5",
+    placeHolder: "Pick the model that judges goals (type to filter by name or id)",
+    matchOnDescription: true,
   });
-  return typeof value === "string" && value.trim() ? value.trim() : "";
+  return picked && typeof picked.value === "string" ? picked.value : "";
+}
+
+/** The config after picking a model: the model, the judge that can serve it, and an effort that fits that judge. */
+function configForModel(cfg, modelId) {
+  const judge = judgeFamily(modelId);
+  const effort = judge === cfg.judge ? effortFor(judge, cfg.effort) : effortFor(judge, "");
+  return { judge, model: modelId, effort };
 }
 
 /** The command body: pick, act, report. Never throws at the owner. */
@@ -244,11 +312,11 @@ async function judgeCommand(ui = {}, options = {}) {
 
   if (choice.action === "show") { await showInformationMessage(`Goal judge: ${choice.says}`); return { ok: true, changed: false }; }
   if (choice.action === "model") {
-    const id = await askModel(choice.config.model, { showInputBox: ui.showInputBox });
+    const id = await pickModel(choice.config.model, { showQuickPick: ui.showQuickPick, readLabels: ui.readLabels });
     if (!id) return { ok: true, changed: false };
     const write = ui.writeConfig || writeConfig;
-    const next = write({ ...choice.config, model: id });
-    await showInformationMessage(`Goal judge model: ${next.model}`);
+    const next = write({ ...choice.config, ...configForModel(choice.config, id) });
+    await showInformationMessage(`Goal judge: ${summarize(next)}. Takes effect on the next turn.`);
     return { ok: true, changed: true, config: next };
   }
   if (choice.action === "probe") {
@@ -272,6 +340,8 @@ module.exports = {
   summarize,
   probe,
   pickJudge,
-  askModel,
+  pickModel,
+  modelChoices,
+  judgeFamily,
   judgeCommand,
 };

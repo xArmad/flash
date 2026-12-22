@@ -1,5 +1,28 @@
 # Changes
 
+## 2026-12-22 - 258ab (fix): Qwen4 calls stopped by the RAM guard ("RAM low … request stopped"); subagents failing; launcher gains --resident-budget-gib 5
+
+**Symptom (owner).** After the 00:31 fix the Qwen4 chat worked for a while, then every Qwen4 call failed and its
+subagents ("Stopped with error" / "New subagent – Couldn't start") failed while DeepSeek ones completed. 20 Qwen4
+calls: 8 errors `provider error: OpenAI Chat error: RAM low (3066–3920 MiB free < 4096 MiB guard): request stopped;
+other programs took … MiB since the engine was ready`, the rest cancelled by Cursor.
+
+**Cause.** The Basalt engine's automatic page-locked RAM complement takes *all* free RAM above its floor
+(`RAM floor 6.2 GiB of 13.9 GiB free`, `allocating 8.72 GiB page-locked cache complement`), then the engine's own
+post-load allocations and other programs growing (~2 GiB: Cursor) leave free RAM at 2–3.3 GiB — under the
+`--ram-reserve-mib 4096` guard, which on Windows stops a request after 10 s below the guard. The guard floor
+(6.3 GiB) is `reserve (4) + headroom (~2.3)`, so after load free RAM settles just above the guard; any other
+program growth trips it.
+
+**Fix.** Launchers (`start-qwen4-basalt.ps1`, `start-qwen4.ps1`) gain `-ResidentBudgetGiB` (default **5**) →
+`--resident-budget-gib 5`: the engine pins 5.00 GiB instead of 8.72 GiB (log: `RAM budget 5.00 GiB holds the
+0.79 GiB of experts the GPU cache does not hold; the prompt path's lend region takes the rest of it`), free RAM
+after load is ~7.9 GiB (was 3.35/2.13). Server restarted (pid 40120 serve / 37768 engine, 08:31 local).
+Verified on the running server: a 32K-token prompt with the TodoWrite tool passed (200, 4.7 s, 8,442 tok/s) and
+three concurrent prompts incl. 67,478 tokens all 200 (8,209 tok/s), free RAM 7.12 GiB, no RAM warnings after 08:32.
+Trade-off measured earlier: prefill 46.7K 8,994 vs 10,067 tok/s with budget 4 (slightly smaller prompt-path
+lend region); decode 770 vs 790.
+
 ## 2026-12-22 - 258aa (fix): Qwen4 in Flash failed every call ("minItems must be a non-negative integer"); lost prompt recovered
 
 **Symptom (owner).** The first prompt sent to the new Qwen4 row in Flash vanished and every retry failed

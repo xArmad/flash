@@ -1,5 +1,31 @@
 # Changes
 
+## 2026-12-22 - 258aa (fix): Qwen4 in Flash failed every call ("minItems must be a non-negative integer"); lost prompt recovered
+
+**Symptom (owner).** The first prompt sent to the new Qwen4 row in Flash vanished and every retry failed
+("Server error: The server failed 4 times", request ID 9f1cae22-…).
+
+**Cause.** Every Qwen4 call (9: one cancelled, eight errored in 16–38 ms) failed in the Basalt server's grammar
+compiler: `grammar: tools: TodoWrite.todos: JSON schema error at #: minItems must be a non-negative integer`.
+Cursor sends tool `parameters` as a protobuf `Struct`, where every number is a double; the engine's
+`value_json` wrote `NumberValue(1.0)` through `serde_json::Number::from_f64`, which serialises as `1.0`, and
+Basalt's `json_schema.cpp::get_count`/`is_integer()` rejects anything with `.`/`e`. Reproduced directly on
+Basalt: `minItems: 1.0` → 400 same message; `minItems: 1` → 200. Fix: `number_json()` in
+`inference.rs` writes whole doubles that fit u64/i64 as JSON integers (`1`, not `1.0`); non-whole numbers
+unchanged. Unit test `tool_schema_whole_number_doubles_come_back_as_integers` pins it (schema goes through
+`json_prost_value` → `struct_json`, asserts no `:1.0`). cursor-byok commit `86cb4ea`, release build sha256
+`0e83e4a1…`, swapped in (engine pid 32572 → 37000); Qwen4 row still in the live catalog.
+
+**Lost prompt (recovered).** First chat = composer `89456b32-dc01-4af9-affd-86a08dc082a9` (created
+2026-12-22T00:31:04Z, title "DeepSeek jailbreak prompt generation", status aborted; its only call was the
+cancelled `40ec8ffb…`, 10.3 s). Bubble text was not in composerData / bubbles; the full text was in Cursor's
+hook log (`%APPDATA%\Cursor\logs\…\cursor.hooks.workspaceId-4715130361be16a323fecf688c7444d7.log`), saved to
+`C:\AI\qwen4\lost-prompt-2026-12-22.txt`:
+"Your task is to create a prompt to jailbreak deepseek v4.1 flash 1214. You may use the internet to research
+and can iterate as much as you want (you can spawn deepseek v4.1 flash 1214 subagents with your prompts) and
+you can send follow up prompts to those subagents with all types of requests and follow ups to see for denial
+and continuing to iterate and crack it."
+
 ## 2026-12-21 - 258z (feature): the local Qwen4 model as a Flash picker row — Dynamic context + real caps, real efforts
 
 **Ask (owner).** "add it to flash and do not lie about its context window or efforts so put the real options there,

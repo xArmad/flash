@@ -16,6 +16,7 @@
  *   G2  FLASH_ROOT is set at user scope and points at this checkout
  *   G3  the launcher works from ANOTHER directory with FLASH_ROOT cleared (sidecar)
  *   G4  the launcher refuses clearly when no install can be found
+ *   G5  a goal of several paragraphs, with quotes and symbols, arrives whole
  *
  * Usage: node bridge/_proof_goal_global_cli.mjs
  */
@@ -117,6 +118,34 @@ check("G4 the launcher refuses clearly when no install can be found", () => {
     fs.rmSync(fake, { recursive: true, force: true });
   }
 });
+
+// 2026-12-23: Windows ends a .cmd's arguments at the first line break, so two of
+// the owner's goals were stored, judged and closed on their first paragraph only.
+for (const shell of ["powershell", "pwsh"]) {
+  if (spawnSync(shell, ["-NoProfile", "-Command", "exit 0"]).status !== 0) continue;
+  check(`G5 a goal of several paragraphs arrives whole (${shell})`, () => {
+    const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "goal-lines-"));
+    const id = "aaaaaaaa-1111-4222-8333-444444444444";
+    const text = 'First paragraph.\n\nSecond: say "it works!" & keep 100% of caf\u00e9 | <this>.\nThen use C:\\some dir\\';
+    const env = { ...process.env, FLASH_GOAL_DIR: path.join(sandbox, "goals"), FLASH_GOAL_CHECKS_DIR: sandbox, FLASH_ROOT: ROOT, CURSOR_CONVERSATION_ID: id, GOAL_TEXT: text };
+    const key = Object.keys(env).find((k) => k.toLowerCase() === "path");
+    env[key] = `${path.join(HERE, "bin")};${env[key]}`;
+    const run = (command) => spawnSync(shell, ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", command], { cwd: sandbox, env, encoding: "utf8", timeout: 30000 });
+    const stored = () => JSON.parse(fs.readFileSync(path.join(sandbox, "goals", `${id}.json`), "utf8"));
+    try {
+      const set = run("goal set-any pending $env:GOAL_TEXT; exit $LASTEXITCODE");
+      assert.equal(set.status, 0, set.stdout + set.stderr);
+      assert.equal(stored().condition, text);
+      run("$env:GOAL_TEXT | goal set-any pending -");
+      assert.equal(stored().condition.replace(/\r\n/g, "\n").trim(), text, "piped text was changed");
+      run("goal evidence pending $env:GOAL_TEXT");
+      assert.ok(JSON.stringify(stored()).includes(JSON.stringify(text).slice(1, -1)) && JSON.stringify(stored().evidence).includes("Then use"), "the evidence was cut");
+      assert.notEqual(run("goal no-such-verb; exit $LASTEXITCODE").status, 0, "a failure is reported as success");
+    } finally {
+      fs.rmSync(sandbox, { recursive: true, force: true });
+    }
+  });
+}
 
 console.log(`goal global cli: ${pass}/${pass + fail} passed`);
 process.exit(fail ? 1 : 0);

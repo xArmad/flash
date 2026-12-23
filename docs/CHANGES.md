@@ -1,5 +1,18 @@
 # Changes
 
+## 2026-12-23 - 261 (fix): a goal of several paragraphs is stored whole, not just its first line
+
+**Found** while closing the first goal run in a real chat since 259: evidence of several lines was stored as its first 18
+characters. `goal` was a `.cmd`, and Windows ends a `.cmd`'s arguments at the first line break. Goals went the same way:
+`5985661e` and `bc873203` were stored, judged and closed on their first paragraph, so the judge never saw "verify
+everything, no guess work" or "First clean up the current repo". No goal that is still active lost text this way.
+
+**Fix.** `bridge/bin/goal.ps1` beside `goal.cmd`: PowerShell picks it first, and it passes line breaks, quotes, symbols and
+piped text on unchanged. The texts installed on users' machines call `node ... goal.mjs` directly and were not affected.
+
+**Proof.** `_proof_goal_global_cli.mjs` G5 (red before). The same goal showed 260 working in a real chat: Opus 5.5, set for
+that chat, sent the next turn after an unfinished one; the global DeepSeek judge then closed it.
+
 ## 2026-12-23 - 260 (feat): any chat can have its own goal judge; the others use the global one
 
 **Ask (owner).** "I want to have a global judge and a chat-level specific judge ... the judge functionality stays the EXACT

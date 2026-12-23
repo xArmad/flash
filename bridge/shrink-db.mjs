@@ -20,29 +20,54 @@ import { renameWithRetry } from "./atomic-json.mjs";
 
 const quote = (name) => `"${name.replaceAll('"', '""')}"`;
 const pragma = (db, name) => Object.values(db.prepare(`PRAGMA ${name}`).get())[0];
+const originalOf = (file) => `${file}.before-shrink`;
+const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+/** The file, its log, and the index of the log (SQLite rebuilds that one). */
+const PARTS = ["", "-wal", "-shm"];
+const remove = (file) => PARTS.forEach((part) => fs.rmSync(`${file}${part}`, { force: true }));
 
 /**
- * The last connection to close empties the write-ahead log and deletes it, so a
- * log that stays means another program has the database open. A log left beside
- * the new file would also corrupt it.
- *
- * A program stopped a moment ago can still hold its files, and reading them then
- * is an I/O error (SQLite's code 10) that passes.
+ * Opens the database with the write lock, so nothing is saved that the copy
+ * would miss. Every refusal is waited out, whatever its code: a program stopped
+ * a moment ago still holds its files, and on 2026-12-23 that was "disk I/O
+ * error" once and "unable to open database file" the next time.
  */
-function closeLog(file, waitMs) {
+function openLocked(file, waitMs) {
   const deadline = Date.now() + waitMs;
   for (;;) {
-    let reason = "another program has the database open";
+    let db;
     try {
-      const db = new DatabaseSync(file);
-      try { db.prepare("SELECT COUNT(*) FROM sqlite_master").get(); } finally { db.close(); }
-      if (!fs.existsSync(`${file}-wal`)) return;
+      db = new DatabaseSync(file);
+      db.exec("BEGIN IMMEDIATE");
+      return db;
     } catch (error) {
-      if ((error?.errcode & 0xff) !== 10) throw error;
-      reason = error.message;
+      db?.close();
+      if (Date.now() >= deadline) throw error;
+      pause(200);
     }
-    if (Date.now() >= deadline) throw new Error(reason);
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
+  }
+}
+
+/**
+ * Renames the database, with its log if it has one: rows a killed engine saved
+ * last are only there, and a log left behind would corrupt the next file of that
+ * name. Windows refuses to rename a file SQLite has open, so this is also the
+ * check that no other program uses it.
+ */
+function moveDatabase(from, to, waitMs) {
+  try {
+    renameWithRetry(from, to, waitMs);
+  } catch (error) {
+    throw new Error(`another program has the database open (${error.code || error.message})`);
+  }
+  try {
+    if (fs.existsSync(`${from}-wal`)) renameWithRetry(`${from}-wal`, `${to}-wal`, waitMs);
+    fs.rmSync(`${from}-shm`, { force: true });
+  } catch (error) {
+    if (fs.existsSync(`${to}-wal`)) renameWithRetry(`${to}-wal`, `${from}-wal`, waitMs);
+    renameWithRetry(to, from, waitMs);
+    throw error;
   }
 }
 
@@ -62,18 +87,15 @@ function assertSame(from, copy) {
 /** Returns the sizes in bytes. Throws, with the original in place, when anything is off. */
 export function shrinkDatabase(file, { waitMs = 10_000 } = {}) {
   const copy = `${file}.shrunk`;
-  const old = `${file}.before-shrink`;
-  if (fs.existsSync(old)) throw new Error(`${old} is left from an earlier shrink; check it and delete it first`);
-  fs.rmSync(copy, { force: true });
-  closeLog(file, waitMs);
-
+  const original = originalOf(file);
+  if (PARTS.some((part) => fs.existsSync(`${original}${part}`))) {
+    throw new Error(`${original} is left from an earlier shrink; check it and delete it first`);
+  }
   const before = fs.statSync(file).size;
+  remove(copy);
   try {
-    // Holds the write lock, so nothing is saved that the copy would miss.
-    const lock = new DatabaseSync(file);
+    const lock = openLocked(file, waitMs);
     try {
-      lock.exec(`PRAGMA busy_timeout = ${waitMs}`);
-      lock.exec("BEGIN IMMEDIATE");
       const needed = (pragma(lock, "page_count") - pragma(lock, "freelist_count")) * pragma(lock, "page_size");
       const disk = fs.statfsSync(path.dirname(file));
       if (disk.bavail * disk.bsize < needed * 1.2) throw new Error(`the copy needs ${needed} bytes and the disk is too full`);
@@ -88,16 +110,15 @@ export function shrinkDatabase(file, { waitMs = 10_000 } = {}) {
     } finally {
       lock.close();
     }
-    closeLog(file, waitMs);
-    renameWithRetry(file, old, waitMs);
+    moveDatabase(file, original, waitMs);
     try {
-      renameWithRetry(copy, file, waitMs);
+      moveDatabase(copy, file, waitMs);
     } catch (error) {
-      renameWithRetry(old, file, waitMs);
+      moveDatabase(original, file, waitMs);
       throw error;
     }
   } catch (error) {
-    fs.rmSync(copy, { force: true });
+    remove(copy);
     throw error;
   }
   return { before, after: fs.statSync(file).size };
@@ -105,11 +126,19 @@ export function shrinkDatabase(file, { waitMs = 10_000 } = {}) {
 
 /** Put the original back in place of the shrunk file. False when there is none. */
 export function undoShrink(file, { waitMs = 10_000 } = {}) {
-  const old = `${file}.before-shrink`;
-  if (!fs.existsSync(old)) return false;
-  closeLog(file, waitMs);
-  renameWithRetry(old, file, waitMs);
+  const original = originalOf(file);
+  if (!fs.existsSync(original)) return false;
+  const discarded = `${file}.shrunk`;
+  remove(discarded);
+  moveDatabase(file, discarded, waitMs);
+  moveDatabase(original, file, waitMs);
+  remove(discarded);
   return true;
+}
+
+/** The shrunk file works: the original is no longer needed. */
+export function dropOriginal(file) {
+  remove(originalOf(file));
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {

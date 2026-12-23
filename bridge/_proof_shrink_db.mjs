@@ -10,7 +10,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { shrinkDatabase, undoShrink } from "./shrink-db.mjs";
+import * as shrinker from "./shrink-db.mjs";
+
+const { shrinkDatabase, undoShrink } = shrinker;
 
 if (process.argv[2] === "writer") {
   const db = new DatabaseSync(process.argv[3]);
@@ -49,6 +51,17 @@ const chats = (file) => {
   finally { db.close(); }
 };
 
+const beside = (file) => fs.readdirSync(box).filter((name) => name.startsWith(path.basename(file)));
+/** Adds a row the way a killed engine leaves it: only in the log. */
+function killedWhileSaving(file, id, text) {
+  const db = new DatabaseSync(file);
+  db.exec("PRAGMA journal_mode = WAL; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA wal_autocheckpoint = 0;");
+  db.prepare("INSERT INTO chats VALUES (?, ?)").run(id, text);
+  for (const part of ["", "-wal"]) fs.copyFileSync(`${file}${part}`, path.join(box, `held${part}`));
+  db.close();
+  for (const part of ["", "-wal"]) fs.renameSync(path.join(box, `held${part}`), `${file}${part}`);
+}
+
 check("D1 the empty space goes, every row stays, and the original is kept beside it", () => {
   const { file, db } = database();
   db.close();
@@ -62,7 +75,10 @@ check("D1 the empty space goes, every row stays, and the original is kept beside
   assert.equal(small.prepare("PRAGMA user_version").get().user_version, 7);
   assert.equal(small.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE name = 'by_text'").get().n, 1);
   small.close();
-  assert.equal(fs.existsSync(`${file}.shrunk`), false);
+  assert.deepEqual(beside(file).filter((name) => /shrunk/.test(name)), []);
+  shrinker.dropOriginal(file);
+  assert.deepEqual(beside(file).filter((name) => /before-shrink/.test(name)), []);
+  assert.deepEqual(chats(file), want);
 });
 
 check("D2 rows a killed engine left only in its log are kept", () => {
@@ -84,7 +100,7 @@ check("D3 a database that is in use is left alone", () => {
   db.exec("INSERT INTO chats VALUES (1000, 'still works')");
   db.close();
   // Listed before the read below: a read-only reader leaves its own log files.
-  assert.deepEqual(fs.readdirSync(box).filter((name) => name.startsWith(path.basename(file))), [path.basename(file)]);
+  assert.deepEqual(beside(file), [path.basename(file)]);
   assert.ok(chats(file).includes("1000:still works"));
 });
 
@@ -120,6 +136,35 @@ for (let round = 0; round < 5; round += 1) {
   try { shrinkDatabase(file); } catch (error) { refused.push(error.message); }
 }
 check("D6 the files of a program stopped a moment ago are waited for", () => assert.deepEqual(refused, []));
+
+// 2026-12-23 17:42Z: 0.85 s after the engine was stopped, opening its database
+// gave "unable to open database file"; 13 ms later nobody held it. SQLite itself
+// retries a held file for about a second, so this one is held for three.
+{
+  const { file, db } = database();
+  db.close();
+  const hold = `$f = [IO.File]::Open('${file}', 'Open', 'ReadWrite', 'None'); 'held'; Start-Sleep -Milliseconds 3000; $f.Close()`;
+  const holder = spawn("powershell", ["-NoProfile", "-Command", hold], { windowsHide: true, stdio: ["ignore", "pipe", "inherit"] });
+  await new Promise((resolve) => holder.stdout.once("data", resolve));
+  check("D7 a database nobody may open for a moment is waited for", () => {
+    shrinkDatabase(file);
+    assert.equal(chats(file).length, 50);
+  });
+  await new Promise((resolve) => (holder.exitCode === null ? holder.once("exit", resolve) : resolve()));
+}
+
+check("D8 undoing brings back the original with its own log, and nothing of the new file's", () => {
+  const { file, db } = database();
+  db.close();
+  shrinkDatabase(file);
+  killedWhileSaving(file, 2000, "written by the engine that failed");
+  killedWhileSaving(`${file}.before-shrink`, 999, "last words");
+  assert.equal(undoShrink(file), true);
+  assert.deepEqual(beside(file).filter((name) => /shrunk|before-shrink/.test(name)), []);
+  const rows = chats(file);
+  assert.equal(rows.length, 51);
+  assert.ok(rows.includes("999:last words"));
+});
 
 fs.rmSync(box, { recursive: true, force: true });
 console.log(failed ? `${failed} FAILED` : "ALL GREEN");

@@ -411,7 +411,7 @@ const DB_RELEASE_WAIT_MS = 45_000;
 
 /** The shrink, its undo and its clean-up, for the engine's own database. */
 async function databaseWork(env) {
-  const { shrinkDatabase, undoShrink } = await import("./shrink-db.mjs");
+  const { shrinkDatabase, undoShrink, dropOriginal } = await import("./shrink-db.mjs");
   const file = engineDbPath(env);
   const gb = (bytes) => `${(bytes / 2 ** 30).toFixed(2)} GB`;
   return {
@@ -421,7 +421,7 @@ async function databaseWork(env) {
       return `database shrunk from ${gb(before)} to ${gb(after)} in ${Math.round((Date.now() - started) / 1000)}s`;
     },
     undoWhileStopped: () => (undoShrink(file) ? "the database from before the shrink is back" : ""),
-    afterServing: () => { if (existsSync(`${file}.before-shrink`)) unlinkSync(`${file}.before-shrink`); },
+    afterServing: () => dropOriginal(file),
   };
 }
 

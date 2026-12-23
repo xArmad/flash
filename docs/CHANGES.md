@@ -44,9 +44,9 @@ over "waiting"; one chat or project cannot change another's goal.
 
 **Database.** Detailed logging had saved 85 GB of full requests from November 12 to 18. They are deleted; the setting now
 keeps the newest 200 calls (`detailed_logging_keeps_only_the_newest_calls`). `_swap_engine_idle.mjs --shrink-db` rewrites
-the file while the engine is stopped, checks the copy and undoes it on failure (`shrink-db.mjs`, D1-D8). **Not yet done on
-the owner's file:** the run of 16:21Z installed the engine (`048858A5`) but left the 87 GB file as it was, because another
-program kept the database open for the 10 s it waited; which one is not known. The run of 17:42Z gave up on "unable to
+the file while the engine is stopped, checks the copy and undoes it on failure (`shrink-db.mjs`, D1-D8). **Done on
+the owner's file at 18:14Z:** 87.23 GB to 5.15 GB in 36 s, `quick_check` ok, no chat, message or blob missing. It took three
+runs. The one of 16:21Z installed the engine (`048858A5`) but left the file as it was, because another program kept the database open for the 10 s it waited; which one is not known. The run of 17:42Z gave up on "unable to
 open database file" 13 ms before the stopped engine let go of its files. Now every refusal is waited out for up to 45 s
 (D6, D7), and the log no longer has to disappear first: the copy holds what is in it, it moves with the original (D8), and
 Windows refuses to rename a file SQLite has open, which is the check for other programs (D3). Rehearsed on a full copy of

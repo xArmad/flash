@@ -150,6 +150,17 @@ check("F11 the argument rule forbids double quotes, which PowerShell strips", ()
 });
 
 fs.rmSync(home, { recursive: true, force: true });
+check("F9 both commands look where install.ps1 puts Flash, and it installs both", () => {
+  installGoalCommand({ root, home });
+  installJudgeCommand({ root, home });
+  for (const name of ["goal", "judge"]) {
+    const text = fs.readFileSync(path.join(home, ".cursor", "commands", name + ".md"), "utf8");
+    assert.ok(text.includes("%LOCALAPPDATA%\\Flash"), "/" + name + " never looks in the installed folder");
+  }
+  const installer = fs.readFileSync(path.join(HERE, "install.ps1"), "utf8");
+  for (const file of ["_install_goal_command.mjs", "_install_judge_command.mjs"]) assert.ok(installer.includes(file), "install.ps1 never runs " + file);
+});
+
 fs.rmSync(root, { recursive: true, force: true });
 
 console.log(`goal command portable: ${pass}/${pass + fail} passed`);

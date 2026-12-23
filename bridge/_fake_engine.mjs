@@ -15,6 +15,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
+import { DEFAULT_PORTS } from "./engine-port.mjs";
 
 /**
  * A Claude model list for FLASH_CLAUDE_MODELS_SNAPSHOT. A Claude judge refuses
@@ -73,6 +74,11 @@ export function fakeEngine(handler, { external = { enabled: true, api_key: ENGIN
   });
   return new Promise((resolve) => server.listen(0, "127.0.0.1", () => {
     state.port = server.address().port;
+    // Windows can hand out the real engine's default port, which the net guard refuses.
+    if (Object.values(DEFAULT_PORTS).includes(state.port)) {
+      server.close(() => fakeEngine(handler, { external }).then(resolve));
+      return;
+    }
     state.base = `http://127.0.0.1:${state.port}`;
     state.env = { FLASH_GOAL_DS_PORT: String(state.port) };
     state.close = () => new Promise((r) => {

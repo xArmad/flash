@@ -269,7 +269,7 @@ export const ARCHIVE_LIMIT = Number(process.env.FLASH_GOAL_ARCHIVE_LIMIT ?? 5);
  * it, so only the DOT-ONLY and escaping cases are forced; the rest keep a literal
  * (lower-cased) stem so `goal.mjs list` stays readable.
  */
-function goalStem(conversationId) {
+export function goalStem(conversationId) {
   const id = String(conversationId || "default");
   if (/^[A-Za-z0-9._-]{1,80}$/.test(id) && !/^\.+$/.test(id)) return id.toLowerCase();
   return createHash("sha256").update(id).digest("hex").slice(0, 32);

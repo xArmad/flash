@@ -77,17 +77,27 @@ function defaultConfig() {
   return { judge, model: JUDGES[judge].model, effort: JUDGES[judge].effort };
 }
 
-/** The judge in use. The goal hook reads it through this too, so the picker cannot show another one. */
-function readConfig({ readFile = (p) => fs.readFileSync(p, "utf8") } = {}) {
-  let cfg = null;
-  try { cfg = JSON.parse(readFile(configFile())); } catch { /* none chosen yet */ }
+/** The one interpretation of a stored judge config; null when it names no known judge. */
+function normalizeConfig(cfg) {
   const judge = String(cfg?.judge || "");
-  if (!Object.prototype.hasOwnProperty.call(JUDGES, judge)) return defaultConfig();
+  if (!Object.prototype.hasOwnProperty.call(JUDGES, judge)) return null;
   return {
     judge,
     model: String(cfg.model || JUDGES[judge].model),
     effort: cfg.effort === undefined ? JUDGES[judge].effort : String(cfg.effort || ""),
   };
+}
+
+/** Read one stored judge config from `file` (the global file and a chat override use this). */
+function readConfigFile(file, { readFile = (p) => fs.readFileSync(p, "utf8") } = {}) {
+  let cfg = null;
+  try { cfg = JSON.parse(readFile(file)); } catch { /* none chosen yet */ }
+  return normalizeConfig(cfg);
+}
+
+/** The judge in use. The goal hook reads it through this too, so the picker cannot show another one. */
+function readConfig({ readFile = (p) => fs.readFileSync(p, "utf8") } = {}) {
+  return readConfigFile(configFile(), { readFile }) || defaultConfig();
 }
 
 function writeConfig(next) {
@@ -320,6 +330,21 @@ function configForModel(cfg, modelId) {
   return { judge, model: modelId, effort };
 }
 
+/**
+ * What `model <text>` changes. The text is the picker's name ("Opus 5.5") or an
+ * id. A model another judge serves brings that judge, as in the picker; an id
+ * nobody lists stays with the current judge.
+ */
+function modelRequest(cfg, text, deps) {
+  const plain = (value) => String(value).toLowerCase().replace(/[^a-z0-9]/g, "");
+  const wanted = String(text || "").trim();
+  const listed = modelChoices(deps).find((c) => plain(c.id) === plain(wanted) || plain(c.label) === plain(wanted));
+  const model = listed ? listed.id : wanted;
+  const judge = listed || /^(claude-|qwen4|museglimmer)/i.test(model) ? judgeFamily(model) : cfg.judge;
+  const change = judge === cfg.judge ? { judge, model } : { judge, model, effort: effortFor(judge, "") };
+  return { change, listed: Boolean(listed) };
+}
+
 /** The command body: pick, act, report. Never throws at the owner. */
 async function judgeCommand(ui = {}, options = {}) {
   const showInformationMessage = ui.showInformationMessage || (() => Promise.resolve());
@@ -359,6 +384,8 @@ module.exports = {
   configFile,
   defaultConfig,
   readConfig,
+  readConfigFile,
+  normalizeConfig,
   writeConfig,
   modelLabel,
   summarize,
@@ -367,5 +394,6 @@ module.exports = {
   pickModel,
   modelChoices,
   judgeFamily,
+  modelRequest,
   judgeCommand,
 };

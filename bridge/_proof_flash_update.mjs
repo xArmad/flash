@@ -300,6 +300,21 @@ await check("U14 both reloads start when both parts changed, and one that never 
   assert.deepEqual(scripts(), []);
 });
 
+await check("U16 an update refreshes /goal and /judge, and one that cannot be written never fails it", async () => {
+  const judge = 'import fs from "node:fs"; export function installJudgeCommand({ root }) { fs.writeFileSync(root + "/judge.txt", "new text"); }';
+  const goal = 'export function installGoalCommand() { throw new Error("no write access"); }';
+  const next = { "bridge/a.mjs": "new", "bridge/_install_judge_command.mjs": judge, "bridge/_install_goal_command.mjs": goal };
+  const root = install({ "bridge/a.mjs": "old" });
+  const gh = fakeGithub(release("1.0.2", next), next);
+  await runUpdate({ root, ...opts(gh) });
+  assert.equal(fs.existsSync(path.join(root, "judge.txt")), false, "a check alone wrote a command");
+  assert.equal((await runUpdate({ root, apply: true, ...opts(gh) })).applied, true);
+  assert.equal(read(root, "judge.txt"), "new text");
+  fs.rmSync(path.join(root, "judge.txt"));
+  assert.equal((await runUpdate({ root, apply: true, ...opts(gh) })).upToDate, true);
+  assert.equal(read(root, "judge.txt"), "new text", "an install the old updater brought up to date never gets the text");
+});
+
 await check("U15 rollback restores the engine too, and the version it left is not installed again", async () => {
   const EXE = "bridge/vendor/cursor-byok/cursor-byok-desktop.exe";
   const build = (version, text, engine) => {

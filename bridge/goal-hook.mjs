@@ -21,8 +21,9 @@
  *      follow-up turn so Cursor keeps going.
  *
  * Judge: FLASH_GOAL_JUDGE is a command that receives the prompt on stdin and
- * prints the answer on stdout. Without it, the judge chosen in Flash answers
- * (goal-judge.json), through the same Flash endpoints a chat uses,
+ * prints the answer on stdout. Without it, the judge chosen for this chat
+ * answers (goal-judge-chats/ override, else the global goal-judge.json),
+ * through the same Flash endpoints a chat uses,
  * so the judge is a different, cheap model from the one doing the work — exactly
  * Claude Code's "fresh model decides", not the worker grading itself.
  *
@@ -41,7 +42,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as goal from "./goal.mjs";
 import { usableEffort } from "./goal.mjs";
-import judges from "./flash-switch/judge.js";
+import { resolveJudgeConfig } from "./goal-judge-store.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -376,14 +377,14 @@ function splitCommand(text) {
   return parts;
 }
 
-/** The argv that answers: an explicit command, else the judge chosen in Flash. */
-function judgeArgv(judgeCmd) {
+/** The argv that answers: an explicit command, else the judge chosen for this chat (or global). */
+function judgeArgv(judgeCmd, conversationId) {
   const custom = judgeCmd ?? process.env.FLASH_GOAL_JUDGE;
   if (Array.isArray(custom)) return custom;
   if (custom) return splitCommand(custom);
   // Beside the goals, so a sandboxed run never reads the owner's live choice.
-  const file = path.join(path.dirname(goal.goalDir()), "goal-judge.json");
-  const cfg = judges.readConfig({ readFile: () => fs.readFileSync(file, "utf8") });
+  const baseDir = path.dirname(goal.goalDir());
+  const cfg = resolveJudgeConfig(conversationId, { baseDir });
   const args = [path.join(HERE, "goal-ask.mjs"), "--model", cfg.model];
   if (cfg.judge !== "claude") args.push(`--${cfg.judge}`);
   // goal-ask refuses a level the judge does not know, which failed every check
@@ -394,9 +395,9 @@ function judgeArgv(judgeCmd) {
 }
 
 /** Ask the judge. Returns {met, impossible, phase, reason, tokens} or throws. */
-export function askJudge(prompt, judgeCmd) {
+export function askJudge(prompt, judgeCmd, conversationId = "") {
   const timeout = Number(process.env.FLASH_GOAL_JUDGE_TIMEOUT_MS) || 120000;
-  const [exe, ...args] = judgeArgv(judgeCmd);
+  const [exe, ...args] = judgeArgv(judgeCmd, conversationId);
   const res = spawnSync(exe, args, { input: prompt, encoding: "utf8", timeout, windowsHide: true });
   if (res.error?.code === "ETIMEDOUT") throw new Error(`the judge did not answer within ${Math.round(timeout / 1000)} s`);
   if (res.error) throw new Error(`judge failed to start: ${res.error.message}`);
@@ -713,7 +714,7 @@ function runOnceCore({ conversationId, payload, judgeCmd } = {}) {
   const turn = String(turnTextFrom(payload) || "").trim() || goal.evidenceText(current);
   let verdict;
   try {
-    verdict = askJudge(goal.evaluatorPrompt(current, turn), judgeCmd);
+    verdict = askJudge(goal.evaluatorPrompt(current, turn), judgeCmd, chat);
   } catch (error) {
     return judgeFailed(chat, error, { turnKey, quotaPaused });
   }

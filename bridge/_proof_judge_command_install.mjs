@@ -55,7 +55,7 @@ check("V2 a second install reports unchanged and does not rewrite", () => {
 
 check("V4 the command names every verb and the settings file", () => {
   const text = fs.readFileSync(userFile, "utf8");
-  for (const verb of ["deepseek", "claude", "effort low", "effort high", "effort max", "model <id>", "status", "test", "goal-judge.json"]) {
+  for (const verb of ["deepseek", "claude", "effort low", "effort high", "effort max", "model <name or id>", "status", "test", "goal-judge.json"]) {
     assert.ok(text.includes(verb), `missing: ${verb}`);
   }
 });
@@ -103,10 +103,6 @@ check("V3 --remove deletes only the user-level copy", () => {
 // Leave nothing behind.
 fs.rmSync(home, { recursive: true, force: true });
 fs.rmSync(root, { recursive: true, force: true });
-
-// And the real install for this machine, reported rather than assumed.
-const live = installJudgeCommand();
-console.log("installed:", JSON.stringify(live));
 
 console.log(`judge command install: ${pass}/${pass + fail} passed`);
 process.exitCode = fail ? 1 : 0;

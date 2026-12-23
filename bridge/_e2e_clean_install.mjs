@@ -15,6 +15,8 @@
  *   E5 four OpenCode keys added through the panel API become four DeepSeek rows
  *   E6 selecting an account never touches ~/.pi (no ENOENT, no file created)
  *   E7 the doctor reports every check ok
+ *   E8 /goal and /judge are installed, look in the folder Flash is in, and a chat
+ *      can be given its own judge there
  * Keys here are fake: the rows are written from them; no request goes out.
  */
 import { spawnSync } from "node:child_process";
@@ -120,6 +122,20 @@ await check("E7", "the doctor reports every check ok", async () => {
   const real = report.findings.filter((f) => !f.ok && !needCursor.includes(f.id));
   assert(real.length === 0, real.map((f) => `${f.id}: ${f.says}`).join("; "));
   return "ok";
+});
+
+await check("E8", "/goal and /judge find this install, and a chat can have its own judge", async () => {
+  for (const [name, script] of [["goal", "goal.mjs"], ["judge", "goal-judge.mjs"]]) {
+    const text = fs.readFileSync(path.join(os.homedir(), ".cursor", "commands", `${name}.md`), "utf8");
+    assert(text.includes("%LOCALAPPDATA%\\Flash"), `/${name} never looks in %LOCALAPPDATA%\\Flash`);
+    assert(fs.existsSync(path.join(bridge, script)), `${script} is not installed`);
+  }
+  const judge = (...args) => spawnSync(process.execPath, ["--no-warnings", path.join(bridge, "goal-judge.mjs"), ...args], { encoding: "utf8", timeout: 60_000 });
+  const set = judge("chat", "claude", "--chat", "e2e-chat");
+  assert(set.status === 0, `setting a chat judge failed: ${set.stdout}${set.stderr}`);
+  const chats = JSON.parse(judge("chats").stdout);
+  assert(chats.length === 1 && chats[0].chat === "e2e-chat", `chats says ${JSON.stringify(chats)}`);
+  return "both installed";
 });
 
 const passed = results.filter((r) => r.ok).length;

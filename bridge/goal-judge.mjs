@@ -6,7 +6,7 @@
  *   node bridge/goal-judge.mjs deepseek              judge on DeepSeek (engine route)
  *   node bridge/goal-judge.mjs qwen                  judge on the local Qwen4 row (engine route)
  *   node bridge/goal-judge.mjs claude                judge on Claude Haiku
- *   node bridge/goal-judge.mjs model <id>            any model id on the chosen provider
+ *   node bridge/goal-judge.mjs model <name or id>    a model by the picker's name or its id
  *   node bridge/goal-judge.mjs effort <level>        reasoning effort (deepseek: low|high|max, qwen: low|high|xhigh)
  *   node bridge/goal-judge.mjs --probe               one live call, printed
  *
@@ -29,18 +29,20 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { renameWithRetry } from "./atomic-json.mjs";
 import judges from "./flash-switch/judge.js";
-import { usableEffort } from "./goal.mjs";
+import { currentChatId, usableEffort } from "./goal.mjs";
+import { chatJudgeFile, listChatJudges, readChatJudge, removeChatJudge } from "./goal-judge-store.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 // FLASH_GOAL_JUDGE_STATE lets a proof drive the real CLI without rewriting the
 // owner's settings file. Production always uses <bridge>/state/goal-judge.json.
 const CONFIG = process.env.FLASH_GOAL_JUDGE_STATE || path.join(HERE, "state", "goal-judge.json");
+const STATE_DIR = path.dirname(CONFIG);
 const VALID_EFFORT = ["low", "high", "max"];
 const VALID_EFFORT_QWEN = ["low", "high", "xhigh"];
 const ENGINE_JUDGES = ["deepseek", "qwen"];
 
 const JUDGES = {
-  claude: { label: "Claude Haiku 5.5 (Flash transport :8771)", env: {} },
+  claude: { label: "Claude (Flash transport :8771)", env: {} },
   deepseek: { label: "DeepSeek (the chat's own OpenCode routing)", env: { FLASH_GOAL_DS: "1", FLASH_GOAL_DS_MODEL: "deepseek-v4.1-flash" } },
   qwen: { label: "Qwen4 35B A3B Uncensored (local Basalt server, engine route)", env: { FLASH_GOAL_DS: "1", FLASH_GOAL_DS_MODEL: "qwen4-35b-a3b-uncensored" } },
 };
@@ -51,10 +53,20 @@ const JUDGES = {
  * here went stale the day OpenCode moved Flash from 1017 to 1214.
  */
 function pickerName(modelId) {
-  const accounts = process.env.FLASH_CLAUDE_ACCOUNTS || path.join(HERE, "claude-accounts");
-  const snapshot = readJson(process.env.FLASH_CLAUDE_MODELS_SNAPSHOT || path.join(accounts, "claude-models.json"));
+  const snapshot = readJson(modelListFile());
   const name = snapshot?.labels?.[modelId];
   return typeof name === "string" && name.trim() ? name.trim() : "";
+}
+
+function modelListFile() {
+  const accounts = process.env.FLASH_CLAUDE_ACCOUNTS || path.join(HERE, "claude-accounts");
+  return process.env.FLASH_CLAUDE_MODELS_SNAPSHOT || path.join(accounts, "claude-models.json");
+}
+
+/** `model <text>` against the picker's list, saying so when the text is not on it. */
+function modelRequest(cfg, text) {
+  const { change, listed } = judges.modelRequest(cfg, text, { readFile: () => fs.readFileSync(modelListFile(), "utf8") });
+  return { change, note: listed ? "" : `${JSON.stringify(text)} is not in the model list; saved exactly as typed` };
 }
 
 function readJson(file, fallback = null) {
@@ -100,10 +112,7 @@ function judgeLabel(judge, model) {
   return name ? `${name} · ${JUDGES[judge].label}` : JUDGES[judge].label;
 }
 
-function current() {
-  const cfg = readJson(CONFIG);
-  const corrupted = fs.existsSync(CONFIG) && cfg === null;
-  const value = cfg || {};
+function viewConfig(value, corrupted = false) {
   const judge = Object.hasOwn(JUDGES, String(value.judge)) ? value.judge : judges.defaultConfig().judge;
   const d = DEFAULTS[judge];
   // A value written by hand (or by an older version) has reached the request
@@ -120,13 +129,19 @@ function current() {
     ...(value.effort !== undefined && effort !== raw ? { rejectedEffort: String(value.effort) } : {}),
   };
 }
-function save(next) {
-  fs.mkdirSync(path.dirname(CONFIG), { recursive: true });
+
+function current() {
+  const cfg = readJson(CONFIG);
+  const corrupted = fs.existsSync(CONFIG) && cfg === null;
+  return viewConfig(cfg || {}, corrupted);
+}
+function saveTo(file, next, extra = {}) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
   // Fields this script does not know (written by a newer version, or by hand)
   // must survive a change to one of the three it owns: read the file back and
   // merge, so `effort low` never quietly deletes someone else's setting.
-  const onDisk = readJson(CONFIG) || {};
-  const value = { ...onDisk, ...next, at: new Date().toISOString() };
+  const onDisk = readJson(file) || {};
+  const value = { ...onDisk, ...extra, ...next, at: new Date().toISOString() };
   // View fields, never data: `rejectedEffort` is derived on read, and `corrupted`
   // was being copied from `current()` into the file on every change, so a config
   // that was once unparseable claimed to be corrupt forever after it was fixed.
@@ -135,7 +150,7 @@ function save(next) {
   // Atomic write: the hook reads this file on every judged turn, and a plain
   // writeFileSync truncates it first, so a read in that window saw a half file
   // (or an empty one) and silently fell back to Claude. rename is atomic.
-  const tmp = `${CONFIG}.${process.pid}.${Date.now()}.tmp`;
+  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
   fs.writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, "utf8");
   // The rename is atomic, but on Windows it can fail with EPERM/EBUSY while
   // another process has the target open for a moment (a hook reading it, an
@@ -144,19 +159,22 @@ function save(next) {
   try {
     // 8 s: a virus scanner once held the file for 3 s, and 5 s lost one change
     // in four. 20 s kept callers waiting on a lock that never cleared.
-    renameWithRetry(tmp, CONFIG, 8000);
+    renameWithRetry(tmp, file, 8000);
   } catch (error) {
     try { fs.rmSync(tmp, { force: true }); } catch { /* already gone */ }
     // A read-only or policy-locked config must read as a refusal, not as an
     // uncaught stack trace with a .tmp path the user cannot act on.
     const why = error?.code === "EPERM" || error?.code === "EACCES" || error?.code === "EROFS"
-      ? `cannot write ${CONFIG} (${error.code}); the file is read-only or locked by another program`
-      : `cannot save ${CONFIG}: ${error?.code || error?.message || error}`;
+      ? `cannot write ${file} (${error.code}); the file is read-only or locked by another program`
+      : `cannot save ${file}: ${error?.code || error?.message || error}`;
     const refused = new Error(why);
     refused.code = "FLASH_JUDGE_CONFIG_READONLY";
     throw refused;
   }
   return value;
+}
+function save(next) {
+  return saveTo(CONFIG, next);
 }
 
 /** One real call. It passes only on an answer the hook can use, read by the hook's own parser. */
@@ -169,6 +187,199 @@ async function probe(cfg) {
   return { ...cfg, ok, answer: res.answer?.slice(0, 80), url: res.url, row: res.row, usedEffort: res.effort, why: ok ? "" : why };
 }
 
+function becauseOf(judge) {
+  return judge === "claude"
+    ? "Claude through Flash's transport; counts against your Claude usage"
+    : judge === "qwen"
+      ? "The local Qwen4 35B A3B Uncensored row (Basalt on 127.0.0.1:8081) through the engine's routed-ask: no account, no cooldown, no usage; the model must be loaded or loadable"
+      : "DeepSeek through the engine's own route policy: the same account chain, cooldowns and hand-over a chat uses";
+}
+
+/** The chat a `chat ...` command targets: `--chat <id>` if given, else Cursor's exported chat id. */
+function parseChatRequest(argv) {
+  const rest = [argv[0] || "chat"];
+  let explicit = "";
+  let hadFlag = false;
+  for (let i = 1; i < argv.length; i += 1) {
+    const token = argv[i];
+    if (token === "--chat") {
+      hadFlag = true;
+      explicit = argv[i + 1] || "";
+      i += 1;
+      continue;
+    }
+    if (token.startsWith("--chat=")) {
+      hadFlag = true;
+      explicit = token.slice(7);
+      continue;
+    }
+    rest.push(token);
+  }
+  if (hadFlag) {
+    const chat = explicit ? currentChatId({ CURSOR_CONVERSATION_ID: explicit }) : "";
+    return chat ? { chat, rest, error: "" } : { chat: "", rest, error: `invalid --chat value ${JSON.stringify(explicit)}` };
+  }
+  return { chat: currentChatId(), rest, error: "" };
+}
+
+/** One chat's override (when usable) and the global judge it falls back to. */
+function chatState(chat) {
+  const global = current();
+  const file = chatJudgeFile(chat, { baseDir: STATE_DIR });
+  let exists = false;
+  try { exists = fs.existsSync(file); } catch { /* unknown */ }
+  const raw = exists ? readChatJudge(chat, { baseDir: STATE_DIR }) : null;
+  const override = raw ? viewConfig({ judge: raw.judge, model: raw.model, effort: raw.effort }) : null;
+  return { global, exists, raw, override, active: override || global };
+}
+
+async function chatShow(chat) {
+  const { global, exists, raw, override, active } = chatState(chat);
+  const ext = await engineExternalApi();
+  const levels = validEfforts(active.judge);
+  console.log(JSON.stringify({
+    chat,
+    scope: override ? "chat" : "global",
+    judge: active.judge,
+    model: active.model,
+    effort: active.effort,
+    ...(active.rejectedEffort !== undefined ? { rejectedEffort: active.rejectedEffort } : {}),
+    ...(active.corrupted ? { corrupted: true } : {}),
+    label: judgeLabel(active.judge, active.model),
+    because: becauseOf(active.judge),
+    globalJudge: {
+      judge: global.judge,
+      model: global.model,
+      effort: global.effort,
+      ...(global.rejectedEffort !== undefined ? { rejectedEffort: global.rejectedEffort } : {}),
+      ...(global.corrupted ? { corrupted: true } : {}),
+    },
+    chatJudge: override ? { ...override, at: raw?.at || "" } : null,
+    ...(exists && !raw ? { chatConfig: "unreadable" } : {}),
+    engineExternalApi: ext,
+    effortChoices: levels.length ? [...levels, "(empty = provider default)"] : [],
+    commands: {
+      chatProviders: Object.keys(JUDGES).filter((name) => name !== active.judge).map((name) => `node bridge/goal-judge.mjs chat ${name}`),
+      chatModel: "node bridge/goal-judge.mjs chat model <id>",
+      chatEffort: `node bridge/goal-judge.mjs chat effort <${levels.join("|") || "low|high|max"}>`,
+      chatRemove: "node bridge/goal-judge.mjs chat off",
+      chatProbe: "node bridge/goal-judge.mjs chat test",
+    },
+  }, null, 2));
+}
+
+function listChats() {
+  const rows = listChatJudges({ baseDir: STATE_DIR }).map(({ chat, judge, model, effort, at }) => {
+    const view = viewConfig({ judge, model, effort });
+    return { chat, ...view, label: judgeLabel(view.judge, view.model), at };
+  });
+  console.log(JSON.stringify(rows, null, 2));
+}
+
+/** `goal-judge.mjs chat ...` and `chats`: per-chat judge overrides, same schema as the global one. */
+async function chatCli(argv) {
+  if (argv[0] === "chats" || argv[1] === "list") {
+    listChats();
+    return;
+  }
+  const parsed = parseChatRequest(argv);
+  if (parsed.error) {
+    console.error(`goal-judge: ${parsed.error}`);
+    process.exitCode = 64;
+    return;
+  }
+  const { chat, rest } = parsed;
+  if (!chat) {
+    console.error("goal-judge: no chat id for a chat-level judge; run this inside a Cursor chat (CURSOR_CONVERSATION_ID) or pass --chat <conversation-id>");
+    process.exitCode = 64;
+    return;
+  }
+  const verb = rest[1] || "";
+  if (!verb || verb === "show" || verb === "status") {
+    await chatShow(chat);
+    return;
+  }
+  if (Object.hasOwn(JUDGES, verb)) {
+    const d = DEFAULTS[verb];
+    const file = chatJudgeFile(chat, { baseDir: STATE_DIR });
+    const saved = commitTo(file, { judge: verb, model: d.model, effort: d.effort }, { conversationId: chat });
+    if (saved) {
+      console.log(`chat judge -> ${verb} (${saved.model}${saved.effort ? `, effort ${saved.effort}` : ""}) for chat ${chat}`);
+      const ext = await engineExternalApi();
+      if (ENGINE_JUDGES.includes(verb) && !ext.enabled && (ext.hasKey || ext.why)) {
+        console.log(`engine external API: enabled=${ext.enabled}, key=${ext.hasKey} — ${verb === "qwen" ? "Qwen4" : "DeepSeek"} cannot answer until that is on (Flash settings).`);
+      }
+      console.log("This chat's judge takes effect on its next judged turn; other chats keep their own or the global judge.");
+    }
+    return;
+  }
+  if (verb === "model") {
+    const id = rest.slice(2).join(" ").trim();
+    if (!id) {
+      console.log("usage: node bridge/goal-judge.mjs chat model <name or id>");
+      process.exitCode = 64;
+      return;
+    }
+    const state = chatState(chat);
+    const base = state.active;
+    const { change, note } = modelRequest(base, id);
+    // An existing override merges like the global file; a new one carries the
+    // effective effort so only the model changes.
+    const patch = state.override ? change : { effort: base.effort, ...change };
+    const saved = commitTo(chatJudgeFile(chat, { baseDir: STATE_DIR }), patch, { conversationId: chat });
+    if (saved) {
+      console.log(`chat judge model -> ${saved.model} (judge ${saved.judge}${saved.effort ? `, effort ${saved.effort}` : ""}) for chat ${chat}`);
+      if (note) console.log(note);
+      if (base.rejectedEffort !== undefined) console.log(`ignored effort ${JSON.stringify(base.rejectedEffort)}: it is not ${validEfforts(base.judge).join(", ") || "a level this judge accepts"}`);
+    }
+    return;
+  }
+  if (verb === "effort") {
+    const state = chatState(chat);
+    const base = state.active;
+    const level = String(rest[2] || "").trim().toLowerCase();
+    const levels = validEfforts(base.judge);
+    if (!levels.length && level) {
+      console.log(`effort applies to engine-routed judges (deepseek, qwen) only; this chat's judge is ${base.judge}. Run "node bridge/goal-judge.mjs chat deepseek" or "node bridge/goal-judge.mjs chat qwen" first.`);
+      process.exitCode = 64;
+      return;
+    }
+    if (levels.length && level && !levels.includes(level)) {
+      console.log(`effort must be one of: ${levels.join(", ")} (or empty for the provider default)`);
+      process.exitCode = 64;
+      return;
+    }
+    const saved = commitTo(chatJudgeFile(chat, { baseDir: STATE_DIR }), { judge: base.judge, model: base.model, effort: level }, { conversationId: chat });
+    if (saved) console.log(`chat judge effort -> ${level || "(provider default)"} for chat ${chat}`);
+    return;
+  }
+  if (["off", "clear", "remove", "reset", "none"].includes(verb)) {
+    let existed;
+    try {
+      ({ existed } = removeChatJudge(chat, { baseDir: STATE_DIR }));
+    } catch (error) {
+      console.error(`goal-judge: this chat's judge was not removed (${error?.code || error?.message || error}); it still judges this chat`);
+      process.exitCode = 2;
+      return;
+    }
+    const global = current();
+    const summary = `${judgeLabel(global.judge, global.model)} · ${global.model}${global.effort ? ` · ${global.effort}` : ""}`;
+    console.log(existed
+      ? `chat judge removed for chat ${chat}; this chat now uses the global judge (${summary})`
+      : `no chat judge set for chat ${chat}; this chat uses the global judge (${summary})`);
+    return;
+  }
+  if (verb === "test" || verb === "--probe") {
+    const state = chatState(chat);
+    const result = await probe(state.active);
+    console.log(JSON.stringify({ chat, scope: state.override ? "chat" : "global", ...result }, null, 2));
+    if (!result.ok) process.exitCode = 1;
+    return;
+  }
+  console.log("usage: node bridge/goal-judge.mjs chat [show|claude|deepseek|qwen|model <id>|effort <level>|off|test] [--chat <id>]");
+  process.exitCode = 64;
+}
+
 const arg = process.argv[2] || "";
 const value = process.argv[3] || "";
 
@@ -179,9 +390,9 @@ const value = process.argv[3] || "";
  * trace naming a .tmp path. Nothing a caller can act on; this prints the file
  * and the reason, fails with exit 2, and returns null so the caller stops.
  */
-function commit(next) {
+function commitTo(file, next, extra = {}) {
   try {
-    return save(next);
+    return saveTo(file, next, extra);
   } catch (error) {
     if (error?.code !== "FLASH_JUDGE_CONFIG_READONLY") throw error;
     console.error(`goal-judge: ${error.message}`);
@@ -189,15 +400,16 @@ function commit(next) {
     return null;
   }
 }
+function commit(next) {
+  return commitTo(CONFIG, next);
+}
 
-if (!arg || arg === "show") {
+if (arg === "chat" || arg === "chats") {
+  await chatCli(process.argv.slice(2));
+} else if (!arg || arg === "show") {
   const cfg = current();
   const ext = await engineExternalApi();
-  const because = cfg.judge === "claude"
-    ? "Claude Haiku through Flash's transport; counts against your Claude usage"
-    : cfg.judge === "qwen"
-      ? "The local Qwen4 35B A3B Uncensored row (Basalt on 127.0.0.1:8081) through the engine's routed-ask: no account, no cooldown, no usage; the model must be loaded or loadable"
-      : "DeepSeek through the engine's own route policy: the same account chain, cooldowns and hand-over a chat uses";
+  const because = becauseOf(cfg.judge);
   console.log(JSON.stringify({
     ...cfg,
     label: judgeLabel(cfg.judge, cfg.model),
@@ -236,16 +448,18 @@ if (!arg || arg === "show") {
   // a missing value is refused instead of silently landing in the status view.
   const id = process.argv.slice(3).join(" ").trim();
   if (!id) {
-    console.log("usage: node bridge/goal-judge.mjs model <id>");
+    console.log("usage: node bridge/goal-judge.mjs model <name or id>");
     process.exitCode = 64;
   } else {
     // Only the fields this command owns are written. Spreading `cfg` (the
     // sanitised VIEW) used to replace a hand-written, invalid `effort` with ""
     // on a model change, so the owner's value vanished silently and the
     // "ignored effort" warning lost its subject.
-    const next = commit({ judge: cfg.judge, model: id });
+    const { change, note } = modelRequest(cfg, id);
+    const next = commit(change);
     if (next) {
       console.log(`judge model -> ${next.model} (judge ${next.judge}${next.effort ? `, effort ${next.effort}` : ""})`);
+      if (note) console.log(note);
       if (cfg.rejectedEffort !== undefined) console.log(`ignored effort ${JSON.stringify(cfg.rejectedEffort)}: it is not ${validEfforts(cfg.judge).join(", ") || "a level this judge accepts"}`);
     }
   }
@@ -266,6 +480,6 @@ if (!arg || arg === "show") {
     if (next) console.log(`judge effort -> ${next.effort || "(provider default)"}`);
   }
 } else {
-  console.log("usage: node bridge/goal-judge.mjs [show|claude|deepseek|qwen|model <id>|effort <level>|--probe]");
+  console.log("usage: node bridge/goal-judge.mjs [show|claude|deepseek|qwen|model <id>|effort <level>|--probe|chat <verb>|chats]");
   process.exitCode = 64;
 }

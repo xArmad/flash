@@ -713,7 +713,7 @@ await check("K goal-judge: show, both providers, model with spaces, effort forms
 
   r = await cli(["model"]);
   assert.equal(r.status, 64, "a missing model id must be refused");
-  assert.match(r.stdout, /usage: node bridge\/goal-judge\.mjs model <id>/);
+  assert.match(r.stdout, /usage: node bridge\/goal-judge\.mjs model <name or id>/);
 
   r = await cli(["effort", "low"]);
   assert.equal(r.status, 64, "effort on a Claude judge must be refused");

@@ -241,6 +241,16 @@ function changeFiles(root, saved, staged, removed) {
 }
 
 /**
+ * Write the current /goal and /judge texts, with the installers now on disk.
+ * Only install.ps1 did this, so an updated copy kept the texts it was born with.
+ */
+async function refreshCommands(root) {
+  for (const [file, name] of [["_install_goal_command.mjs", "installGoalCommand"], ["_install_judge_command.mjs", "installJudgeCommand"]]) {
+    try { (await import(pathToFileURL(path.join(root, "bridge", file)).href))[name]({ root }); } catch { /* the update itself is fine */ }
+  }
+}
+
+/**
  * One check-or-apply. Every side effect that leaves the folder is injected:
  * fetchImpl (network), spawnImpl (reload scripts) and staleReloads (what runs).
  */
@@ -277,6 +287,7 @@ export async function runUpdate({
   const upToDate = !plan.changed.length && !plan.removed.length && !plan.engine;
   const base = { ok: true, current: previous?.version || null, latest: manifest.version, ...plan, upToDate };
   if (!apply || upToDate) {
+    if (apply) await refreshCommands(root);
     if (apply && previous?.version !== manifest.version) fs.writeFileSync(statePath, JSON.stringify(manifest, null, 2));
     return { ...base, started: await reloadStale() };
   }
@@ -333,6 +344,7 @@ export async function runUpdate({
     }
     fs.writeFileSync(statePath, JSON.stringify(manifest, null, 2));
 
+    await refreshCommands(root);
     const reloads = reloadsFor(root, [...staged.keys(), ...plan.removed], plan.engine);
     const started = live ? startReloads(bridge, reloads, spawnImpl) : [];
     if (plan.engine && placeEngine(root, { swap: live, spawnImpl })) started.push("engine");

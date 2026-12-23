@@ -8,7 +8,7 @@ completion condition.
 
 Resolve `<flash>` first: the `FLASH_ROOT` environment variable, else this
 workspace if it contains `bridge/goal.mjs`, else
-`%USERPROFILE%\Documents\reversecursor`. If none has the file, answer in one
+`%LOCALAPPDATA%\Flash`, then `%USERPROFILE%\Documents\reversecursor`. If none has the file, answer in one
 sentence that Flash is not installed and change nothing.
 
 Quote the action or the condition with SINGLE quotes: PowerShell strips inner

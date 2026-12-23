@@ -1,5 +1,34 @@
 # Changes
 
+## 2026-12-23 - 260 (feat): any chat can have its own goal judge; the others use the global one
+
+**Ask (owner).** "I want to have a global judge and a chat-level specific judge ... the judge functionality stays the EXACT
+same ... multiple chats can have chat-level specific judge ... there shouldn't be any code or logic difference besides
+routing to a different judge depending on the chat's settings."
+
+**What it does.** `/judge chat opus 5.5` sets this chat's judge, `/judge chat off` returns it to the global one, `/judge`
+shows both and `/judge chats` lists every chat that has its own. Without `chat`, `/judge` and the Flash picker change the
+global judge, as before. The picker does not know which chat is open, so a chat's judge is set from inside the chat.
+
+**How.** A chat's judge is `state/goal-judge-chats/<chat>.json`, the same three fields as `goal-judge.json`, read by the same
+code (`goal-judge-store.mjs`). The hook asks for "this chat's judge, else the global one" and everything after that is the
+one path there was. A model can be named as the picker names it ("Opus 5.5", "Deepseek v4.1 flash") or by id, and the
+judge that serves it comes with it, for a chat and globally.
+
+**Who built it.** DeepSeek V4.1 Flash 1214 at Max, in its own worktree, as the test of 259: the chat that was first asked
+(b17d11be) made 374 tool calls over 98 replies with no edit and no visible text; this run made its first edit at call 59 and
+finished in 108 calls over 49 replies. It was told which files the judge lives in, the first chat was not. Review added two
+fixes: `chat model claude-opus-5-5` was stored as a DeepSeek judge, and a removal that failed was reported as done.
+
+**Also fixed.** On a user's machine `/goal` and `/judge` looked for Flash only in this repo's own folder, never in
+`%LOCALAPPDATA%\Flash` where the installer puts it; `install.ps1` never installed `/judge`; and an update never refreshed
+either text. An offline proof wrote `/judge` into the real `~/.cursor` (a draft from a worktree went live that way), and the
+fake engine could be given the real engine's default port by Windows, which failed a proof at random.
+
+**Proof.** `_proof_goal_judge_chat.mjs` C1-C10 (C9 and C10 red on the first version), `_proof_goal_command_portable.mjs` F9 and
+`_proof_flash_update.mjs` U16 (both red before), and E8 in the clean-install run. With the real judges and a throwaway goal,
+one chat was judged by Opus 5.5 and another by the global DeepSeek.
+
 ## 2026-12-23 - 259 (fix): long chats keep their context and finish their turns; updates, routing, accounts and goals repaired; releases can ship again
 
 **Ask (owner).** "Why tf is deepseek overthinking so much, is this fixable?", then "Flash is broken? ... look at it and

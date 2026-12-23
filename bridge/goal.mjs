@@ -666,6 +666,13 @@ function updateGoal(conversationId, mutate) {
   return result;
 }
 
+/** Text as its byte order mark says: PowerShell 5.1's `>` and Out-File write UTF-16. */
+function decodeText(bytes) {
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) return bytes.toString("utf16le", 2);
+  if (bytes[0] === 0xfe && bytes[1] === 0xff) return Buffer.from(bytes.subarray(0, bytes.length & ~1)).swap16().toString("utf16le", 2);
+  return bytes.toString("utf8").replace(/^\uFEFF/, "");
+}
+
 /**
  * The text of `<verb> <chat> -` (stdin) or `<verb> <chat> --file <path>`, or null
  * when the text is in the arguments. Windows caps a command line near 32,767
@@ -674,13 +681,13 @@ function updateGoal(conversationId, mutate) {
 export function readGoalText(args) {
   const [source, target] = args.slice(2);
   const stdin = () => {
-    try { return fs.readFileSync(0, "utf8"); } catch { throw new Error("nothing was piped in to read"); }
+    try { return decodeText(fs.readFileSync(0)); } catch { throw new Error("nothing was piped in to read"); }
   };
   if (source === "-" && args.length === 3) return stdin();
   if (source !== "--file") return null;
   if (!target) throw new Error("--file needs a path (use - for stdin)");
   if (target === "-") return stdin();
-  try { return fs.readFileSync(target, "utf8"); } catch (e) { throw new Error(`cannot read ${target}: ${e.code || e.message}`); }
+  try { return decodeText(fs.readFileSync(target)); } catch (e) { throw new Error(`cannot read ${target}: ${e.code || e.message}`); }
 }
 
 /**
@@ -709,14 +716,24 @@ export function assertGoalLength(text, what = "goal") {
  * exists, not what must be true. A judge given only that has no objective to
  * measure and improvises - which is exactly how a goal ended up judged against
  * "Part 35" that the owner never asked for.
+ *
+ * People also write it in quotes or backticks, as Cursor's @mention, or as a bare
+ * name. A bare name is a citation only when that file is there: "notes.md must
+ * stay short" and a file nobody has are still words.
  */
 export function citationTarget(text) {
-  const s = String(text ?? "").trim();
+  let s = String(text ?? "").trim();
+  for (let bare = ""; bare !== s;) {
+    bare = s;
+    s = s.replace(/^(["'`])([\s\S]*)\1$/, "$2").replace(/^@/, "").trim();
+  }
   // A single path, optionally with a :L<start>-L<end> span, and nothing else.
-  const m = s.match(/^([A-Za-z]:[\\/][^:*?"<>|]+?|[\\/][^:*?"<>|]+?|\.{1,2}[\\/][^:*?"<>|]+?)(?::L(\d+)(?:-L(\d+))?)?$/i);
+  const m = s.match(/^((?:[A-Za-z]:(?=[\\/]))?[^:*?"<>|\r\n]+?)(?::L(\d+)(?:-L(\d+))?)?$/i);
   if (!m) return null;
   const file = m[1].trim();
   if (!/\.[a-z0-9]{1,8}$/i.test(file)) return null; // a path must name a file
+  const rooted = /^(?:[A-Za-z]:)?[\\/]|^\.{1,2}[\\/]/.test(file);
+  if (!rooted && !fs.statSync(file, { throwIfNoEntry: false })?.isFile()) return null;
   return { file, from: m[2] ? Number(m[2]) : null, to: m[3] ? Number(m[3]) : null };
 }
 
@@ -731,7 +748,7 @@ export function resolveCitation(text, { max = MAX_CONDITION } = {}) {
   const target = citationTarget(text);
   if (!target) return null;
   let raw = "";
-  try { raw = fs.readFileSync(target.file, "utf8"); } catch { return null; }
+  try { raw = decodeText(fs.readFileSync(target.file)); } catch { return null; }
   const lines = raw.split(/\r?\n/);
   const from = target.from ?? 1;
   const to = target.to ?? lines.length;
@@ -1787,11 +1804,14 @@ export function foreignProjectScope(text, goal = null) {
 }
 
 export function amendGoal(conversationId, text, { now = Date.now() } = {}) {
-  const added = String(text ?? "").trim();
+  const typed = String(text ?? "").trim();
+  // A file named here means its text, exactly as it does for a new goal.
+  const cited = resolveCitation(typed);
+  const added = cited ? cited.condition : typed;
   if (!added) {
     return { goal: null, says: "An amendment needs the extra scope. Example: node bridge/goal.mjs amend pending \"also explore X; do not assume Y\"" };
   }
-  const resolved = resolveGoalFor(conversationId);
+  const resolved = resolveGoalFor(conversationId) || waitingGoalHere(conversationId);
   if (!resolved) {
     return { goal: null, says: "No goal set in this chat, so there is no scope to widen. Start one with /goal <objective>, then amend it." };
   }
@@ -1822,7 +1842,7 @@ export function amendGoal(conversationId, text, { now = Date.now() } = {}) {
   // Mark an amendment that reads like the agent's summary of the owner's words. It
   // is still accepted (never block the owner's scope), but the judge must be told so
   // it does not hold the owner to something they never said.
-  const paraphrase = looksParaphrased(entry.text, resolved.goal);
+  const paraphrase = cited ? [] : looksParaphrased(entry.text, resolved.goal);
   if (paraphrase.length) entry.paraphrase = paraphrase;
   let outcome = "ok";
   const goal = updateGoal(resolved.id, (current) => {
@@ -1905,6 +1925,18 @@ export function resolveGoalFor(conversationId) {
   const wanted = String(conversationId ?? "");
   if (!isPlaceholderId(wanted)) return resolveGoal(wanted);
   return ownGoalFor(wanted);
+}
+
+/**
+ * The goal `set-any pending` just stored, when Cursor exports no chat id: the next
+ * `amend pending` answered "No goal set" with that goal still waiting to be adopted.
+ * Only when a single goal waits, started from this very folder; two are not guessed.
+ */
+function waitingGoalHere(conversationId) {
+  if (!isPlaceholderId(conversationId) || currentChatId()) return null;
+  const here = normalizeWorkspace(process.cwd());
+  const waiting = activeGoals().filter((g) => isPlaceholderId(g.conversationId) && !g.boundConversationId && g.startedIn === here);
+  return waiting.length === 1 ? { id: waiting[0].conversationId, goal: waiting[0] } : null;
 }
 
 /**
@@ -2079,6 +2111,13 @@ async function main(argv) {
     if (index < textFrom && value === "--global") { globalFlag = true; return; }
     args.push(value);
   });
+  // With `--file` the owner's words are in the file, so a flag beside it is a flag.
+  if (Number.isFinite(textFrom) && args.slice(2).find((value) => !isFlag(value)) === "--file") {
+    const rest = args.splice(2);
+    json ||= rest.includes("--json");
+    globalFlag ||= rest.includes("--global");
+    args.push(...rest.filter((value) => !isFlag(value)));
+  }
   // Declared before any verb reads it: `stall` used to reference this binding
   // above its `const`, so the whole verb died with a ReferenceError instead of
   // reporting the stall.

@@ -7,7 +7,11 @@ import { writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-const GUARD = pathToFileURL(path.join(path.dirname(fileURLToPath(import.meta.url)), "_proof_net_guard.mjs")).href;
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const GUARD = pathToFileURL(path.join(HERE, "_proof_net_guard.mjs")).href;
+/** The only Flash settings a proof takes from its shell; any other is a leftover. */
+const HANDED_IN = new Set(["FLASH_TYPESCRIPT", "FLASH_GUARD_PORTS"]);
+const leftover = (name) => name === "CURSOR_CONVERSATION_ID" || (name.startsWith("FLASH_") && !HANDED_IN.has(name));
 
 /** `env` for a proof that may reach neither the live ports, the internet nor the owner's state. */
 export function offlineEnv(sandbox, base = process.env) {
@@ -15,7 +19,8 @@ export function offlineEnv(sandbox, base = process.env) {
   const auth = inBox("auth.json");
   writeFileSync(auth, JSON.stringify({ anthropic: { type: "oauth", access: "sk-ant-oat-offline-proof-fake-token", expires: Date.now() + 86_400_000 } }));
   return {
-    ...base,
+    ...Object.fromEntries(Object.entries(base).filter(([name]) => !leftover(name.toUpperCase()))),
+    FLASH_ROOT: path.resolve(HERE, ".."),
     NODE_OPTIONS: `${base.NODE_OPTIONS || ""} --import=${GUARD}`.trim(),
     FLASH_WIRE_LOG: inBox("claude-wire.log"),
     FLASH_CLAUDE_STATE: inBox("claude-desktop-state.json"),

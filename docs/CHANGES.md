@@ -1,5 +1,28 @@
 # Changes
 
+## 2026-12-23 - 262 (fix): a goal named as a file is that file, however it is written; offline proofs ignore leftover settings
+
+**Ask (owner).** "What can you do so that whatever model works on flash doesn't degrade it", then "make deepseek do the
+right thing already". Two DeepSeek runs repeated the long-goal task of 2026-12-10 on a copy of the old code and were then
+asked to use their work as the owner would. They found faults that were also live here.
+
+**Fixed (`goal.mjs`).** Each of these stored or judged the words typed instead of the file:
+- the path in quotes or backticks, with Cursor's `@`, or as a bare or relative name (13 forms; a bare name counts only when
+  that file exists, so "fix the typo in notes.md" stays a sentence);
+- `amend` with a path;
+- a UTF-16 file, which is what PowerShell 5.1's `>` writes (stored as garbage);
+- `--json` before `--file` (the flags became the goal).
+`amend pending` with no chat id exported answered "No goal set" with the goal still waiting. It now reaches the goal
+waiting in that same folder, and never picks one of two.
+
+**Left.** A `--file` whose text is only a path still opens that path: agents save what the owner typed into a file. A typed
+`amend` with no goal still exits 0 and says so (A6, A7).
+
+**Proofs.** `_proof_goal_master_prompt.mjs` skipped in silence since the owner's file was removed, so nothing guarded long
+goals here. It builds its own document now, S6-S11 are new and five of them failed on the old code. `proof-sandbox.mjs`
+drops inherited `FLASH_*` settings and the chat id, and points `FLASH_ROOT` at its own checkout
+(`_proof_offline_env.mjs`, red first).
+
 ## 2026-12-23 - 261 (fix): a goal of several paragraphs is stored whole, not just its first line
 
 **Found** while closing the first goal run in a real chat since 259: evidence of several lines was stored as its first 18

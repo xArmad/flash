@@ -13,6 +13,7 @@
  * never bumped the revision and never ran a preflight. A module that is
  * imported is listed; there is nothing to forget.
  */
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -48,6 +49,19 @@ export function liveModuleNames(entries = LIVE_ENTRIES, dir = HERE) {
     stack.push(...relativeImports(source));
   }
   return [...seen].sort();
+}
+
+/**
+ * Fingerprint of the live code in `dir`, from names and bytes only: the host
+ * reports the one it started from, and the updater compares it with the disk.
+ */
+export function liveRevision(dir = HERE) {
+  const hash = createHash("sha1");
+  for (const name of liveModuleNames(LIVE_ENTRIES, dir)) {
+    hash.update(`${name}\n`);
+    try { hash.update(readFileSync(path.join(dir, name))); } catch { hash.update("missing"); }
+  }
+  return hash.digest("hex").slice(0, 16);
 }
 
 export const HOT_RELOAD_MODULES = Object.freeze(liveModuleNames().map((name) => path.join(HERE, name)));

@@ -27,6 +27,7 @@ const MODEL_FALLBACKS_KEY: &str = "model_fallbacks";
 /// is the owner's "why aren't the subagents using the 2nd account" on
 /// 2026-11-18 (13,149 refusals on row 1 versus 12,664 answers on row 2).
 const ROUTE_COOLDOWNS_KEY: &str = "route_cooldowns";
+const GO_ROUTING_KEY: &str = "go_routing";
 
 /// Embedded default system prompts for commit message generation.
 pub const DEFAULT_COMMIT_PROMPT_ZH_CN: &str = include_str!("../../prompt/cursor/commit/zh-CN.md");
@@ -338,6 +339,31 @@ impl Store {
         self.write_setting(MODEL_FALLBACKS_KEY, &value_json).await
     }
 
+    /// The OpenCode account picked in the panel, and what follows when it runs
+    /// out. The bridge writes this row (`go-model-rows.mjs`).
+    pub async fn go_routing(&self) -> Result<GoRouting> {
+        let value = sqlx::query_scalar::<_, String>(
+            "SELECT value_json FROM service_settings WHERE setting_key = ?",
+        )
+        .bind(GO_ROUTING_KEY)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(value
+            .and_then(|value| serde_json::from_str(&value).ok())
+            .unwrap_or_default())
+    }
+
+    #[cfg(test)]
+    pub async fn set_go_routing(&self, picked: &str, mode: &str) {
+        let routing = GoRouting {
+            picked: vec![picked.to_owned()],
+            mode: mode.to_owned(),
+        };
+        self.write_setting(GO_ROUTING_KEY, &serde_json::to_string(&routing).unwrap())
+            .await
+            .unwrap();
+    }
+
     /// The persisted cooldown table, keyed by model row hash. A row with an
     /// unexpired `until_ms` is skipped by the hand-over chain, in this process
     /// and in the next one. An unreadable row is dropped rather than allowed
@@ -368,6 +394,15 @@ impl Store {
         let value_json = serde_json::to_string(&cooldowns)?;
         self.write_setting(ROUTE_COOLDOWNS_KEY, &value_json).await
     }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(default)]
+pub struct GoRouting {
+    /// The picked account's rows, one per model it serves.
+    pub picked: Vec<String>,
+    /// `off`, `order` or `smart`.
+    pub mode: String,
 }
 
 /// One remembered refusal. `until_ms` is compared against wall-clock Unix ms,

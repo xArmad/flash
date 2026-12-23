@@ -22,6 +22,7 @@
  * Exit 2 with a sentence on stderr when the judge cannot answer — the hook then
  * counts a failed evaluation (three in a row pause the goal, as in Claude Code).
  */
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -276,15 +277,28 @@ export async function engineBase() {
   return engineServiceBase();
 }
 
-/** The engine's external-API key, read through the engine's control route. */
+/**
+ * The engine's external-API key, read through the engine's control route.
+ *
+ * A new install has never set that API up, so no goal was ever judged there: it
+ * gets a key and is switched on. It listens on this machine only. An API that is
+ * off but has a key was switched off by the owner, and stays off.
+ */
 export async function engineExternalKey(base) {
-  base = base || await engineBase();
+  const url = `${base || await engineBase()}/__byok-api__/api/settings/external-api`;
+  const request = async (init = {}) => {
+    const r = await fetch(url, { ...init, signal: AbortSignal.timeout(5000) });
+    return r.ok ? await r.json() : null;
+  };
   try {
-    const r = await fetch(`${base}/__byok-api__/api/settings/external-api`, {
-      signal: AbortSignal.timeout(5000),
-    });
-    if (!r.ok) return "";
-    const cfg = await r.json();
+    let cfg = await request();
+    if (cfg && !cfg.enabled && !cfg.api_key) {
+      cfg = await request({
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ enabled: true, api_key: `flash-goal-${randomBytes(24).toString("hex")}` }),
+      });
+    }
     return cfg?.enabled && typeof cfg.api_key === "string" ? cfg.api_key : "";
   } catch {
     return "";

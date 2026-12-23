@@ -1,4 +1,6 @@
 /**
+ * @proof-kind offline
+ *
  * §69 Flash panel redesign (2026-11-05), updated for §69b's Claude-style
  * pass + Desktop/saved dedupe.
  *

@@ -54,19 +54,13 @@ const MAX_REQUEST_BYTES: usize = 8 * 1024;
 /// A `u64` of ASCII keeps `Phase` lock-free and readable straight from the
 /// beacon thread without allocating.
 const PHASE_STARTING: u64 = 0;
-const PHASE_IDLE: u64 = 1;
-const PHASE_INVOKE: u64 = 2;
-const PHASE_PROVIDER: u64 = 3;
-const PHASE_FINISH: u64 = 4;
-const PHASE_TOOL_RESULT: u64 = 5;
+const PHASE_INVOKE: u64 = 1;
+const PHASE_PROVIDER: u64 = 2;
 
 fn phase_name(phase: u64) -> &'static str {
     match phase {
-        PHASE_IDLE => "idle",
         PHASE_INVOKE => "invoke",
         PHASE_PROVIDER => "provider",
-        PHASE_FINISH => "finish",
-        PHASE_TOOL_RESULT => "tool_result",
         _ => "starting",
     }
 }
@@ -169,25 +163,12 @@ impl RuntimeBeacon {
         self.inner.phase.store(phase, Ordering::Release);
     }
 
-    pub(crate) fn set_idle(&self) {
-        self.phase(PHASE_IDLE);
-    }
-
     pub(crate) fn set_invoke(&self) {
         self.phase(PHASE_INVOKE);
     }
 
     pub(crate) fn set_provider(&self) {
         self.phase(PHASE_PROVIDER);
-    }
-
-    pub(crate) fn set_finish(&self) {
-        self.phase(PHASE_FINISH);
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn set_tool_result(&self) {
-        self.phase(PHASE_TOOL_RESULT);
     }
 
     fn status(&self) -> (bool, u64, &'static str) {

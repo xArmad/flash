@@ -24,7 +24,7 @@ process.env.FLASH_GO_ROOT = path.join(root, "go-accounts");
 process.env.FLASH_CLAUDE_ROUTING = path.join(root, "routing.json");
 process.env.FLASH_OAUTH_AUTH = path.join(root, "state", "credentials.json");
 
-const { reconcileGoRows, desiredGoRows, goRowHash, requestUrl, GO_DISPLAY } = await import("./go-model-rows.mjs");
+const { reconcileGoRows, syncGoRows, desiredGoRows, goRowHash, requestUrl, GO_DISPLAY } = await import("./go-model-rows.mjs");
 const go = await import("./go-accounts.mjs");
 const cred = await import("./credentials.mjs");
 const doctor = await import("./flash-doctor.mjs");
@@ -35,8 +35,8 @@ const check = async (name, fn) => {
   catch (error) { failed += 1; console.log(`FAIL ${name}: ${String(error?.message || error).split("\n")[0]}`); }
 };
 
-function engineDb() {
-  const db = new DatabaseSync(":memory:");
+function engineDb(file = ":memory:") {
+  const db = new DatabaseSync(file);
   db.exec(`create table model_configs (model_hash text primary key, sort_order integer, display_name text, model_type text, base_url text,
     use_full_url integer, api_key text, tooltip_data text, model_id text, reasoning_effort text, openai_endpoint text,
     openai_extra_params_enabled integer, openai_extra_params_json text, custom_headers_enabled integer, custom_headers_json text,
@@ -109,6 +109,7 @@ await check("N4 adding, selecting and forgetting a key never touches ~/.pi", asy
   const unlocked = await go.goKeysForRows();
   assert.equal(unlocked.length, 2);
   assert.equal(unlocked[1].key, "fake-opencode-key-BBBB-12345678");
+  assert.deepEqual(unlocked.map((k) => k.picked), [false, true], "the selected key is marked");
   await go.forgetGoAccount(a.id);
   assert.ok(hooked >= 3, `rows re-derived on each change (${hooked})`);
   const after = fs.existsSync(pi) ? fs.statSync(pi).mtimeMs : null;
@@ -129,6 +130,22 @@ await check("N6 the doctor redacts keys, tokens, emails, the home folder and the
   const out = doctor.redact(raw, { home: "C:\\Users\\redwa", user: "redwa" });
   for (const bad of [["sk", "ant", "oat01"].join("-"), ["GOCSPX", "abc"].join("-"), "someone@gmail.com", "redwa", ["oc", "sk", "abc"].join("_")]) assert.equal(out.includes(bad), false, `${bad} survived`);
   assert.ok(out.includes("~"), "home folder becomes ~");
+});
+
+await check("N7 the account picked in the panel and the routing mode reach the engine", async () => {
+  const file = path.join(root, "engine.db");
+  const db = engineDb(file);
+  db.exec("create table service_settings (setting_key text primary key, value_json text not null, updated_at_ms integer not null)");
+  const saved = keys(3);
+  // Picked, but not ticked as a backup: it must still answer.
+  Object.assign(saved[2], { picked: true, enabled: false });
+  const offline = { ok: false, models: new Map() };
+  await syncGoRows(saved, { dbPath: file, catalog: offline, zen: offline, mode: "smart" });
+  const routing = JSON.parse(db.prepare("select value_json from service_settings where setting_key = 'go_routing'").get().value_json);
+  assert.equal(routing.mode, "smart");
+  assert.equal(routing.picked.length, 1);
+  assert.equal(db.prepare("select api_key from model_configs where model_hash = ?").get(routing.picked[0]).api_key, saved[2].key);
+  db.close();
 });
 
 fs.rmSync(root, { recursive: true, force: true });

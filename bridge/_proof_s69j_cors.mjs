@@ -1,4 +1,6 @@
 /**
+ * @proof-kind offline
+ *
  * §69j proof — /control serves CORS headers so the workbench renderer's
  * fetch succeeds.
  *
@@ -12,8 +14,9 @@
  *
  * This proof spins up a real HTTP server on an ephemeral port, routes it
  * through the live `handleControl`, and asserts:
- *   1. GET /control from a `vscode-file://` origin returns `access-control-
- *      allow-origin: *` on a 200.
+ *   1. GET /control from the workbench's own origin names that origin in
+ *      `access-control-allow-origin` on a 200. No other origin is let in
+ *      (_proof_s74_control_security.mjs).
  *   2. The same headers appear on 404 (unknown /control/sub path) so error
  *      paths do not become opaque to the renderer.
  *   3. An OPTIONS preflight returns 204 with ACAO + allow-methods + allow-
@@ -38,22 +41,23 @@ const server = http.createServer(async (req, res) => {
 await new Promise((r) => server.listen(0, "127.0.0.1", r));
 const port = server.address().port;
 const base = `http://127.0.0.1:${port}`;
+const WORKBENCH = "vscode-file://vscode-app";
 
 const results = {};
 
 // 1 — GET /control carries ACAO ---------------------------------------------
 {
-  const r = await fetch(`${base}/control`, { headers: { Origin: "vscode-file://" } });
+  const r = await fetch(`${base}/control`, { headers: { Origin: WORKBENCH } });
   assert.equal(r.status, 200);
-  assert.equal(r.headers.get("access-control-allow-origin"), "*");
+  assert.equal(r.headers.get("access-control-allow-origin"), WORKBENCH);
   results.getControlAcao = true;
 }
 
 // 2 — 404 error path also has ACAO ------------------------------------------
 {
-  const r = await fetch(`${base}/control/does-not-exist`, { headers: { Origin: "vscode-file://" } });
+  const r = await fetch(`${base}/control/does-not-exist`, { headers: { Origin: WORKBENCH } });
   assert.equal(r.status, 404);
-  assert.equal(r.headers.get("access-control-allow-origin"), "*");
+  assert.equal(r.headers.get("access-control-allow-origin"), WORKBENCH);
   results.errorAcao = true;
 }
 
@@ -62,13 +66,13 @@ const results = {};
   const r = await fetch(`${base}/control/use`, {
     method: "OPTIONS",
     headers: {
-      Origin: "vscode-file://",
+      Origin: WORKBENCH,
       "Access-Control-Request-Method": "POST",
       "Access-Control-Request-Headers": "content-type",
     },
   });
   assert.equal(r.status, 204);
-  assert.equal(r.headers.get("access-control-allow-origin"), "*");
+  assert.equal(r.headers.get("access-control-allow-origin"), WORKBENCH);
   assert.ok(/POST/.test(r.headers.get("access-control-allow-methods") || ""));
   assert.ok(/content-type/i.test(r.headers.get("access-control-allow-headers") || ""));
   const maxAge = Number(r.headers.get("access-control-max-age"));

@@ -265,5 +265,60 @@ await check("U10 the extension's update command reports an applied update and of
   assert.match(shown[0], /WARN .*offline/);
 });
 
+await check("U13 a replacement that fails halfway puts every file back and keeps the older backup", async () => {
+  const v1 = { "bridge/a.mjs": "a1", "bridge/b.mjs": "b1" };
+  const v2 = { "bridge/a.mjs": "a2", "bridge/b.mjs": "b2" };
+  const v3 = { "bridge/a.mjs": "a3", "bridge/added.mjs": "new", "bridge/b.mjs": "b3" };
+  const root = install(v1);
+  await runUpdate({ root, apply: true, ...opts(fakeGithub(release("3.0.1", v2), v2)) });
+  const locked = path.join(root, "bridge", "b.mjs");
+  const realRename = fs.renameSync;
+  fs.renameSync = (from, to) => {
+    if (path.resolve(to) === path.resolve(locked)) throw Object.assign(new Error("EPERM: file in use"), { code: "EPERM" });
+    return realRename(from, to);
+  };
+  try { await assert.rejects(runUpdate({ root, apply: true, ...opts(fakeGithub(release("3.0.2", v3), v3)) }), /EPERM/); }
+  finally { fs.renameSync = realRename; }
+  assert.deepEqual([read(root, "bridge/a.mjs"), read(root, "bridge/b.mjs")], ["a2", "b2"], "half of the new version stayed on disk");
+  assert.equal(fs.existsSync(path.join(root, "bridge/added.mjs")), false, "a file only the failed version has stayed on disk");
+  assert.equal((await rollback(root)).ok, true, "the failed update destroyed the way back");
+  assert.deepEqual([read(root, "bridge/a.mjs"), read(root, "bridge/b.mjs")], ["a1", "b1"]);
+});
+
+await check("U14 both reloads start when both parts changed, and one that never landed is started again", async () => {
+  const scripts = () => spawned.splice(0).map((s) => s.script);
+  const next = { "bridge/flash-supervisor.mjs": "x", "bridge/claude-desktop.mjs": "x", "bridge/supervisor-code.json": SUP };
+  const root = install({ "bridge/supervisor-code.json": SUP, "bridge/flash.on": "" });
+  const gh = fakeGithub(release("3.1.0", next), next);
+  scripts();
+  await runUpdate({ root, apply: true, ...opts(gh) });
+  assert.deepEqual(scripts(), ["_reload_supervisor_now.mjs", "_reload_slot_now.mjs"]);
+  const later = await runUpdate({ root, apply: true, ...opts(gh), staleReloads: async () => ({ supervisor: false, host: true }) });
+  assert.equal(later.upToDate, true);
+  assert.deepEqual(scripts(), ["_reload_slot_now.mjs"], "the host still runs the old code and nothing reloads it");
+  await runUpdate({ root, apply: true, ...opts(gh), staleReloads: async () => ({ supervisor: false, host: false }) });
+  assert.deepEqual(scripts(), []);
+});
+
+await check("U15 rollback restores the engine too, and the version it left is not installed again", async () => {
+  const EXE = "bridge/vendor/cursor-byok/cursor-byok-desktop.exe";
+  const build = (version, text, engine) => {
+    const files = { "bridge/a.mjs": text };
+    return fakeGithub(release(version, files, { engine: { sha256: sha(engine), url: `engine-${version}` } }), files, { engine });
+  };
+  const root = install({ "bridge/a.mjs": "v1", [EXE]: "MZ one" });
+  const bad = build("4.0.0", "v2", "MZ two");
+  await runUpdate({ root, apply: true, ...opts(bad) });
+  assert.deepEqual([read(root, "bridge/a.mjs"), read(root, EXE)], ["v2", "MZ two"]);
+  await rollback(root);
+  assert.deepEqual([read(root, "bridge/a.mjs"), read(root, EXE)], ["v1", "MZ one"]);
+  const again = await runUpdate({ root, apply: true, ...opts(bad) });
+  assert.deepEqual([read(root, "bridge/a.mjs"), read(root, EXE)], ["v1", "MZ one"], "the next check put the bad version back");
+  assert.match(again.skipped || "", /rolled back/);
+  const fixed = await runUpdate({ root, apply: true, ...opts(build("4.0.1", "v3", "MZ three")) });
+  assert.equal(fixed.applied, true, "a newer version must still install");
+  assert.deepEqual([read(root, "bridge/a.mjs"), read(root, EXE)], ["v3", "MZ three"]);
+});
+
 console.log(`flash update: ${passed}/${passed + failed} passed`);
 process.exitCode = failed ? 1 : 0;

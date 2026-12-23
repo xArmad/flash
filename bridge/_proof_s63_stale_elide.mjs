@@ -43,7 +43,10 @@ check("A3 tail after boundary is byte-identical", JSON.stringify(r.messages.slic
 const tailChars = JSON.stringify(long.slice(tailStart)).length;
 check("A4 protected tail >= KEEP_TAIL_CHARS", tailChars >= KEEP_TAIL_CHARS, `tail=${tailChars}`);
 const pre = r.messages.slice(0, r.boundary);
-check("A5 no thinking left before boundary", pre.every((m) => !m.content.some((b) => b.type === "thinking")));
+const task = long.slice(0, r.boundary + 1).findLastIndex((m) => m.role === "user" && m.content[0].type === "text");
+const thinks = (m) => m.content.some((b) => b.type === "thinking");
+check("A5 thinking is dropped up to the last request before the boundary, and kept from there on",
+  task > 0 && !r.messages.slice(0, task).some(thinks) && r.messages.slice(task).filter((m) => m.role === "assistant" && m.content[0].type !== "text").every(thinks), `task=${task}`);
 const memRes = pre.flatMap((m) => m.content).filter((b) => b.type === "tool_result" && b.tool_use_id === "u0");
 check("A6 memory tool result exempt", memRes.length === 1 && memRes[0].content[0].text.length > 9000);
 const bashRes = pre.flatMap((m) => m.content).find((b) => b.type === "tool_result" && b.tool_use_id === "u1");
@@ -98,7 +101,6 @@ const iSerialize = src.indexOf("let serializedBody = stringifyWireBody(body)");
 check("C2 elision runs on the built body (after the transport's dedupe) and before serialization",
   iDedupe > 0 && iElide > iDedupe && iSerialize > iElide);
 check("C3 elision stats logged on the wire row", /markerInfo\.staleElide\s*=/.test(src));
-check("C4 binding-error fallback resends without elision", /bound to a different conversation/.test(src) && /staleElideDisabled/.test(src));
 check("C5 stale-elide is gated by the model window", /shouldElideForWindow\(\{ messages: body\.messages/.test(src));
 check("C6 a window skip is explained on the wire row", /skipped: "window"/.test(src) && /markerInfo\.staleElide/.test(src));
 

@@ -158,7 +158,6 @@ await check("R2-2b every mutator refuses to resurrect a cleared goal", async () 
     pauseGoal: (c) => g.pauseGoal(c, "late pause"),
     linkBoundGoal: (c) => g.linkBoundGoal(c, "C:\\Users\\armad\\Documents\\reversecursor"),
     revertGoal: (c) => g.revertGoal(c),
-    rememberCheck: (c) => g.rememberCheck(c, { met: false, reason: "late check" }),
     clearGoal: (c) => g.clearGoal(c),
   };
   const failed = [];

@@ -11,7 +11,7 @@ pub(crate) fn estimate_context_tokens(prompt: &PromptSpec, messages: &[Projected
 }
 
 /// The context estimate at a chosen text density; 4 is the prose default, and
-/// Gemini rows pass [`DENSE_CHARS_PER_TOKEN`].
+/// non-Claude rows pass [`DENSE_CHARS_PER_TOKEN`].
 pub(crate) fn estimate_context_tokens_at(
     prompt: &PromptSpec,
     messages: &[ProjectedMessage],
@@ -90,10 +90,6 @@ fn estimate_message_tokens_at(message: &ProjectedMessage, chars_per_token: u64) 
     TOKENS_PER_MESSAGE_OVERHEAD.saturating_add(content)
 }
 
-fn estimate_parts_tokens(parts: &[ContentPart]) -> u64 {
-    estimate_parts_tokens_at(parts, 4)
-}
-
 fn estimate_parts_tokens_at(parts: &[ContentPart], chars_per_token: u64) -> u64 {
     parts.iter().fold(0_u64, |total, part| {
         let tokens = match part {
@@ -106,20 +102,12 @@ fn estimate_parts_tokens_at(parts: &[ContentPart], chars_per_token: u64) -> u64 
     })
 }
 
-fn estimate_json_tokens(value: &impl serde::Serialize) -> u64 {
-    serde_json::to_string(value)
-        .map(|value| estimate_text_tokens(&value))
-        .unwrap_or_default()
-}
-
-fn estimate_text_tokens(text: &str) -> u64 {
-    estimate_text_tokens_at(text, 4)
-}
-
-/// Characters per token to assume when measuring text. Four suits English prose;
-/// this project's chats measure about two for their code-and-JSON heavy content
-/// (claude-wire promptChars / contextTokens, 2026-11-22: 2.04).
-pub(crate) const DENSE_CHARS_PER_TOKEN: u64 = 2;
+/// Characters per token assumed for non-Claude rows. Measured 2026-12-22 over 97
+/// DeepSeek chats against the provider's own count: median 3.65, lowest 2.86, so
+/// three puts the estimate at 0.99 to 1.56 of the real size. The old value, two,
+/// came from requests that carried every tool result twice. A chat denser than
+/// this is corrected from its own measured size (`undercount_permille`).
+pub(crate) const DENSE_CHARS_PER_TOKEN: u64 = 3;
 
 fn estimate_text_tokens_at(text: &str, chars_per_token: u64) -> u64 {
     let text = text.trim();
@@ -131,27 +119,6 @@ fn estimate_text_tokens_at(text: &str, chars_per_token: u64) -> u64 {
         .div_ceil(chars_per_token.max(1))
         .saturating_add(text.bytes().filter(|byte| *byte == b'\n').count() as u64)
         .max(1)
-}
-
-/// The context estimate the history trim uses for a Gemini row. Gemini tokens
-/// are counted at [`DENSE_CHARS_PER_TOKEN`]: a chat that measured 883,616 tokens
-/// by the 4-chars estimate was 1,049,815 real tokens and Google refused it
-/// ("input token count exceeds the maximum ... 1048576", 2026-11-30, 16 chats).
-pub(crate) fn estimate_context_tokens_for_gemini(
-    prompt: &PromptSpec,
-    messages: &[ProjectedMessage],
-) -> u64 {
-    let instructions = estimate_text_tokens_at(&prompt.instructions, DENSE_CHARS_PER_TOKEN);
-    let tools = prompt.tools.iter().fold(0_u64, |total, tool| {
-        total.saturating_add(
-            serde_json::to_string(tool)
-                .map(|value| estimate_text_tokens_at(&value, DENSE_CHARS_PER_TOKEN))
-                .unwrap_or_default(),
-        )
-    });
-    instructions
-        .saturating_add(tools)
-        .saturating_add(estimate_projected_messages_tokens_at(messages, DENSE_CHARS_PER_TOKEN))
 }
 
 pub(crate) fn estimate_projected_messages_tokens_at(messages: &[ProjectedMessage], chars_per_token: u64) -> u64 {

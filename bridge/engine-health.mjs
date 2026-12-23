@@ -1,4 +1,8 @@
 import { execFile } from "node:child_process";
+import { openSync } from "node:fs";
+import path from "node:path";
+import { engineServicePort } from "./engine-port.mjs";
+import { rotateLog } from "./log-rotate.mjs";
 import { getJson } from "./slot-health.mjs";
 
 /**
@@ -43,7 +47,6 @@ import { getJson } from "./slot-health.mjs";
  * deadline, and the ports are cached at adoption and re-read only after a
  * failed probe.
  */
-export const ENGINE_API_PORT = 55613;
 export const ENGINE_HEALTH_PATH = "/__byok-api__/healthz";
 const NETSTAT_TIMEOUT_MS = 2000;
 
@@ -91,19 +94,26 @@ export function runNetstat({ timeoutMs = NETSTAT_TIMEOUT_MS, exec = execFile } =
 }
 
 /**
- * The ports one pid is LISTENING on in a recorded netstat table.
+ * Every listening socket in a recorded netstat table.
  *
  * Pure, so a proof drives it with the exact text Windows prints.
  * "  TCP    127.0.0.1:54370        0.0.0.0:0              LISTENING       47532"
+ * A listener is known by its empty remote address: Windows translates the
+ * state word, so matching LISTENING finds nothing on a German or French PC.
  */
+export function parseListeners(table) {
+  const rows = [];
+  for (const line of String(table || "").split(/\r?\n/)) {
+    const match = line.match(/^\s*TCP\s+\S+:(\d+)\s+(?:0\.0\.0\.0|\[::\]):0\s.*\s(\d+)\s*$/);
+    if (match) rows.push({ port: Number(match[1]), pid: Number(match[2]) });
+  }
+  return rows;
+}
+
+/** The ports one pid is listening on in a recorded netstat table. */
 export function parseListeningPorts(table, pid) {
   if (!Number.isInteger(pid) || pid <= 0) return [];
-  const ports = [];
-  for (const line of String(table || "").split(/\r?\n/)) {
-    const match = line.match(/^\s*TCP\s+\S+:(\d+)\s+\S+\s+LISTENING\s+(\d+)\s*$/);
-    if (match && Number(match[2]) === pid) ports.push(Number(match[1]));
-  }
-  return ports;
+  return parseListeners(table).filter((row) => row.pid === pid).map((row) => row.port);
 }
 
 /**
@@ -122,6 +132,48 @@ export async function listListeningPorts(pid, { run = null } = {}) {
     return [];
   }
   return parseListeningPorts(out, pid);
+}
+
+/** Image name of a live process ("node.exe"), or "" when it is gone. */
+export function processName(pid, { exec = execFile } = {}) {
+  if (!Number.isInteger(pid) || pid <= 0) return Promise.resolve("");
+  return new Promise((resolve) => {
+    exec(
+      "tasklist",
+      ["/FI", `PID eq ${pid}`, "/FO", "CSV", "/NH"],
+      { encoding: "utf8", windowsHide: true, timeout: 5000 },
+      (error, stdout) => {
+        const match = String(stdout || "").match(/^"([^"]+)","(\d+)"/m);
+        resolve(!error && match && Number(match[2]) === pid ? match[1] : "");
+      },
+    );
+  });
+}
+
+/**
+ * The engine that is already listening on one of `ports`, or 0.
+ *
+ * The lookup used to ask for 54370 only. The engine takes another port when
+ * that one is busy, so after a supervisor restart the live engine on 60579 was
+ * not found, nothing watched it, and a second one was started beside it.
+ */
+export async function findEnginePid(ports, { run = runNetstat, nameOf = processName } = {}) {
+  const owners = new Set(parseListeners(await run()).filter((row) => ports.includes(row.port)).map((row) => row.pid));
+  for (const pid of owners) {
+    if (/^cursor-byok-desktop(\.exe)?$/i.test(await nameOf(pid))) return pid;
+  }
+  return 0;
+}
+
+/**
+ * The file the engine's own output goes to, opened for appending. It keeps the
+ * panic or abort message of a silent death (two on 2026-11-29). One older file
+ * is kept; without a limit it reached 440 MB in 23 days.
+ */
+export function openEngineLog(dir) {
+  const file = path.join(dir, "engine-stderr.log");
+  rotateLog(file, { maxBytes: 50 * 1024 * 1024, keep: 1 });
+  return openSync(file, "a");
 }
 
 /**
@@ -165,7 +217,7 @@ export function createEnginePorts({ list = listListeningPorts, ttlMs = 10 * 60_0
   };
 }
 
-export async function probeEngineHealth(timeoutMs = 1500, port = ENGINE_API_PORT) {
+export async function probeEngineHealth(timeoutMs, port) {
   const answer = await getJson(`http://127.0.0.1:${port}${ENGINE_HEALTH_PATH}`, timeoutMs, 4096);
   return answer.status > 0 && answer.status < 500;
 }
@@ -187,7 +239,7 @@ export async function probeEngineHealth(timeoutMs = 1500, port = ENGINE_API_PORT
  * that is merely stale must not cost a healthy engine its life, and a failed
  * probe is the only moment a second netstat is worth spending.
  */
-export async function probeEnginePid(pid, { timeoutMs = 1500, listPorts = null, fallbackPort = ENGINE_API_PORT } = {}) {
+export async function probeEnginePid(pid, { timeoutMs = 1500, listPorts = null, fallbackPort = 0 } = {}) {
   const ask = async (options) => {
     let ports = [];
     try {
@@ -195,9 +247,9 @@ export async function probeEnginePid(pid, { timeoutMs = 1500, listPorts = null, 
     } catch {
       ports = [];
     }
-    // No discovery (netstat failed, or the engine has not bound yet): fall
-    // back to the configured port rather than calling a healthy engine dead.
-    for (const port of ports.length ? ports : [fallbackPort]) {
+    // No discovery (netstat failed, or the engine has not bound yet): ask the
+    // port the engine recorded rather than calling a healthy engine dead.
+    for (const port of ports.length ? ports : [fallbackPort || (await engineServicePort())]) {
       if (await probeEngineHealth(timeoutMs, port)) return true;
     }
     return false;

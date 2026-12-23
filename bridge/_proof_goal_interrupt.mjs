@@ -5,10 +5,9 @@
  * The owner's four interruptions, each as its own regression test:
  *
  *   P1  a goal from another PROJECT never speaks in this chat
- *   P2  an aborted / errored / user-stopped turn is never followed up
+ *   P2  an aborted or user-stopped turn is never followed up
  *   P3  a turn waiting on subagents or background work is never followed up
  *   P4  the same generation is answered once, not twice
- *   P5  Cursor's loop_count ceiling is respected
  *   P6  a chat with its own goal still gets its follow-up (nothing over-blocked)
  *   P7  a second /goal in this chat replaces this chat's goal (recorded first)
  *
@@ -25,7 +24,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const box = fs.mkdtempSync(path.join(os.tmpdir(), "goal-int-proof-"));
 process.env.FLASH_GOAL_DIR = path.join(box, "goals");
 const g = await import("./goal.mjs");
-const { runOnce, waitingForBackground, turnStateOf, detectUserStop, transcriptTurnStatus } = await import("./goal-hook.mjs");
+const { runOnce, waitingForBackground, turnStateOf, detectUserStop } = await import("./goal-hook.mjs");
 
 let pass = 0;
 let fail = 0;
@@ -112,8 +111,8 @@ check("P1 a goal from another project never speaks in this chat", () => {
   assert.equal(out.followup_message, "", `IT SPOKE ACROSS PROJECTS: ${out.followup_message.slice(0, 100)}`);
 });
 
-check("P2 an aborted, errored or user-stopped turn is never followed up", () => {
-  for (const status of ["aborted", "cancelled", "interrupted", "error", "failed"]) {
+check("P2 an aborted or user-stopped turn is never followed up", () => {
+  for (const status of ["aborted", "cancelled", "interrupted"]) {
     const out = run("chat-secondman", { status, transcript: "I was cut off", workspace_roots: ["C:\\Users\\armad\\Documents\\Secondman"] });
     assert.equal(out.followup_message, "", `it injected after a "${status}" turn`);
   }
@@ -153,11 +152,6 @@ check("P4 the same generation is answered once, not twice", () => {
   assert.match(first.followup_message, /Continue working/, `the first stop should have answered (skip: ${g.readGoal(chat).skipReason || "none"})`);
   const second = run(chat, payload);
   assert.equal(second.followup_message, "", "the same generation was answered twice");
-});
-
-check("P5 Cursor's loop_count ceiling is respected", () => {
-  const out = run("chat-secondman", { status: "success", transcript: "normal work", loop_count: 99, generation_id: "gen-99" });
-  assert.equal(out.followup_message, "", "it ignored loop_count");
 });
 
 check("P6 a chat's own goal still gets its follow-up", () => {

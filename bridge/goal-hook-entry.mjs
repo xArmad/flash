@@ -92,10 +92,10 @@ function conversationIds(p) {
  * goal in one chat inject its continue-prompt into a different chat.
  */
 async function pickGoal(ids) {
-  const { readGoal } = await import("./goal.mjs");
+  const { awaitsJudge, readGoal } = await import("./goal.mjs");
   for (const id of ids) {
     const g = readGoal(id);
-    if (!g || g.status !== "active") continue;
+    if (!g || (g.status !== "active" && !awaitsJudge(g))) continue;
     // A goal bound to a different conversation never speaks into this one.
     if (g.boundConversationId && String(g.boundConversationId) !== String(id)) continue;
     return { id, goal: g };

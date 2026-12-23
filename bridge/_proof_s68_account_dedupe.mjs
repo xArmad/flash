@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 /**
+ * @proof-kind offline
+ *
  * §68 proof — one row per Claude account, plan re-read, dead login marked.
  * Pure functions + a temp accounts dir; no network, no live account touched.
  */

@@ -62,6 +62,13 @@ const TEST_DOUBLES = [
   "RefusesTheRequest",
   // inference.rs: `InferenceRegistry::ask`'s quota double (records llm_calls).
   "RecordingQuotaProvider",
+  // inference.rs: a reply that thinks before it calls a tool.
+  "ThinkingProvider",
+  // routing_tests.rs: scripted events, a slow reply, and two kinds of failure.
+  "FakeEvents",
+  "FakeSlow",
+  "FakeStartThenError",
+  "FakeUpstreamFault",
   // live_two_go_accounts.rs: the hand-run, #[ignore]d live proof's doubles.
   "Recording",
   "RowRoutingProvider",

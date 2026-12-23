@@ -1,43 +1,45 @@
 /**
  * @proof-kind offline
- * §132 2026-11-13 — legacy Claude 4.5 rows must not send xhigh.
+ * §132 2026-11-13 — the 4.5 models and effort.
  *
- * Owner report: Opus 4.5 / Haiku 4.5 rows can still answer 400
- * "This model does not support effort level 'xhigh'. Supported levels:
- * high, low, max, medium." The §117 legacy branch only removed
- * output_config when the request carried a thinking block, so a body
- * without `thinking` kept the row's unsupported xhigh. FAMILY_FACTS owns
- * the supported effort, and the single facts-driven clamp in apiRequestBody
- * must cover both request shapes while leaving 4.6 and 5-series unchanged.
+ * Opus 4.5 takes low, medium and high, alongside a thinking budget (Anthropic's
+ * effort page). Flash dropped the level whenever thinking was on, which is
+ * every chat, so low and high sent the same request. Haiku 4.5 publishes no
+ * effort at all, so none may be sent.
  */
 import assert from "node:assert/strict";
 import { apiRequestBody } from "./claude-desktop.mjs";
 
-const base = (model, extra = {}) => apiRequestBody({
+const send = (model, effort, extra = {}) => apiRequestBody({
   model,
   max_tokens: 1024,
   messages: [{ role: "user", content: "hi" }],
-  output_config: { effort: "xhigh" },
+  output_config: { effort },
   ...extra,
 });
 
-for (const model of ["claude-opus-4-5-20251101", "claude-haiku-4-5-20251001"]) {
-  const plain = base(model);
-  assert.equal(plain.output_config?.effort, "high", `${model}: no-thinking request must clamp xhigh to high`);
+const opus = "claude-opus-4-5-20251101";
+const haiku = "claude-haiku-4-5-20251001";
+const adaptive = { thinking: { type: "adaptive" } };
+const budget = { thinking: { type: "enabled", budget_tokens: 4096 } };
 
-  const adaptive = base(model, { thinking: { type: "adaptive" } });
-  assert.equal(adaptive.thinking?.type, "enabled", `${model}: adaptive thinking must become legacy enabled`);
-  assert.equal(adaptive.output_config, undefined, `${model}: legacy thinking request must omit effort`);
+for (const level of ["low", "medium", "high"]) {
+  for (const shape of [{}, adaptive, budget]) {
+    assert.equal(send(opus, level, shape).output_config?.effort, level, `Opus 4.5 lost ${level} with ${JSON.stringify(shape)}`);
+  }
+}
+assert.equal(send(opus, "xhigh").output_config?.effort, "high", "Opus 4.5 refuses xhigh, so it becomes high");
 
-  const enabled = base(model, { thinking: { type: "enabled", budget_tokens: 4096 } });
-  assert.equal(enabled.thinking?.budget_tokens, 4096, `${model}: caller's legacy budget must survive`);
-  assert.equal(enabled.output_config, undefined, `${model}: enabled thinking request must omit effort`);
+for (const shape of [{}, adaptive, budget]) {
+  assert.equal(send(haiku, "high", shape).output_config, undefined, `Haiku 4.5 was sent an effort with ${JSON.stringify(shape)}`);
 }
 
-const sonnet46 = base("claude-sonnet-4-6");
-assert.equal(sonnet46.output_config?.effort, "high", "Sonnet 4.6 must keep its existing high clamp");
+for (const model of [opus, haiku]) {
+  assert.equal(send(model, "high", adaptive).thinking?.type, "enabled", `${model}: adaptive thinking must become a budget`);
+  assert.equal(send(model, "high", budget).thinking?.budget_tokens, 4096, `${model}: the caller's own budget must survive`);
+}
 
-const opus55 = base("claude-opus-5-5");
-assert.equal(opus55.output_config?.effort, "xhigh", "Opus 5.5 must keep xhigh");
+assert.equal(send("claude-sonnet-4-6", "xhigh").output_config?.effort, "high", "Sonnet 4.6 has no xhigh");
+assert.equal(send("claude-opus-5-5", "xhigh").output_config?.effort, "xhigh", "Opus 5.5 must keep xhigh");
 
-console.log("§132 legacy effort: 8/8");
+console.log("§132 effort on the 4.5 models: passed");

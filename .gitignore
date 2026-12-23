@@ -52,6 +52,8 @@
 /bridge/*.out
 /bridge/claude-desktop-state.json
 /bridge/flash-engine-state.json
+# Written and deleted by an engine swap (_swap_engine_idle.mjs)
+/bridge/engine-handoff.json
 /bridge/outcomes-today.json
 /bridge/*-result.txt
 /bridge/*-prompt.txt

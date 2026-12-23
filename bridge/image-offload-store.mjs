@@ -35,38 +35,42 @@ function load() {
   return loaded;
 }
 
-export const offloadCache = {
-  get(key) {
-    return load().get(key);
-  },
-  set(key, entry) {
-    const map = load();
-    map.set(key, { ...entry, at: Date.now() });
-    while (map.size > MAX_ENTRIES) map.delete(map.keys().next().value);
-    dirty = true;
-  },
-  forget(keys) {
-    const map = load();
-    for (const key of keys) map.delete(key);
-    dirty = true;
-  },
-  clear() {
-    load().clear();
-    dirty = true;
-  },
-  flush() {
-    if (!dirty) return;
-    dirty = false;
-    try {
-      writeJsonFile(CACHE_PATH, { version: 1, entries: Object.fromEntries(load()) });
-    } catch {
+/**
+ * The uploaded files of one login. A file belongs to the login that uploaded
+ * it: sent with another one it is "not found", and the refusal used to throw
+ * away every other chat's uploads too. `owner` is "" for the subscription.
+ */
+export function offloadCacheFor(owner = "") {
+  const own = (key) => (owner ? `${owner}:${key}` : key);
+  return {
+    get: (key) => load().get(own(key)),
+    set(key, entry) {
+      const map = load();
+      map.set(own(key), { ...entry, at: Date.now() });
+      while (map.size > MAX_ENTRIES) map.delete(map.keys().next().value);
       dirty = true;
-    }
-  },
-};
+    },
+    clear() {
+      const map = load();
+      for (const key of [...map.keys()]) {
+        if (owner ? key.startsWith(`${owner}:`) : !key.includes(":")) map.delete(key);
+      }
+      dirty = true;
+    },
+    flush() {
+      if (!dirty) return;
+      dirty = false;
+      try {
+        writeJsonFile(CACHE_PATH, { version: 1, entries: Object.fromEntries(load()) });
+      } catch {
+        dirty = true;
+      }
+    },
+  };
+}
 
 /** Uploader bound to one credential (an OAuth token or a Console key). */
-export function makeUploader({ token, apiKey = false, fetchImpl = fetch }) {
+export function makeUploader({ token, apiKey = false, signal = null, fetchImpl = fetch }) {
   return async function upload({ bytes, mediaType }) {
     const form = new FormData();
     const ext = String(mediaType || "image/png").split("/")[1] || "png";
@@ -77,7 +81,7 @@ export function makeUploader({ token, apiKey = false, fetchImpl = fetch }) {
       "anthropic-beta": apiKey ? FILES_BETA : `oauth-2025-04-20,${FILES_BETA}`,
       ...(apiKey ? { "x-api-key": token } : { authorization: `Bearer ${token}` }),
     };
-    const response = await fetchImpl(FILES_URL, { method: "POST", headers, body: form, signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS) });
+    const response = await fetchImpl(FILES_URL, { method: "POST", headers, body: form, signal: AbortSignal.any([AbortSignal.timeout(UPLOAD_TIMEOUT_MS), ...(signal ? [signal] : [])]) });
     const data = await response.json().catch(() => ({}));
     if (!response.ok || !data?.id) {
       throw new Error(`file upload ${response.status} ${String(data?.error?.message || "").slice(0, 120)}`);

@@ -67,3 +67,26 @@ export function charsPerTokenMeter(initial = DEFAULT_CHARS_PER_TOKEN) {
     },
   };
 }
+
+/** What one image costs, in chars (~1.6K tokens). Its base64 is bytes, not tokens. */
+const IMAGE_CHARS = 6_000;
+
+/** How many of the messages' JSON chars are image bytes the model never reads as text. */
+export function imageExcess(messages) {
+  let excess = 0;
+  const visit = (blocks) => {
+    if (!Array.isArray(blocks)) return;
+    for (const block of blocks) {
+      if (block?.type === "tool_result") visit(block.content);
+      const data = block?.type === "image" && block.source?.type === "base64" ? block.source.data : "";
+      if (typeof data === "string" && data.length > IMAGE_CHARS) excess += data.length - IMAGE_CHARS;
+    }
+  };
+  for (const message of messages || []) visit(message?.content);
+  return excess;
+}
+
+/** The chars of `messages` that count toward the model's window. */
+export function contextChars(messages) {
+  return JSON.stringify(messages || []).length - imageExcess(messages);
+}

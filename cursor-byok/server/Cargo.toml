@@ -66,9 +66,6 @@ protoc-bin-vendored = "3"
 flate2 = "1"
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
-# `start_paused` drives the network hold's backoff on a fake clock, so the
-# 20-minute-outage proof asserts the real cap without waiting 20 minutes.
-tokio = { version = "1", features = ["test-util"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }

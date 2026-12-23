@@ -103,6 +103,14 @@ fn http_fault(source: &reqwest::Error) -> TransportFault {
 /// `Provider` message, so both shapes are read here as well.
 fn provider_message_fault(message: &str) -> Option<TransportFault> {
     let lower = message.to_ascii_lowercase();
+    // An HTTP status is an answer. Its body is not searched for network words:
+    // a request id can spell "tls". The local bridge's own "fetch failed" is the
+    // exception, because there the network behind the bridge is down.
+    let answer = lower.trim_start_matches("provider error: ");
+    let head = answer.split_once(": ").map_or(answer, |(head, _)| head);
+    if let Some(status) = crate::provider::failure::status_in_head(head) {
+        return (status == 502 && lower.contains("fetch failed")).then_some(TransportFault::NoAnswer);
+    }
     if lower.contains("provider stream idle timeout") {
         return Some(TransportFault::NoAnswer);
     }
@@ -396,6 +404,8 @@ mod tests {
             "OpenAI Chat 402 Payment Required: {\"error\":{\"message\":\"Insufficient balance\"}}",
             "OpenAI Chat 429 Too Many Requests: {\"error\":{\"type\":\"GoUsageLimitError\"}}",
             "Anthropic 400 Bad Request: invalid_request_error",
+            "Anthropic 529 Overloaded: request_id: req_011ChGtLs4",
+            "OpenAI Chat 504 Gateway Timeout: ssl session id 7",
             "OpenAI Chat error: upstream request failed",
             "no configured route can serve this request: a (balance, back in 30m)",
         ] {

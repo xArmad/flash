@@ -273,6 +273,7 @@ message InferenceResponseMessage {
   InferenceMessageRole role = 2;
   optional string content = 3;
   repeated InferenceToolCall tool_calls = 4;
+  repeated InferenceReasoningPart reasoning_parts = 6;
 }
 
 message RunInferenceRoutingMessage {

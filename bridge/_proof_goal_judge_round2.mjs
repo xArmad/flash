@@ -31,8 +31,10 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { fakeEngine, refused } from "./_fake_engine.mjs";
+import { fakeClaudeModels, fakeEngine, refused } from "./_fake_engine.mjs";
 import { fileURLToPath } from "node:url";
+
+process.env.FLASH_CLAUDE_MODELS_SNAPSHOT = fakeClaudeModels();
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ASK = path.join(HERE, "goal-ask.mjs");

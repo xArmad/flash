@@ -1,4 +1,6 @@
 /**
+ * @proof-kind offline
+ *
  * §69n proof — /control exposes a `hot` field and accepts
  * POST /control/hot so the chat-footer IIFE can tell the extension-host
  * pill which provider (Claude or OpenCode) the next chat message will

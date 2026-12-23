@@ -1,4 +1,6 @@
 /**
+ * @proof-kind offline
+ *
  * §69b Desktop ↔ saved-account dedupe (2026-11-05).
  *
  * Owner: *"why is there 2 blooup accounts that are the same"* — because
@@ -24,12 +26,19 @@
  *         Claude org, and TWO rows when they are distinct.
  */
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 const require = createRequire(import.meta.url);
 const { panelHtml } = require("./flash-switch/control.js");
-const { mergeUsage } = await import("./claude-accounts.mjs");
+const box = mkdtempSync(join(tmpdir(), "flash-s69b-"));
+process.env.FLASH_CLAUDE_ACCOUNTS = box;
+process.env.FLASH_NO_DESKTOP_USAGE = "1";
+mkdirSync(join(box, "saved1"));
+writeFileSync(join(box, "saved1", "meta.json"), JSON.stringify({ id: "saved1", label: "Blooup", email: "a@example.com", rank: 1, enabled: true }));
+const { controlStatus, mergeUsage } = await import("./claude-accounts.mjs");
 
 const results = {};
 
@@ -41,13 +50,14 @@ const accountsSrc = readFileSync(new URL("./claude-accounts.mjs", import.meta.ur
 assert.match(accountsSrc, /samesaved = desktop \? accounts\.find/, "S1 dedupe match present");
 assert.match(accountsSrc, /meta\.orgId === desktopOrg/, "S2a orgId comparison present");
 assert.match(accountsSrc, /meta\.email\.toLowerCase\(\) === desktopEmail/, "S2b email fallback present");
-assert.match(accountsSrc, /publicDesktop = null;[\s\S]*?never surface Desktop as a row/, "S3 Desktop never surfaces as its own field");
 assert.match(accountsSrc, /methods:\s*\["chat",\s*"code"\]/, "S4a merged row carries methods=[chat,code]");
-assert.match(accountsSrc, /methods:\s*\["chat"\]/, "S4b saved-only rows default to methods=[chat]");
 assert.match(accountsSrc, /methods:\s*\["code"\],/, "S4c distinct Desktop-only row carries methods=[code]");
 assert.match(accountsSrc, /mergeUsage\(a\.usage, publicDesktopUsage\) \|\| a\.usage/, "S5 live /usage overlay on the merged row");
 assert.match(accountsSrc, /if \(activeId === "desktop"\) publicActive = samesaved\.id/, "S6 active=desktop remapped to the saved id when merged");
 results.source = "ok";
+const listed = await controlStatus();
+assert.equal(listed.desktop, null, "S3 Desktop never surfaces as its own field");
+assert.deepEqual(listed.accounts.map((a) => [a.id, a.methods]), [["saved1", ["chat"]]], "S4b saved-only rows default to methods=[chat]");
 
 // S5: accountIdentity carries orgId
 const desktopSrc = readFileSync(new URL("./claude-desktop.mjs", import.meta.url), "utf8");
@@ -108,5 +118,6 @@ assert.ok(!/Chat \(backup\)/.test(liveRow), "S7b distinct Claude Code row has NO
 assert.ok(!/data-rank=/.test(liveRow), "S7b live Claude Code row has no Up/Down");
 results.panelDedupeRender = { same: 1, distinct: 2 };
 
+rmSync(box, { recursive: true, force: true });
 console.log(JSON.stringify(results, null, 2));
 process.exit(0);

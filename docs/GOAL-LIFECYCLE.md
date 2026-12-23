@@ -18,7 +18,8 @@ The short version:
   transcript and survives a reload/restart because Cursor keeps it on disk.
 - **Two things you should know** (both are in the cheat sheet at the end): reloading
   *in the middle of a turn* can pause the goal (resume it with `/goal resume`), and a
-  goal that is paused, completed or judged impossible does not restart by itself.
+  goal that is paused, completed or judged impossible does not restart by itself. The
+  one exception is a pause for the judge's quota, which ends once the judge answers.
 
 ---
 
@@ -70,15 +71,10 @@ active goal on the machine" when no unclaimed one was left. That meant
 goal, and `clear pending` could **delete another chat's goal**. It was reproduced
 against a real goal in the audit. A placeholder now only ever means this chat's
 own goal (Cursor exports the chat id to the command) or an unclaimed placeholder.
-There is one exception, and it is still a reach-across: with **no exported chat
-id at all** and exactly one goal file on the machine, `status`/`evidence`/`pause`/
-`resume`/`clear` fall back to that single record even if it is another chat's
-(reproduced 2026-12-07: `evidence pending` in a second chat wrote into the first
-chat's goal and `pause pending` paused it). `amend`, `revert` and `set` never take
-that fallback. The command therefore says a bare `pending` acts on THIS chat,
-which holds whenever Cursor exports the id (it does in every chat this workspace
-has seen); only a shell with the variable unset sees the old reach-across. Proven
-by tests **L3** and **L3b**.
+There is one exception: a shell that exports **no chat id at all** gets the machine's
+only goal, if there is exactly one. A chat that knows its own id never reaches another
+chat's goal (`_proof_goal_faults.mjs` **G10**), and a new goal is adopted only by a chat
+in the project it was set from (**G11**). Also proven by tests **L3** and **L3b**.
 
 ---
 
@@ -135,8 +131,8 @@ What we checked, and why each one is safe:
 - **Stale locks.** A killed process can leave a `*.lock` file behind. The next write
   breaks any lock older than a few seconds instead of waiting, so a restart never
   wedges the goal. Proven by test **L5** (and the older concurrency proof **Y2**).
-- **`loop_count` back at 0.** Cursor's own loop counter is only ever used as a
-  ceiling. It restarting at 0 cannot cap or suppress the goal — proven by test **L5**
+- **`loop_count` back at 0.** Cursor's own loop counter is not used to limit
+  a goal, so it cannot cap or suppress one — proven by test **L5**
   (a turn with `loop_count: 0` is still continued).
 - **A goal you paused or finished** does not restart itself after a restart. The
   status is on disk, and a fresh process reads it. Proven by test **L5**.
@@ -166,6 +162,11 @@ the goal.** When the judge checks a turn it reads, in this order:
    objective plus the evidence you recorded and the last few check reasons** —
    `evidenceText(goal)`. This is the safety net so the judge is never shown an empty
    prompt and never re-judges a stale turn.
+
+The evidence you recorded goes to the judge on **every** check, with its age. Cursor's
+transcript lists the commands a turn ran but not what they printed, so a result counts
+only when the agent reports it or records it as evidence (`_proof_goal_faults.mjs`
+**G6**, **G7**).
 
 Cursor keeps the transcript on disk, so after a reload or restart the newest turns are
 still there to read. Proven by tests **L4** and **L6**: after a "reload" the judge's
@@ -203,7 +204,7 @@ but the new direction's evidence, and the judge would weigh one direction's proo
 against the other direction's condition. That is the trap.
 
 **What happens if you literally type** `/goal use the older goal directions in the
-same chat`? It is **not** a control verb: `parseGoalText` sees an ordinary condition,
+same chat`? It is **not** a control verb but an ordinary condition,
 so it becomes a *new* goal whose completion condition is that sentence — and it
 *replaces* the current one. The previous direction is now archived (below), so no
 harm is done, but the sentence itself is not "the old goal".
@@ -340,9 +341,12 @@ until the exporter path is explored too. Proven by `_proof_goal_amend.mjs` **13/
 | A control verb says `No goal set` while several goals are live | It refused to guess which chat you meant rather than touch another chat's goal. | Run `/goal status` to see this chat's id, then repeat with that id, e.g. `goal.mjs resume <id>`. |
 | The goal went quiet after you reloaded **mid-turn** | The interrupted turn looked like a stop. | `node bridge/goal.mjs resume <your chat id>` (or `/goal resume`). Run `/goal status` first: it names why the goal went quiet. |
 | The goal went quiet after you pressed **Stop** | That is respected on purpose; it will not nag you. | `/goal resume` when you want it back. |
-| The goal is paused after several identical `not met` checks | The stall guard — it was not making progress. | Fix the blocker, then `/goal resume`. |
+| The goal is paused with `no progress across N checks` | The stall guard — it was not making progress. | Fix the blocker, then `/goal resume`. |
 | You restarted the PC and reopened the chat | The goal is still active on disk. | Send a line in that chat; the goal continues from that turn. |
 | You want the exact state | — | `/goal status` (condition, run time, checks, last judge note). |
+| The goal is paused after three judge failures, or three turns that ended in an error | Each failure before the third still sent the next turn. | Fix what the message names, then `/goal resume`. |
+| The goal is paused for the judge's quota | The judge's provider has no quota left. | Nothing: it goes on once the judge answers again. Or pick another judge with `/judge`. |
+| The goal is paused at the hourly prompt limit | One goal may send only so many prompts an hour. | `/goal resume` starts a new count. |
 | You want to stop it for good | — | `/goal clear` (removes this chat's goal and its history). |
 
 ---
@@ -365,8 +369,7 @@ until the exporter path is explored too. Proven by `_proof_goal_amend.mjs` **13/
     in an already-adopted chat actually replaces (and archives) its goal instead of
     leaving an orphan `pending` record. `set`/`set-any` also dispatch a bare control
     word (`revert`, `clear`, `pause`, …) to that verb, so the free-form command text
-    cannot turn `/goal revert` into a goal named "revert". `parseGoalText` adds
-    `revert`.
+    cannot turn `/goal revert` into a goal named "revert".
   - `resolveGoal` no longer falls through to "the first active goal". A placeholder
     (`pending`, `pending-<hash>`, `default`) means this chat's goal (via
     `CURSOR_CONVERSATION_ID`), else an unclaimed placeholder, else the machine's only
@@ -391,7 +394,7 @@ until the exporter path is explored too. Proven by `_proof_goal_amend.mjs` **13/
   (newest `MAX_AMENDMENTS` kept) and never rewrites `condition`;
   `evaluatorPrompt` and `evidenceText` list the additions and require the original
   **and** all of them; `followupFor` carries them to the worker; `status` shows the
-  count and the newest; `parseGoalText` and the `set`/`set-any` dispatch route
+  count and the newest; the `set`/`set-any` dispatch routes
   `amend` to it; `resolveGoalFor` refuses any fallback that could reach another
   chat's goal; `revertGoal` keeps a restored objective's amendments and `startGoal`
   starts a new objective with none. The answer to "does an ordinary message widen

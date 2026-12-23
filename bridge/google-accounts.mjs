@@ -289,25 +289,27 @@ export function saveProject(id, project) {
  */
 export function createTokenCache({ fetchImpl = fetch, now = () => Date.now() } = {}) {
   const cache = new Map();
-  let inFlight = null;
+  /** One refresh per account: a shared one handed account B the token of A. */
+  const inFlight = new Map();
   return {
     async accessToken(refreshToken) {
       const hit = cache.get(refreshToken);
       if (hit && hit.expiresAtMs - 5 * 60_000 > now()) return hit.accessToken;
-      if (inFlight) return inFlight;
-      inFlight = (async () => {
+      const running = inFlight.get(refreshToken);
+      if (running) return running;
+      const refresh = (async () => {
         try {
           const fresh = await refreshAccessToken(refreshToken, fetchImpl, now);
-          cache.set(refreshToken, { accessToken: fresh.accessToken, expiresAtMs: fresh.expiresAtMs });
-          if (fresh.refreshToken !== refreshToken) {
-            cache.set(fresh.refreshToken, { accessToken: fresh.accessToken, expiresAtMs: fresh.expiresAtMs });
-          }
+          const entry = { accessToken: fresh.accessToken, expiresAtMs: fresh.expiresAtMs };
+          cache.set(refreshToken, entry);
+          cache.set(fresh.refreshToken, entry);
           return fresh.accessToken;
         } finally {
-          inFlight = null;
+          inFlight.delete(refreshToken);
         }
       })();
-      return inFlight;
+      inFlight.set(refreshToken, refresh);
+      return refresh;
     },
   };
 }

@@ -248,7 +248,7 @@ await checkAsync("P7 the judge opens no engine database and leaves nothing in it
 
 // P10: external API off.
 await checkAsync("P10 the external API being off fails clearly and sends no ask", async () => {
-  const e = await fakeEngine(({ res }) => answered(res, VERDICT), { external: { enabled: false, api_key: "" } });
+  const e = await fakeEngine(({ res }) => answered(res, VERDICT), { external: { enabled: false, api_key: ENGINE_KEY } });
   const r = await run(ASK, ["--deepseek"], { input: "hi", env: e.env });
   assert.equal(r.status, 2);
   assert.match(r.stderr, /external API is off/);

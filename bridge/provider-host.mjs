@@ -37,13 +37,12 @@
  */
 import http from "node:http";
 import path from "node:path";
-import { createHash } from "node:crypto";
-import { appendFileSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { startClaudeTransport } from "./claude-desktop.mjs";
 import { CLAUDE_MODELS_REFRESH_MS } from "./claude-models.mjs";
 import { startGoogleTransport } from "./google-transport.mjs";
-import { HOT_RELOAD_MODULES } from "./hot-reload-modules.mjs";
+import { liveRevision } from "./hot-reload-modules.mjs";
 import { probeTransportHealth } from "./slot-health.mjs";
 import { createTurnRegistry, trackServer } from "./turn-registry.mjs";
 
@@ -80,19 +79,6 @@ function logLine(line) {
   const text = `${new Date().toISOString()} [host ${process.pid}] ${line}\n`;
   try { appendFileSync(LOG_FILE, text); } catch { /* best effort */ }
   try { process.stderr.write(text); } catch { /* detached stderr may be closed */ }
-}
-
-function liveRevision() {
-  const hash = createHash("sha1");
-  for (const file of HOT_RELOAD_MODULES) {
-    try {
-      const stat = statSync(file);
-      hash.update(`${file}:${stat.mtimeMs}:${stat.size}\n`);
-    } catch {
-      hash.update(`${file}:missing\n`);
-    }
-  }
-  return hash.digest("hex").slice(0, 16);
 }
 
 /**
@@ -168,6 +154,7 @@ export function startProviderHost({
         logLine(`google transport failed to start: ${error?.message || error}`);
       }
     });
+    googleServer.listen(googlePort, "127.0.0.1");
     trackServer(googleServer, {
       provider: "google",
       registry,
@@ -282,12 +269,18 @@ export function startProviderHost({
       })();
       return claudeSyncing;
     };
+    let syncAgain = false;
     const syncRows = () => {
-      if (syncing) return syncing;
+      if (syncing) {
+        // The running sync has already read the accounts: a pick made now
+        // would wait for the next minute.
+        syncAgain = true;
+        return syncing;
+      }
       syncing = (async () => {
         try {
-          const [{ goKeysForRows }, { syncGoRows }] = await Promise.all([import("./go-accounts.mjs"), import("./go-model-rows.mjs")]);
-          const result = await syncGoRows(await goKeysForRows(), { log: logLine });
+          const [{ goKeysForRows, routingStatus }, { syncGoRows }] = await Promise.all([import("./go-accounts.mjs"), import("./go-model-rows.mjs")]);
+          const result = await syncGoRows(await goKeysForRows(), { log: logLine, mode: routingStatus().go });
           lastRowSync = { at: new Date().toISOString(), ...result };
           // A renamed Go row must reach the Task menu's labels too; they are
           // written by the Claude model sync from the visible rows.
@@ -297,6 +290,10 @@ export function startProviderHost({
           logLine(`go rows sync failed: ${lastRowSync.reason}`);
         } finally {
           syncing = null;
+          if (syncAgain) {
+            syncAgain = false;
+            void syncRows();
+          }
         }
       })();
       return syncing;
@@ -410,14 +407,16 @@ export function startProviderHost({
     stopping = true;
     clearInterval(watchdog);
     try { host.close(); } catch { /* already closed */ }
-    try { claudeServer.close(); } catch { /* already closed */ }
+    for (const { server } of transports) {
+      try { server.close(); } catch { /* already closed */ }
+    }
     try { unlinkSync(PID_FILE); } catch { /* already gone */ }
     process.exit(0);
   };
   process.on("SIGTERM", stop);
   process.on("SIGINT", stop);
 
-  return { host, transport: claudeServer, registry, revision };
+  return { host, transport: claudeServer, transports: transports.map(({ server }) => server), registry, revision };
 }
 
 const isMain = process.argv[1]

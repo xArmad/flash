@@ -1,37 +1,31 @@
 /**
  * Idle-gated engine swap for cursor-byok-desktop.
  *
- * Owner's rule: a restart never cuts a chat. The engine is the process behind
- * :54370, and every open chat's turn, every subagent turn and every
- * tool-argument stream is a provider call inside it. Measured 2026-11-17 in
- * `flash-supervisor.log`: eight engine deaths (12:04, 12:09, 12:13, 12:16,
- * 16:07, 16:13, 17:07 x2), each matching a cursor-byok commit — the engine was
- * restarted while the old process served traffic.
+ * Owner's rule: a restart never cuts a chat. Every open chat's turn, subagent
+ * turn and tool-argument stream is a provider call inside the engine, and the
+ * eight engine restarts of 2026-11-17 each cut the ones in flight.
  *
- * Incident 2026-11-18: this file's own proof stopped the live engine twice.
- * Two defects, both fixed here and both covered by a regression proof:
- *   D1 the kill target came from real `netstat :54370` and the stop was a real
- *      `process.kill`, so a proof that pointed the *health* checks at fake
- *      ports still killed the production process. Every side effect
- *      (engine pid, stop, binary replace, clock) is now an injected function,
- *      and the CLI refuses to run unless `--approved` is passed.
- *   D2 a missing/unreadable engine DB was read as "known, no rows", which is
- *      idle. The reader now opens read-only, refuses when the file is absent,
- *      and returns `known: false` on every failure, which the decision treats
- *      as busy.
+ * Incident 2026-11-18: this file's own proof stopped the live engine twice,
+ * because the pid and the stop were real while the health checks were fakes.
+ * Every side effect is an injected function now, and the CLI refuses to run
+ * without `--approved`.
  *
- * Shape (same rails as `_reload_slot_now.mjs`, §83):
- *   1. Preflight: the built binary exists, starts with "MZ", SHA-256 logged;
- *      a truncated file is refused before anything is staged.
+ *   1. Preflight: the built binary exists and starts with "MZ".
  *   2. Stage: copy to `<live>.new` on the same volume, hash verified.
- *   3. Wait for idle: poll the engine's own counter, the `llm_calls` running
- *      rows (old builds) and the provider host's `/health.busy`, until all
- *      agree and that has held for a quiet window.
- *   4. Swap: stop the engine, verify it exited, keep a rollback copy, rename
- *      the staged file into place.
- *   5. Confirm: the engine answers as a NEW pid.
- *   6. Ceiling (default 6 h): GIVE UP, exit 75, ALERT line; old engine keeps
- *      running and the new bytes stay staged. Never forces.
+ *   3. Refuse at once if Windows would not let this process stop the engine.
+ *      Wait until the engine counts no provider call and the provider host has
+ *      no open turn, and that has held for a quiet window. An engine that is
+ *      not running at all is replaced at once.
+ *   4. Swap: move the live binary aside, put the staged one in place, stop the
+ *      engine, start the new one.
+ *   5. Confirm that a NEW pid answers. If none does, the previous engine goes
+ *      back and is started, and the build that failed is not tried again.
+ *   6. Ceiling (default 6 h): give up with exit 75 and an ALERT line; the old
+ *      engine keeps running. Never forces.
+ *
+ * With `--shrink-db` the engine's database is rewritten without its empty space
+ * between the stop and the start (shrink-db.mjs), about a minute for 5 GB of
+ * data. The engine starts whether or not that works.
  *
  * Usage — launch detached, then end the turn:
  *   Start-Process -WindowStyle Hidden -FilePath node -ArgumentList `
@@ -48,17 +42,18 @@ import {
   readFileSync,
   readSync,
   renameSync,
-  statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { engineDbPath, engineServiceBase } from "./engine-port.mjs";
+import { mayStop, pidAlive } from "./pid-alive.mjs";
 import { describeEvidence, idleDecision } from "./swap-engine-idle-decision.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, "..");
+const HANDOFF = path.join(HERE, "engine-handoff.json");
 
 export const defaultPaths = (env = process.env) => {
   const vendor =
@@ -68,6 +63,7 @@ export const defaultPaths = (env = process.env) => {
     vendor,
     staged: `${vendor}.new`,
     previous: `${vendor}.previous`,
+    failed: `${vendor}.failed`,
     built:
       env.FLASH_ENGINE_SRC ||
       path.join(ROOT, "cursor-byok", "target", "release", "cursor-byok-desktop.exe"),
@@ -80,66 +76,51 @@ export const defaultPaths = (env = process.env) => {
 /**
  * The whole swap, with every side effect supplied by the caller:
  *
- *   engineState(port) -> {reachable, state}
- *   hostBusy()        -> {known, busy} | null
- *   dbRunningCalls()  -> {known, rows} | null
- *   enginePid()       -> number (0 = nothing listening)
- *   stopEngine(pid)   -> void (throws on failure)
- *   pidAlive(pid)     -> boolean
- *   clock()           -> ms
- *   sleep(ms)         -> Promise
- *   fs                -> {exists, statSize, copy, rename, remove, hash, isExecutable}
- *   log(line), alert(line)
- *   config            -> {servicePort, hostPort, graceMs, idleWindowMs, maxWaitMs, pollMs, respawnTimeoutMs}
+ *   engineState()  -> {reachable, state}
+ *   hostBusy()     -> {known, busy}
+ *   stopEngine(pid), pidAlive(pid), mayStop(pid)
+ *   clock(), sleep(ms), log(line), alert(line)
+ *   fs             -> {exists, copy, rename, remove, hash, isExecutable}
+ *   config         -> {graceMs, idleWindowMs, maxWaitMs, pollMs, respawnTimeoutMs,
+ *                      startEngine, reserveHandoff, writeHandoff, clearHandoff,
+ *                      whileStopped, undoWhileStopped, afterServing}
+ *                     without startEngine, the supervisor's respawn starts it;
+ *                     the last three are optional work on the stopped engine's
+ *                     database, its undo, and the clean-up once it serves
  *
  * Returns an exit code. A proof passes fakes here and never touches a process.
  */
 export async function runSwap(deps) {
-  const {
-    engineState,
-    hostBusy,
-    dbRunningCalls,
-    enginePid,
-    stopEngine,
-    pidAlive,
-    clock,
-    sleep,
-    fs,
-    log,
-    alert,
-    config,
-    paths,
-  } = deps;
+  const { engineState, hostBusy, stopEngine, pidAlive, mayStop, clock, sleep, fs, log, alert, config, paths } = deps;
+  const why = (error) => error?.message || String(error);
 
-  if (!fs.exists(paths.built)) {
-    alert(`built binary missing: ${paths.built} — engine untouched`);
-    return 10;
-  }
-  if (!fs.isExecutable(paths.built)) {
-    alert(`built binary is not a Windows executable: ${paths.built} — engine untouched`);
+  if (!fs.exists(paths.built) || !fs.isExecutable(paths.built)) {
+    alert(`no usable engine binary at ${paths.built} — engine untouched`);
     return 10;
   }
   const stagedHash = fs.hash(paths.built);
   const liveHash = fs.exists(paths.vendor) ? fs.hash(paths.vendor) : "";
-  log(
-    `built sha256=${stagedHash} bytes=${fs.statSize(paths.built)} ` +
-      `live sha256=${liveHash || "(none)"}`,
-  );
+  log(`built sha256=${stagedHash} live sha256=${liveHash || "(none)"}`);
   if (stagedHash === liveHash) {
     log("built binary is already the live binary — nothing to swap");
     return 0;
+  }
+  if (fs.exists(paths.failed) && fs.hash(paths.failed) === stagedHash) {
+    alert(`this build did not start here before — engine untouched; delete ${paths.failed} to try it again`);
+    return 14;
   }
   fs.copy(paths.built, paths.staged);
   if (fs.hash(paths.staged) !== stagedHash) {
     alert("staged copy does not match the built binary — engine untouched");
     return 10;
   }
-  log(`staged ${paths.staged} (sha256 verified)`);
-  log(
-    `watching :${config.servicePort}/__byok-api__/api/engine-state, the llm_calls running rows ` +
-      `(engine builds that predate that route) and :${config.hostPort}/health ` +
-      `(idle window ${config.idleWindowMs}ms, ceiling ${config.maxWaitMs}ms)`,
-  );
+  log(`staged ${paths.staged}; idle window ${config.idleWindowMs}ms, ceiling ${config.maxWaitMs}ms`);
+
+  const look = async () => {
+    const engine = await engineState();
+    const host = await hostBusy();
+    return { engine, decision: idleDecision({ engine, host }), evidence: describeEvidence({ engine, host }) };
+  };
 
   log(`grace ${config.graceMs}ms (the launching turn is still streaming)`);
   await sleep(config.graceMs);
@@ -147,17 +128,39 @@ export async function runSwap(deps) {
   const started = clock();
   let quietSince = null;
   let lastBusyLine = 0;
-  while (true) {
-    const engine = await engineState(config.servicePort);
-    const host = await hostBusy();
-    const dbRunning = dbRunningCalls();
-    const decision = idleDecision({ engine, dbRunning, host, nowMs: clock() });
-    const evidence = describeEvidence({ engine, dbRunning, host });
+  let pid = 0;
+  while (!pid) {
+    const { engine, decision, evidence } = await look();
+    if (!engine.reachable) {
+      // Windows refuses to overwrite a program that is running, so this rename
+      // tells an engine that is not there from one that does not answer.
+      try {
+        fs.rename(paths.staged, paths.vendor);
+        log("no engine is running; the new binary is in place for the next start");
+        return 0;
+      } catch { /* the file is in use: keep waiting */ }
+    } else if (pidAlive(Number(engine.state?.pid)) && !mayStop(Number(engine.state.pid))) {
+      alert(`engine pid ${engine.state.pid} runs as administrator and this swap does not; start it from an administrator PowerShell — engine untouched`);
+      return 15;
+    }
     if (decision.idle) {
-      if (quietSince === null) quietSince = clock();
+      quietSince ??= clock();
       if (clock() - quietSince >= config.idleWindowMs) {
-        log(`idle: ${decision.reason}; quiet for ${clock() - quietSince}ms [${evidence}]`);
-        break;
+        // The staged file can change while the swap waits for hours: on
+        // 2026-11-20 another process overwrote it with an unreviewed build.
+        const now = fs.exists(paths.staged) ? fs.hash(paths.staged) : "missing";
+        if (now !== stagedHash) {
+          alert(`staged binary changed while waiting (now ${now}, staged ${stagedHash}) — NOT swapping; engine untouched`);
+          return 13;
+        }
+        // Asked again after the hash: a call can start while 70 MB is read.
+        const last = await look();
+        if (last.decision.idle) {
+          pid = Number(last.engine.state.pid);
+          log(`idle: ${last.decision.reason}; quiet for ${clock() - quietSince}ms [${last.evidence}]; swapping pid=${pid}`);
+          break;
+        }
+        quietSince = null;
       }
     } else {
       quietSince = null;
@@ -176,121 +179,106 @@ export async function runSwap(deps) {
     await sleep(config.pollMs);
   }
 
-  const pid = await enginePid();
-  if (!pid) {
-    log("no engine listening on :54370 — nothing to swap; staged bytes left for the next start");
-    return 2;
-  }
-  // The staged file can change while the swap waits hours for an idle engine:
-  // on 2026-11-20 another process overwrote it with an unreviewed build twice.
-  // Re-hash it right before the engine is stopped, so only the bytes this run
-  // staged (and logged) can ever go live.
-  const stagedNow = fs.exists(paths.staged) ? fs.hash(paths.staged) : null;
-  if (stagedNow !== stagedHash) {
-    alert(
-      `staged binary changed while waiting (now ${stagedNow || "missing"}, staged ${stagedHash}) — NOT swapping; engine untouched`,
-    );
-    return 13;
-  }
-  log(`engine pid=${pid} idle; swapping`);
-  // Put the new binary in place BEFORE stopping the engine. Windows locks a
-  // running exe's file against being replaced, and the supervisor respawns
-  // the engine ~2 s after it dies, so replacing it after the stop raced the
-  // respawn and failed with EPERM (2026-11-20 13:49Z, 2026-11-21 20:57Z and
-  // 21:22Z). A running exe CAN be renamed aside, and its process keeps
-  // running from the renamed file, so: move live -> previous, staged -> live,
-  // then stop; the supervisor's respawn starts the new binary.
+  /** Stop `oldPid`, run `between`, start whatever binary is in place now. Returns the new pid, or 0. */
+  const replaceProcess = async (oldPid, between) => {
+    // The supervisor sees the death within ~130 ms. Without this reservation it
+    // spawned a second engine (2026-12-19 01:00:23Z), the two raced for the
+    // ports, and the survivor ran where nobody looked for it.
+    try { config.reserveHandoff?.(); } catch (error) { log(`could not reserve the engine handoff (${why(error)})`); }
+    try {
+      if (pidAlive(oldPid)) await stopEngine(oldPid);
+      const deadline = clock() + 10_000;
+      while (pidAlive(oldPid) && clock() < deadline) await sleep(200);
+      if (pidAlive(oldPid)) throw new Error("it did not exit in 10 s");
+    } catch (error) {
+      try { config.clearHandoff?.(); } catch { /* expires on its own */ }
+      throw error;
+    }
+    if (between) {
+      try {
+        const said = await between();
+        if (said) log(said);
+      } catch (error) {
+        alert(`the database was not shrunk (${why(error)}); it is as it was`);
+      }
+      if (!config.startEngine) try { config.clearHandoff?.(); } catch { /* expires on its own */ }
+    }
+    // Started here, not by the supervisor: its watch and backoff cost 6.4 s on
+    // 2026-11-29, while the engine listens 0.25 s after it starts.
+    try {
+      const newPid = config.startEngine ? await config.startEngine() : 0;
+      if (newPid) {
+        log(`started engine pid=${newPid}`);
+        config.writeHandoff?.(newPid);
+      }
+      return newPid;
+    } catch (error) {
+      log(`direct start failed (${why(error)}); the supervisor's respawn will start it`);
+      try { config.clearHandoff?.(); } catch { /* expires on its own */ }
+      return 0;
+    }
+  };
+  const answersAs = async (notPid) => {
+    const since = clock();
+    while (clock() - since < config.respawnTimeoutMs) {
+      await sleep(1_000);
+      const { reachable, state } = await engineState();
+      const now = reachable && state ? Number(state.pid) : 0;
+      if (now && now !== notPid) return now;
+    }
+    return 0;
+  };
+
+  // The new binary goes in place BEFORE the stop: the respawn locks the file,
+  // so replacing it afterwards failed with EPERM three times (2026-11-20/21).
+  // A running program's file can be renamed aside.
   try {
     fs.rename(paths.vendor, paths.previous);
   } catch (error) {
-    alert(`could not move the live binary aside (${error?.message || error}) — engine untouched`);
+    alert(`could not move the live binary aside (${why(error)}) — engine untouched`);
     return 12;
   }
   try {
     fs.rename(paths.staged, paths.vendor);
   } catch (error) {
-    alert(`rename of the staged binary failed (${error?.message || error}); restoring the previous binary — engine untouched`);
-    try {
-      fs.rename(paths.previous, paths.vendor);
-    } catch {
-      /* nothing else to try */
-    }
+    alert(`rename of the staged binary failed (${why(error)}); restoring the previous binary — engine untouched`);
+    try { fs.rename(paths.previous, paths.vendor); } catch { /* nothing else to try */ }
     return 12;
   }
+  let newPid;
   try {
-    // Reserve the respawn BEFORE the stop (see the start below): the
-    // supervisor sees the death within ~130 ms and must find this, not spawn.
-    config.reserveHandoff?.();
+    newPid = await replaceProcess(pid, config.whileStopped);
   } catch (error) {
-    log(`could not reserve the engine handoff (${error?.message || error})`);
-  }
-  try {
-    await stopEngine(pid);
-  } catch (error) {
-    try { config.clearHandoff?.(); } catch { /* expires on its own */ }
-    alert(`could not stop engine pid ${pid}: ${error?.message || error} — the new binary is in place and starts on the next respawn`);
+    alert(`could not stop engine pid ${pid}: ${why(error)} — the new binary is in place and starts on the next respawn`);
     return 11;
   }
-  const exitDeadline = clock() + 10_000;
-  while (pidAlive(pid) && clock() < exitDeadline) await sleep(200);
-  if (pidAlive(pid)) {
-    alert(`engine pid ${pid} did not exit in 10 s — the new binary is in place and starts on the next respawn`);
-    return 11;
+  const serving = await answersAs(pid);
+  if (serving) {
+    log(`the new engine answers as pid=${serving}`);
+    for (const file of [paths.previous, paths.failed]) {
+      try { if (fs.exists(file)) fs.remove(file); } catch { /* a leftover copy harms nothing */ }
+    }
+    try { await config.afterServing?.(); } catch (error) { alert(`could not remove the database from before the shrink (${why(error)})`); }
+    return 0;
   }
-  log(`live binary replaced (sha256=${stagedHash}); starting the new engine now`);
 
-  // A planned swap starts the new engine itself, right after the old one is
-  // gone. Waiting for the supervisor cost 6.4 s on 2026-11-29: its engine
-  // watch polls every 5 s and then applies a 2 s crash backoff, while the
-  // engine itself listens 0.25 s after it starts. During those seconds every
-  // Cursor request fails with ECONNREFUSED. The supervisor adopts an engine it
-  // finds on :54370, so starting it here leaves supervision unchanged.
-  //
-  // The supervisor must know a swap is in progress BEFORE the old engine
-  // dies. Measured 2026-12-19 01:00:23Z: the handoff was written after the
-  // new engine started (180 ms after the stop), but the supervisor saw the
-  // death 133 ms after the stop, found no handoff, and spawned a second
-  // engine. Both raced for :54370/:55613; the swap's engine lost, fell back to
-  // random ports (60576/60579), and became the one that survived. The judge,
-  // which calls :55613, then failed with "the engine's external API is off or
-  // has no key" and paused the goal. So the handoff is a reservation written
-  // before the stop, and names the real pid as soon as it exists.
-  const quickStart = clock();
-  let startedPid = 0;
+  alert(`the new engine did not answer within ${config.respawnTimeoutMs}ms; putting the previous engine back`);
   try {
-    startedPid = config.startEngine ? await config.startEngine() : 0;
+    fs.rename(paths.vendor, paths.failed);
+    fs.rename(paths.previous, paths.vendor);
   } catch (error) {
-    log(`direct start failed (${error?.message || error}); the supervisor's respawn will start it`);
-    try { config.clearHandoff?.(); } catch { /* the reservation expires on its own */ }
+    alert(`could not put the previous engine back (${why(error)}); it is kept at ${paths.previous}`);
+    return 3;
   }
-  if (startedPid) {
-    log(`started engine pid=${startedPid} ${clock() - quickStart}ms after the stop`);
-    try {
-      config.writeHandoff?.(startedPid);
-    } catch (error) {
-      log(`could not write the engine handoff (${error?.message || error})`);
-    }
+  try {
+    await replaceProcess(newPid, config.undoWhileStopped);
+  } catch (error) {
+    alert(`could not stop the engine that failed (pid ${newPid}): ${why(error)} — the previous one starts on the next respawn`);
+    return 3;
   }
-
-  const respawnStart = clock();
-  while (clock() - respawnStart < config.respawnTimeoutMs) {
-    await sleep(1_000);
-    const engine = await engineState(config.servicePort);
-    const newPid = engine.reachable && engine.state ? Number(engine.state.pid) : 0;
-    if (newPid && newPid !== pid) {
-      log(`respawned engine pid=${newPid}`);
-      try {
-        fs.remove(paths.previous);
-      } catch {
-        /* keep the rollback copy if it resists */
-      }
-      return 0;
-    }
-  }
-  alert(
-    `engine did not answer as a new process within ${config.respawnTimeoutMs}ms; ` +
-      `the supervisor owns it now (previous binary kept at ${paths.previous})`,
-  );
+  const restored = await answersAs(newPid);
+  if (restored) log(`the previous engine is back as pid=${restored}`);
+  else alert("the previous engine is in place but does not answer yet; the supervisor owns it now");
   return 3;
 }
 
@@ -313,104 +301,6 @@ function realAlert(paths, log) {
   };
 }
 
-/**
- * The engine's service port. `network_ports` is rewritten by the engine on
- * every start and flash.ps1 reads it the same way; a stale constant would poll
- * a dead port and never see idle.
- */
-function readServicePort(env = process.env) {
-  if (env.FLASH_SERVICE_PORT) return Number(env.FLASH_SERVICE_PORT);
-  const db = env.FLASH_DB || path.join(os.homedir(), ".cursor-byok-v3", "cursor-byok.db");
-  try {
-    const script = [
-      "import json, sqlite3",
-      `con = sqlite3.connect(${JSON.stringify(`file:${db}?mode=ro`)}, uri=True)`,
-      "row = con.execute(\"SELECT value_json FROM service_settings WHERE setting_key='network_ports'\").fetchone()",
-      "print(json.loads(row[0]).get('service_port', '') if row else '')",
-    ].join("\n");
-    const result = spawnSync("python", ["-c", script], {
-      encoding: "utf8",
-      windowsHide: true,
-      timeout: 5000,
-    });
-    const port = Number(String(result?.stdout || "").trim());
-    if (Number.isInteger(port) && port > 0 && port < 65536) return port;
-  } catch {
-    /* fall through */
-  }
-  return 56374;
-}
-
-/**
- * Running provider calls as the engine's table records them — the oracle for
- * an engine build that predates `engine-state`.
- *
- * A missing database is `known: false`, never "no rows": the 2026-11-18
- * incident came from `sqlite3.connect` creating an empty DB for a bad path and
- * the empty result reading as idle. Read-only URI, no writes, and every
- * failure answers unknown.
- */
-export function readDbRunningCalls(env = process.env) {
-  const db = env.FLASH_DB || path.join(os.homedir(), ".cursor-byok-v3", "cursor-byok.db");
-  if (!existsSync(db)) return { known: false, rows: [] };
-  try {
-    const script = [
-      "import json, sqlite3, sys",
-      `con = sqlite3.connect(${JSON.stringify(`file:${db}?mode=ro`)}, uri=True)`,
-      "rows = con.execute(\"SELECT call_id, created_at_ms, status FROM llm_calls ORDER BY created_at_ms DESC LIMIT 50\").fetchall()",
-      "sys.stdout.write(json.dumps([{'call_id': r[0], 'created_at_ms': r[1], 'status': r[2]} for r in rows]))",
-    ].join("\n");
-    const result = spawnSync("python", ["-c", script], {
-      encoding: "utf8",
-      windowsHide: true,
-      timeout: 5000,
-    });
-    if (result?.status !== 0) return { known: false, rows: [] };
-    const rows = JSON.parse(String(result.stdout || ""));
-    if (!Array.isArray(rows)) return { known: false, rows: [] };
-    return { known: true, rows };
-  } catch {
-    return { known: false, rows: [] };
-  }
-}
-
-function realEnginePid(servicePort) {
-  // The proxy port Cursor uses is not fixed: the engine takes 54370 when it is
-  // free and a random port otherwise (measured 2026-12-04: 54370 was held by a
-  // leftover, the live engine listens on 65180, and this lookup refused to
-  // swap). Ask the engine itself who it is; netstat on a fixed port is the
-  // fallback only.
-  return (async () => {
-    // Same service port the idle poll reads (FLASH_SERVICE_PORT or the port the
-    // engine recorded in network_ports in its settings) - not a constant:
-    // 2026-12-21 the live engine answered on 60576 while 55613/54370 were dead,
-    // and the swap said "no engine listening on :54370" on an idle engine.
-    const port = Number(servicePort) > 0 ? Number(servicePort) : Number(process.env.FLASH_SERVICE_PORT) || 55613;
-    try {
-      const response = await fetch(`http://127.0.0.1:${port}/__byok-api__/api/engine-state`, {
-        signal: AbortSignal.timeout(2000),
-      });
-      if (response.ok) {
-        const state = await response.json();
-        const pid = Number(state?.pid);
-        if (pid > 0) return pid;
-      }
-    } catch {
-      /* fall through to the port lookup */
-    }
-    return new Promise((resolve) => {
-      const child = spawn("netstat", ["-ano"], { windowsHide: true });
-      let out = "";
-      child.stdout.on("data", (chunk) => { out += String(chunk); });
-      child.on("exit", () => {
-        const match = out.match(/127\.0\.0\.1:54370\s+.*LISTENING\s+(\d+)/);
-        resolve(match ? Number(match[1]) : 0);
-      });
-      child.on("error", () => resolve(0));
-    });
-  })();
-}
-
 async function main() {
   const paths = defaultPaths();
   const log = realLog(paths);
@@ -428,9 +318,7 @@ async function main() {
   }
   if (existsSync(paths.pidFile)) {
     const other = Number(readFileSync(paths.pidFile, "utf8").trim());
-    let alive = false;
-    try { process.kill(other, 0); alive = true; } catch { /* gone */ }
-    if (alive && other !== process.pid) {
+    if (pidAlive(other) && other !== process.pid) {
       log(`another swap pid=${other} is running — exiting`);
       return;
     }
@@ -440,108 +328,112 @@ async function main() {
 
   log("engine swap scheduler start");
   const env = process.env;
-  const code = await runSwap({
+  const readJson = async (url) => {
+    try {
+      const response = await fetch(url, { signal: AbortSignal.timeout(2000) });
+      return response.ok ? await response.json() : null;
+    } catch {
+      return null;
+    }
+  };
+  const bySupervisor = supervisorStartsEngine();
+  if (bySupervisor) log("this swap runs as administrator; the supervisor will start the new engine without those rights");
+  const shrink = process.argv.includes("--shrink-db") ? await databaseWork(env) : null;
+  // s74: never process.exit() after a fetch (libuv assert on Node 24/Windows).
+  process.exitCode = await runSwap({
     paths,
     log,
     alert,
     config: {
-      servicePort: readServicePort(env),
-      hostPort: Number(env.FLASH_HOST_PORT) || 8766,
       graceMs: Number(env.FLASH_ENGINE_SWAP_GRACE_MS ?? 20_000),
       idleWindowMs: Number(env.FLASH_ENGINE_SWAP_IDLE_WINDOW_MS ?? 15_000),
       maxWaitMs: Number(env.FLASH_ENGINE_SWAP_MAX_WAIT_MS ?? 6 * 60 * 60 * 1000),
       pollMs: 1_000,
       respawnTimeoutMs: 60_000,
-      // Start the new engine exactly the way the supervisor does (§51b:
-      // detached, --autostart, REVERSECURSOR_FLASH=1, cwd = bridge), so the
-      // supervisor's adoption finds it on :54370 and watches it as its own.
-      startEngine: async () => {
-        const exe = path.join(HERE, "vendor", "cursor-byok", "cursor-byok-desktop.exe");
-        // Same as the supervisor: the engine's output is kept, so a silent
-        // death leaves its panic or abort message behind.
+      // Exactly the way the supervisor starts it (§51b), output file included,
+      // so a silent death leaves its panic or abort message behind.
+      startEngine: bySupervisor ? null : async () => {
         const out = openSync(path.join(HERE, "engine-stderr.log"), "a");
-        const child = spawn(exe, ["--autostart"], {
+        const child = spawn(paths.vendor, ["--autostart"], {
           cwd: HERE,
           windowsHide: true,
           stdio: ["ignore", out, out],
           env: { ...env, REVERSECURSOR_FLASH: "1" },
           detached: true,
         });
+        child.on("error", (error) => log(`the engine could not be started: ${error?.message || error}`));
         child.unref();
         return child.pid || 0;
       },
-      // Names the engine just started, for the supervisor to adopt (expires
-      // after 60 s so a stale file never pins a dead pid).
-      writeHandoff: (pid) => {
-        writeFileSync(
-          path.join(HERE, "engine-handoff.json"),
-          JSON.stringify({ pid, until: Date.now() + 60_000 }),
-        );
-      },
-      // Written before the old engine is stopped: "a swap is starting the
-      // next engine; do not spawn one". No pid yet. Short-lived (20 s), so a
-      // swap that dies here leaves the supervisor to respawn as usual.
-      reserveHandoff: () => {
-        writeFileSync(
-          path.join(HERE, "engine-handoff.json"),
-          JSON.stringify({ pid: 0, reserved: true, until: Date.now() + 20_000 }),
-        );
-      },
-      clearHandoff: () => {
-        try { unlinkSync(path.join(HERE, "engine-handoff.json")); } catch { /* already gone */ }
-      },
+      // Both expire, so a swap that dies here leaves the supervisor to respawn.
+      reserveHandoff: shrink
+        ? () => writeFileSync(HANDOFF, JSON.stringify({ pid: 0, reserved: true, by: process.pid, waitMs: SHRINK_LIMIT_MS, until: Date.now() + SHRINK_LIMIT_MS }))
+        : bySupervisor ? null : () => writeFileSync(HANDOFF, JSON.stringify({ pid: 0, reserved: true, until: Date.now() + 20_000 })),
+      writeHandoff: (pid) => writeFileSync(HANDOFF, JSON.stringify({ pid, until: Date.now() + 60_000 })),
+      clearHandoff: () => { try { unlinkSync(HANDOFF); } catch { /* already gone */ } },
+      ...shrink,
     },
-    engineState: async (port) => {
-      try {
-        const response = await fetch(`http://127.0.0.1:${port}/__byok-api__/api/engine-state`, {
-          signal: AbortSignal.timeout(2000),
-        });
-        if (!response.ok) return { reachable: false, state: null };
-        return { reachable: true, state: await response.json() };
-      } catch {
-        return { reachable: false, state: null };
-      }
+    // The port is read every time: a restarted engine can bind another one.
+    engineState: async () => {
+      const state = await readJson(`${await engineServiceBase(env)}/__byok-api__/api/engine-state`);
+      return { reachable: state !== null, state };
     },
     hostBusy: async () => {
-      try {
-        const response = await fetch(`http://127.0.0.1:${Number(env.FLASH_HOST_PORT) || 8766}/health`, {
-          signal: AbortSignal.timeout(2000),
-        });
-        if (!response.ok) return { known: false, busy: [] };
-        const body = await response.json();
-        if (!Array.isArray(body?.busy)) return { known: false, busy: [] };
-        return {
-          known: true,
-          busy: body.busy.filter((row) => {
-            const reasons = Array.isArray(row?.reasons) ? row.reasons : [];
-            return reasons.some((reason) => reason !== "turn-open");
-          }),
-        };
-      } catch {
-        return { known: false, busy: [] };
-      }
+      const body = await readJson(`http://127.0.0.1:${Number(env.FLASH_HOST_PORT) || 8766}/health`);
+      if (!Array.isArray(body?.busy)) return { known: false, busy: [] };
+      return {
+        known: true,
+        busy: body.busy.filter((row) => (row?.reasons || []).some((reason) => reason !== "turn-open")),
+      };
     },
-    dbRunningCalls: () => readDbRunningCalls(env),
-    enginePid: () => realEnginePid(readServicePort(env)),
     stopEngine: (pid) => { process.kill(pid); },
-    pidAlive: (pid) => {
-      if (!pid) return false;
-      try { process.kill(pid, 0); return true; } catch { return false; }
-    },
+    pidAlive,
+    mayStop,
     clock: () => Date.now(),
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     fs: {
-      exists: (file) => existsSync(file),
-      statSize: (file) => statSync(file).size,
-      copy: (from, to) => copyFileSync(from, to),
-      rename: (from, to) => renameSync(from, to),
-      remove: (file) => unlinkSync(file),
+      exists: existsSync,
+      copy: copyFileSync,
+      rename: renameSync,
+      remove: unlinkSync,
       hash: sha256,
       isExecutable,
     },
   });
-  // s74: never process.exit() after a fetch (libuv assert on Node 24/Windows).
-  process.exitCode = code;
+}
+
+const SHRINK_LIMIT_MS = 5 * 60_000;
+/** On 2026-12-23 something else kept the database open for more than 10 s. */
+const DB_RELEASE_WAIT_MS = 45_000;
+
+/** The shrink, its undo and its clean-up, for the engine's own database. */
+async function databaseWork(env) {
+  const { shrinkDatabase, undoShrink } = await import("./shrink-db.mjs");
+  const file = engineDbPath(env);
+  const gb = (bytes) => `${(bytes / 2 ** 30).toFixed(2)} GB`;
+  return {
+    whileStopped: () => {
+      const started = Date.now();
+      const { before, after } = shrinkDatabase(file, { waitMs: DB_RELEASE_WAIT_MS });
+      return `database shrunk from ${gb(before)} to ${gb(after)} in ${Math.round((Date.now() - started) / 1000)}s`;
+    },
+    undoWhileStopped: () => (undoShrink(file) ? "the database from before the shrink is back" : ""),
+    afterServing: () => { if (existsSync(`${file}.before-shrink`)) unlinkSync(`${file}.before-shrink`); },
+  };
+}
+
+/**
+ * A program started by an administrator can only be stopped by one. The engine
+ * an elevated swap started on 2026-12-22 could be neither swapped from a normal
+ * window nor restarted by the supervisor, which has no such rights. So an
+ * elevated swap leaves the start to the supervisor: 6 s instead of 0.3 s.
+ */
+function supervisorStartsEngine() {
+  let supervisor = 0;
+  try { supervisor = Number(readFileSync(path.join(HERE, "flash-supervisor.pid"), "utf8").trim()); } catch { /* not running */ }
+  if (!pidAlive(supervisor)) return false;
+  const groups = spawnSync("whoami", ["/groups"], { encoding: "utf8", windowsHide: true });
+  return /S-1-16-(12288|16384)\b/.test(groups.stdout || "");
 }
 
 function sha256(file) {

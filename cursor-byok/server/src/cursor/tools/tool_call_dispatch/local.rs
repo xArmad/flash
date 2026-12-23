@@ -10,17 +10,6 @@ use crate::{
 use super::ToolStart;
 use crate::cursor::tools::tool_call_result as result;
 
-pub(super) fn start(
-    call: &ToolCall,
-    message_index: usize,
-    context: &ExecContext,
-) -> Result<ToolStart> {
-    Ok(ToolStart {
-        messages: Vec::new(),
-        completion: Some(result::local(call, message_index, context)?),
-    })
-}
-
 /// The same dispatch, off the runtime: `result::local_off_runtime` moves the
 /// tools that spawn a child process or walk the filesystem onto the blocking
 /// pool. A blocking call on a Tokio worker parks that worker, and enough of

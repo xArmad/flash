@@ -1,4 +1,4 @@
 {
   "comment": "s74d: the files the running supervisor is made of. flash-supervisor.mjs writes their hash at start (flash-supervisor.rev.json); the Flash panel recomputes it and warns when the running supervisor predates the code on disk. Keep in step with flash-supervisor.mjs's local imports.",
-  "files": ["flash-supervisor.mjs", "slot-health.mjs", "supervisor-policy.mjs", "skill-cap-keeper.mjs", "supervisor-rev.mjs", "engine-health.mjs"]
+  "files": ["flash-supervisor.mjs", "slot-health.mjs", "supervisor-policy.mjs", "skill-cap-keeper.mjs", "supervisor-rev.mjs", "engine-health.mjs", "engine-port.mjs", "log-rotate.mjs", "pid-alive.mjs"]
 }

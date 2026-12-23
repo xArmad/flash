@@ -4,8 +4,6 @@
  *
  * The `/goal` replica, driven directly. No Cursor, no model, no network.
  *
- *   G1  the grammar: "/goal <condition>", "/goal", pause/resume/status/clear
- *       plus Claude Code's aliases (stop, off, reset, none, cancel)
  *   G2  one goal per conversation; a new /goal replaces the old
  *   G3  a verdict of not-met keeps it active and yields a "continue" turn
  *   G4  met and impossible finish and clear it (the next status says so)
@@ -31,20 +29,6 @@ let fail = 0;
 const check = (name, fn) => {
   try { fn(); pass += 1; console.log(`PASS ${name}`); } catch (e) { fail += 1; console.log(`FAIL ${name}: ${e.message}`); }
 };
-
-check("G1 the /goal grammar and Claude Code's aliases", () => {
-  assert.deepEqual(g.parseGoalText("/goal all tests pass"), { type: "set", condition: "all tests pass" });
-  assert.deepEqual(g.parseGoalText("/goal"), { type: "status" });
-  assert.deepEqual(g.parseGoalText("/goal status"), { type: "status" });
-  assert.deepEqual(g.parseGoalText("/goal pause"), { type: "pause" });
-  assert.deepEqual(g.parseGoalText("/goal resume"), { type: "resume" });
-  for (const alias of g.CLEAR_ALIASES) assert.deepEqual(g.parseGoalText(`/goal ${alias}`), { type: "clear" }, alias);
-  // "clear the cache" is a condition, not the clear command
-  assert.deepEqual(g.parseGoalText("/goal clear the build cache and rebuild"), { type: "set", condition: "clear the build cache and rebuild" });
-  // not a goal at all
-  assert.equal(g.parseGoalText("please /goal later"), null);
-  assert.equal(g.parseGoalText("/goals"), null);
-});
 
 check("G2 one goal per conversation; a new /goal replaces the old", () => {
   const a = g.startGoal("conv-a", "first condition", { now: 1 });

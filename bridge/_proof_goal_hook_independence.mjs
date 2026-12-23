@@ -133,9 +133,10 @@ await checkAsync("H3 a foreign hook that writes a prompt does not change what we
 
 // H4: the outcome is recorded ---------------------------------------------
 await check("H4 the outcome is recorded, so a lost answer is visible", () => {
-  const rate = g.hookAnswerRate();
-  assert.ok(rate.total >= 3, `expected several recorded outcomes, got ${rate.total}`);
-  assert.ok(rate.answered >= 3, `expected our answers to be recorded, got ${rate.answered}/${rate.total}`);
+  const outcomes = fs.readFileSync(path.join(env.FLASH_GOAL_DIR, "events.jsonl"), "utf8").trim().split("\n")
+    .map((line) => JSON.parse(line))
+    .filter((e) => e.type === "hook-answered");
+  assert.deepEqual(outcomes.map((e) => [e.conversationId, e.answered]), [["h1", true], ["h2", true], ["h3", true]]);
 });
 
 // H5: removing the foreign hook changes nothing ---------------------------

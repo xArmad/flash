@@ -1,5 +1,69 @@
 # Changes
 
+## 2026-12-23 - 259 (fix): long chats keep their context and finish their turns; updates, routing, accounts and goals repaired; releases can ship again
+
+**Ask (owner).** "Why tf is deepseek overthinking so much, is this fixable?", then "Flash is broken? ... look at it and
+change everything if possible", then "You just stopped generating ... you lost context of what you were doing ...
+solve them". Decisions: fix everything in the order updates, routing, accounts, goals, database; there is only one
+Claude account, so no real subscription switching; the November request logs may be deleted.
+
+**Why DeepSeek circled (chat b17d11be: 374 tool calls, no edit).** Four faults on the path between Cursor and a model:
+- Every tool result was sent twice on the OpenAI Chat adapter (since December 3). It is sent once
+  (`a_tool_result_reaches_the_model_once`).
+- A trim could drop the request itself. The first request and the newest one now stay
+  (`a_long_turn_keeps_the_request_and_a_steady_cut`).
+- A model never got its own earlier thinking back; it does now, Claude's signed thinking included.
+- After 20 rounds of look-ups with no text and no edit the model is told to write down its decision and act
+  (`lookup_reminder.rs`). In a replay with a test build, the reminder with the thinking reached an edit in 8 of 8 runs,
+  the reminder alone in 5 of 8.
+
+**Why this chat stopped, then forgot its task (99e37990).**
+- Opus 5.6 was missing from the hand-written model table, got a 200K guess and a 32,000-token reply cap, thinking
+  included. Windows and caps come from the synced `/v1/models` list (`_proof_claude_faults.mjs` C1).
+- Cursor then added its own "your response was cut off" note as a user message and the trim kept only that:
+  886 messages to 1. A message Cursor wrote is never taken for the owner's request
+  (`a_note_from_cursor_is_never_taken_for_the_request`). Live: 1,177 messages trimmed to 401 where the old engine kept 177.
+
+**Updates and restarts.** The last 40 release runs had failed: two judge proofs read this machine's Claude model list. A
+failed update now puts every file back and can roll the engine back too (U13-U15); one dead transport no longer
+restarts the host under chats on another (H1-H4); the engine's recorded ports are used everywhere instead of 54370
+(P1-P5). The engine swap was rewritten (S1-S18): it read Windows' "not allowed" as "already stopped" and could not
+replace an engine started as administrator (`pid-alive.mjs`).
+
+**Routing (`routing_tests.rs`).** A refused request is not resent in a loop (298 sends in 3 s before); every account is
+reached; an answer or a tool call cut by the output limit is not reported as finished; a late cancel or a reconnect
+does not stop the new answer. The 2 MB limit on Flash's own API is gone.
+
+**Accounts, Claude, Gemini.** Website logins that share one Claude login reach a limit together and are asked once (C2,
+C3); the OpenCode account picked in the panel is the one used (N7); screenshots are not counted as text and belong to
+the login that uploaded them (C5, C9); Gemini shows a failed reply as an error, keeps two tool calls apart and stops on Stop.
+
+**Goals (`_proof_goal_faults.mjs`, G1-G19).** A failed judge, an errored turn or the hourly limit no longer ends a goal
+silently; a new install has a working judge; recorded evidence and the end of a long turn reach the judge; "met" wins
+over "waiting"; one chat or project cannot change another's goal.
+
+**Database.** Detailed logging had saved 85 GB of full requests from November 12 to 18. They are deleted; the setting now
+keeps the newest 200 calls (`detailed_logging_keeps_only_the_newest_calls`). `_swap_engine_idle.mjs --shrink-db` rewrites
+the file while the engine is stopped, checks the copy and undoes it on failure (`shrink-db.mjs`, D1-D6). **Not yet done on
+the owner's file:** the run of 16:21Z installed the engine (`048858A5`) but left the 87 GB file as it was, because another
+program kept the database open for the 10 s it waited; which one is not known. It now waits 45 s, and no longer gives up
+on the "disk I/O error" Windows gives for a moment after a program is stopped (D6).
+
+**Proofs.** Ten proofs were skipped by every default run on a guess from their text; two of them asserted behaviour that
+was changed on purpose, one had been red on committed code. All ten run now. Offline proofs get their own account,
+routing and database paths (`proof-sandbox.mjs`). The release runs the offline proofs and the engine's tests, with outside
+requests refused: 41 usage checks with made-up keys and 6 calls to api2.cursor.sh came from one engine test run.
+**156/156 offline proofs, 657 engine tests, 0 undefined names**, from a clean copy of what is committed.
+
+**The whole map.**
+1. Sent again: Closed (`a_refused_request_is_not_resent_in_a_loop`).
+2. A second cook: Closed (`closing_the_old_stream_after_a_reconnect_keeps_the_answer_running`).
+3. Dies or compacts: Closed for the request (the two trim tests above). An engine swap still waits for idle.
+4. A tool call twice: Closed (`a_tool_result_reaches_the_model_once`, `a_tool_call_cut_by_the_output_limit_is_not_sent_as_complete`).
+5. A reply in the wrong conversation: Closed. No website completion path is left; uploads are kept per login (C9).
+6. Accounts and the shared login: Closed (N4, N7).
+7. The switch: Closed (`_proof_flash_switch_host.mjs`, back in the default run).
+
 ## 2026-12-22 - 258ag (fix): "Change model" in the Goal Judge picker is a drop-down of the real models (no more typed model ids)
 
 **Ask (owner, screenshot of the input box).** "There's still no dropdown menu when I go change the judge, there's

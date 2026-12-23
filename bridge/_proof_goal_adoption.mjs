@@ -26,6 +26,8 @@ const checks = path.join(box, "goal-checks");
 fs.mkdirSync(checks, { recursive: true });
 process.env.FLASH_GOAL_DIR = goals;
 process.env.FLASH_GOAL_CHECKS_DIR = checks;
+// A shell inside Cursor exports its own chat's id, and `pending` would mean that chat.
+delete process.env.CURSOR_CONVERSATION_ID;
 const g = await import("./goal.mjs");
 
 let pass = 0;

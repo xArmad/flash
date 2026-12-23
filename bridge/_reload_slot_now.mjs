@@ -63,7 +63,9 @@ import { appendFileSync, closeSync, existsSync, fstatSync, openSync, readFileSyn
 import { spawn } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { parseListeners, runNetstat } from "./engine-health.mjs";
 import { HOT_RELOAD_MODULES } from "./hot-reload-modules.mjs";
+import { pidAlive } from "./pid-alive.mjs";
 import { idleVerdict, restartOutcome } from "./reload-idle.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -105,11 +107,6 @@ function alert(line) {
   // things broken" marker without stepping on the main log.
   log(`ALERT: ${line}`);
   try { appendFileSync(ALERT_LOG, `${new Date().toISOString()} [${process.pid}] ${line}\n`); } catch { /* best effort */ }
-}
-
-function pidAlive(pid) {
-  if (!pid) return false;
-  try { process.kill(pid, 0); return true; } catch { return false; }
 }
 
 function acquirePidLock() {
@@ -162,16 +159,7 @@ function sessionIdleMs(session) {
 }
 
 async function slotPid() {
-  return await new Promise((resolve) => {
-    const c = spawn("netstat", ["-ano"], { windowsHide: true });
-    let out = "";
-    c.stdout.on("data", (b) => { out += String(b); });
-    c.on("exit", () => {
-      const m = out.match(new RegExp(`127\\.0\\.0\\.1:${SLOT_PORT}\\s+.*LISTENING\\s+(\\d+)`));
-      resolve(m ? Number(m[1]) : 0);
-    });
-    c.on("error", () => resolve(0));
-  });
+  return parseListeners(await runNetstat()).find((row) => row.port === SLOT_PORT)?.pid || 0;
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));

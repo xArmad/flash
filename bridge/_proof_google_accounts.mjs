@@ -125,6 +125,17 @@ await checkAsync("an expired access token is refreshed once for concurrent calle
   assert.equal(b, c);
 });
 
+await checkAsync("two accounts refreshing at the same time each get their own token", async () => {
+  const cache = createTokenCache({
+    fetchImpl: fakeFetch((url, init) => ({
+      body: { access_token: `ya29.for-${new URLSearchParams(init.body).get("refresh_token")}`, expires_in: 3600 },
+    })),
+    now: () => 1_000_000,
+  });
+  const tokens = await Promise.all([cache.accessToken("accountA"), cache.accessToken("accountB")]);
+  assert.deepEqual(tokens, ["ya29.for-accountA", "ya29.for-accountB"]);
+});
+
 await checkAsync("a cached token is reused until five minutes before expiry", async () => {
   let calls = 0;
   let now = 0;

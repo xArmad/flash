@@ -13,25 +13,25 @@
  * VS Code reads http.proxy at window start). Rejected: the byok "enable"
  * button, which closed Cursor with taskkill /T.
  */
-import { spawn, execSync } from "node:child_process";
-import { appendFileSync, writeFileSync, readFileSync, existsSync, unlinkSync, renameSync, statSync, openSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { appendFileSync, closeSync, writeFileSync, readFileSync, existsSync, unlinkSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { probeSlotHealth, readSlotHealth, deadTransports } from "./slot-health.mjs";
+import { createHostGuard } from "./slot-health.mjs";
 import { acquireSupervisorLock, engineRestartDecision, restartDelay, nextAttempt } from "./supervisor-policy.mjs";
 import { createSkillCapKeeper } from "./skill-cap-keeper.mjs";
 import { writeSupervisorRev } from "./supervisor-rev.mjs";
-import { ENGINE_HEALTH_PATH, createEnginePorts, probeEnginePid, startEngineWatchdog } from "./engine-health.mjs";
+import { ENGINE_HEALTH_PATH, createEnginePorts, findEnginePid, openEngineLog, probeEnginePid, startEngineWatchdog } from "./engine-health.mjs";
+import { engineBoundPorts } from "./engine-port.mjs";
+import { rotateLog } from "./log-rotate.mjs";
+import { pidAlive } from "./pid-alive.mjs";
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const flag = path.join(root, "flash.on");
 const pidFile = path.join(root, "flash-supervisor.pid");
 const logFile = path.join(root, "flash-supervisor.log");
 const exe = path.join(root, "vendor", "cursor-byok", "cursor-byok-desktop.exe");
-// Before the third failure kills the slot, one probe gets this long. A host
-// pause of a few seconds must not cut a live reply; a wedged loop still fails.
-const SLOT_CONFIRM_MS = 6000;
-// §180: the engine gets the same treatment. These are probe bounds, not
+// §180: the engine is probed too. These are probe bounds, not
 // patience: a serving engine answers its own /__byok-api__/healthz in ~1.5 ms,
 // so 1.5 s is already a stalled process and 6 s is a settled verdict.
 const ENGINE_PROBE_MS = 1500;
@@ -59,52 +59,6 @@ const enginePorts = createEnginePorts();
 const slot = path.join(root, "provider-host.mjs");
 const slotLog = path.join(root, "flash-slot.log");
 
-// §43 2026-10-30: flash-slot.log rotation. Owner's prefix-discipline rule
-// keeps the request body small; the operational log should match. Pre-§43
-// the file grew unbounded (1.5+ MB per session observed in CHANGES.md §41
-// forensics). Now:
-//   - On supervisor startup, if `flash-slot.log` > MAX, rotate to `.1`.
-//   - On each append, if the running write counter crosses MAX, rotate.
-//   - Keep at most KEEP generations: `.1`, `.2`, `.3`; older gets deleted.
-// Rotation is append-safe (renameSync preserves open handles on POSIX,
-// and on Windows the supervisor's own append is sequential so a rename
-// just before the next append is race-free). The slot child's stderr is
-// piped THROUGH the supervisor (SLOT_STDIO = ignore,pipe,pipe), so no
-// fd-inheritance subtlety.
-const SLOT_LOG_MAX_BYTES = 10 * 1024 * 1024; // 10 MB per generation
-const SLOT_LOG_KEEP = 3;
-let slotLogBytesInProcess = 0;
-
-function rotateSlotLog(reason) {
-  try {
-    for (let i = SLOT_LOG_KEEP; i >= 1; i -= 1) {
-      const older = `${slotLog}.${i + 1}`;
-      const newer = `${slotLog}.${i}`;
-      if (i === SLOT_LOG_KEEP && existsSync(newer)) {
-        try { unlinkSync(newer); } catch { /* best effort */ }
-      } else if (existsSync(newer)) {
-        try { renameSync(newer, older); } catch { /* skip */ }
-      }
-    }
-    if (existsSync(slotLog)) {
-      try { renameSync(slotLog, `${slotLog}.1`); } catch { /* keep old; next write continues */ }
-    }
-    slotLogBytesInProcess = 0;
-    try { appendFileSync(slotLog, `${new Date().toISOString()} supervisor rotated flash-slot.log (${reason})\n`); } catch {}
-  } catch {
-    // Rotation is a hygiene step. Never let it crash the supervisor.
-  }
-}
-
-// On supervisor boot: rotate if already too big (prior process left it full).
-if (existsSync(slotLog)) {
-  try {
-    const sz = statSync(slotLog).size;
-    if (sz > SLOT_LOG_MAX_BYTES) rotateSlotLog(`startup size=${sz}`);
-    else slotLogBytesInProcess = 0;
-  } catch { /* ignore */ }
-}
-
 if (!existsSync(flag)) {
   console.log("flash.on is absent; supervisor exiting");
   process.exit(0);
@@ -114,10 +68,6 @@ function log(message) {
   try { appendFileSync(logFile, `${new Date().toISOString()} ${message}\n`); } catch {}
 }
 
-function pidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try { process.kill(pid, 0); return true; } catch { return false; }
-}
 
 // Singleton (owner 2026-10-28). `flash.ps1 ensure` starts a supervisor when
 // the slot is unhealthy even if one is alive; two copies fought for the ports.
@@ -142,69 +92,8 @@ let stopping = false;
 let slotChild = null;
 let slotStartedAt = 0;
 let slotRestarting = false;
-let unhealthySlotChecks = 0;
-let healthCheckRunning = false;
 // Per child: restart attempt count and when the current copy started.
 const restarts = new Map();
-
-/**
- * The slot's own stdout and stderr, kept.
- *
- * The first attempt passed an `openSync` fd as the child's stdio. It works in
- * isolation (`_proof_slot_log.mjs`), but the live supervisor's slot wrote
- * nothing to `flash-slot.log` while `the old slot-crash.log` captured the same
- * crash. A pipe read in the parent avoids fd inheritance entirely: every line
- * the slot writes is appended by the supervisor, and a restart reuses the same
- * two pipes.
- */
-const SLOT_STDIO = ["ignore", "pipe", "pipe"];
-
-function startChild(name, command, args, env, stdio, restart) {
-  const startedAt = Date.now();
-  const child = spawn(command, args, {
-    cwd: root,
-    windowsHide: true,
-    stdio,
-    env,
-  });
-  if (name === "slot") {
-    const append = (chunk) => {
-      try { appendFileSync(slotLog, chunk); } catch {}
-      // §43 2026-10-30: track in-process bytes and rotate when crossing the
-      // size cap. The counter is approximate (we read chunk.length rather
-      // than restat'ing the file every write), but errs on the side of
-      // rotating too early, not too late.
-      slotLogBytesInProcess += chunk.length;
-      if (slotLogBytesInProcess >= SLOT_LOG_MAX_BYTES) {
-        rotateSlotLog(`inline bytes=${slotLogBytesInProcess}`);
-      }
-    };
-    child.stdout?.on("data", append);
-    child.stderr?.on("data", append);
-  }
-  children.add(child);
-  child.on("exit", (code) => {
-    children.delete(child);
-    if (name === "slot" && slotChild === child) {
-      slotChild = null;
-      slotRestarting = false;
-      unhealthySlotChecks = 0;
-    }
-    if (stopping || !existsSync(flag)) return;
-    // Restart through startSlot/startEngine, not startChild. The old direct
-    // call left slotChild null after the first slot restart, and
-    // checkSlotHealth returns early on !slotChild: every restart-slot deploy
-    // switched the watchdog off until the next supervisor start.
-    const attempt = nextAttempt(restarts.get(name), Date.now() - startedAt);
-    restarts.set(name, attempt);
-    const delay = restartDelay(attempt);
-    log(`${name} exited ${code}; restart ${attempt} in ${Math.round(delay / 1000)}s`);
-    setTimeout(() => {
-      if (!stopping && existsSync(flag)) restart();
-    }, delay);
-  });
-  return child;
-}
 
 // §56 2026-11-01 — Slot adoption support (symmetric to §51/§51b for engine).
 //
@@ -295,6 +184,7 @@ function startSlot() {
     if (adoptPid) {
       adoptedSlotPid = adoptPid;
       slotStartedAt = Date.now();
+      hostGuard.started({ serving: true });
       log(`§56 adopted existing slot pid=${adoptPid} on :8766`);
       watchAdoptedSlot(adoptPid);
       return;
@@ -302,6 +192,7 @@ function startSlot() {
     const env = { ...process.env };
     env.NODE_PATH = path.join(process.env.APPDATA || "", "npm", "node_modules");
     slotStartedAt = Date.now();
+    hostGuard.started();
     // §58 2026-11-01 — Owner-reported: "every time I send a prompt into the
     // chat or you start your own session, like 6-7 terminals launch and
     // close." Root cause: §56b's `stdio: ["ignore", "pipe", "pipe"]` combined
@@ -347,7 +238,6 @@ function startSlot() {
       if (slotChild === child) {
         slotChild = null;
         slotRestarting = false;
-        unhealthySlotChecks = 0;
       }
       if (stopping || !existsSync(flag)) return;
       const aliveMs = Date.now() - spawnTime;
@@ -373,85 +263,11 @@ function startSlot() {
     .finally(() => { startSlotInFlight = false; });
 }
 
-// §51 2026-10-31: engine adoption to shrink the supervisor-restart gap.
-//
-// Owner, 2026-10-31: "fully complete the task; redesign if needed; big
-// changes OK." Hop 7 (switch lag) was Left-with-reason earlier this week;
-// retracted here. Slot restarts (§33) already keep the engine alive because
-// `_reload_slot_now.mjs` only touches the slot child. Supervisor restarts
-// (§45), used when a flash-supervisor.mjs edit ships, still took the engine
-// down for ~15s because `Stop-OwnedProcesses` killed cursor-byok-desktop
-// alongside the supervisor.
-//
-// §51 mechanism:
-//   1. On startEngine(), netstat 54370. If a pid is listening AND its
-//      process name is cursor-byok-desktop, record the pid and start a
-//      watchdog (setInterval + process.kill(pid, 0)) instead of spawning.
-//   2. Companion `flash.ps1 restart-supervisor` verb kills ONLY the
-//      supervisor pid, so the engine survives across the restart and gets
-//      adopted by the new supervisor.
-//   3. On supervisor shutdown, do NOT kill the adopted engine — its
-//      lifetime belongs to the next supervisor instance.
-//
-// Not covered in §51: slot adoption. The slot uses pipe stdio to this
-// supervisor, so it dies on supervisor exit via EPIPE on its next stdout
-// write. Switching the slot to detached stdio is a larger change deferred
-// to §52 if the engine-only reduction to ~4s turns out insufficient.
+// The engine outlives this supervisor: it is spawned detached, and shutdown()
+// leaves it running. A new supervisor finds it on the ports the engine recorded
+// and watches it, so a supervisor restart never touches a chat.
 let adoptedEnginePid = null;
 let adoptedEngineWatcher = null;
-
-function queryTcpPortOwner(port) {
-  try {
-    const out = execSync("netstat -ano -p TCP", {
-      encoding: "utf8",
-      timeout: 2000,
-      windowsHide: true,
-      maxBuffer: 4 * 1024 * 1024,
-    });
-    for (const line of out.split(/\r?\n/)) {
-      // "  TCP    127.0.0.1:54370        0.0.0.0:0              LISTENING       47532"
-      const m = line.match(/^\s*TCP\s+\S+:(\d+)\s+\S+\s+LISTENING\s+(\d+)\s*$/);
-      if (m && Number(m[1]) === port) return Number(m[2]);
-    }
-  } catch {}
-  return null;
-}
-
-function processExeName(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return null;
-  // Liveness guard first — cheaper than spawning PowerShell for a dead pid.
-  try { process.kill(pid, 0); } catch { return null; }
-  try {
-    const out = execSync(
-      `powershell -NoProfile -NonInteractive -Command "(Get-Process -Id ${pid} -EA 0).ProcessName"`,
-      { encoding: "utf8", timeout: 3000, windowsHide: true },
-    );
-    const name = out.trim();
-    return name || null;
-  } catch {
-    return null;
-  }
-}
-
-function tryAdoptEngine() {
-  const pid = queryTcpPortOwner(54370);
-  if (!pid) return null;
-  const name = processExeName(pid);
-  if (!name) return null;
-  // Get-Process ProcessName returns the base name without .exe.
-  if (name.toLowerCase() !== "cursor-byok-desktop") return null;
-  return pid;
-}
-
-/** §51 liveness, unchanged: EPERM means alive but we lack rights. */
-function enginePidAlive(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return Boolean(error && error.code === "EPERM");
-  }
-}
 
 /**
  * §180 2026-11-18: this used to be `process.kill(pid, 0)` alone, which says
@@ -501,7 +317,7 @@ function respawnEngineAfterDeath(startedAt, waitedSince = 0) {
   // `engineRestartDecision` in supervisor-policy.mjs for the measured races.
   const handoff = readEngineHandoff();
   const since = waitedSince || Date.now();
-  const decision = engineRestartDecision({ handoff, pidAlive: enginePidAlive, waitedMs: Date.now() - since });
+  const decision = engineRestartDecision({ handoff, pidAlive, waitedMs: Date.now() - since });
   if (decision.action === "adopt") {
     clearEngineHandoff();
     adoptedEnginePid = decision.pid;
@@ -530,16 +346,6 @@ function respawnEngineAfterDeath(startedAt, waitedSince = 0) {
   }, delay).unref?.();
 }
 
-/** stdio for a detached engine: stdout and stderr appended to engine-stderr.log. */
-function engineStdio() {
-  try {
-    const fd = openSync(path.join(root, "engine-stderr.log"), "a");
-    return ["ignore", fd, fd];
-  } catch {
-    return "ignore";
-  }
-}
-
 /** The engine a planned swap just started (or reserved), if the handoff is still fresh. */
 function readEngineHandoff() {
   try {
@@ -547,7 +353,9 @@ function readEngineHandoff() {
     if (Date.now() > Number(data?.until || 0)) return null;
     const pid = Number(data?.pid) || 0;
     if (pid) return { pid, reserved: false };
-    return data?.reserved === true ? { pid: 0, reserved: true } : null;
+    return data?.reserved === true
+      ? { pid: 0, reserved: true, by: Number(data.by) || 0, waitMs: Number(data.waitMs) || 0 }
+      : null;
   } catch {
     return null;
   }
@@ -572,7 +380,7 @@ function watchAdoptedEngine(pid, { graceMs = 0 } = {}) {
   enginePorts.forget();
   adoptedEngineWatcher = startEngineWatchdog({
     pid,
-    isAlive: () => enginePidAlive(pid),
+    isAlive: () => pidAlive(pid),
     probe: ({ confirm } = {}) =>
       probeEnginePid(pid, {
         timeoutMs: confirm ? ENGINE_CONFIRM_MS : ENGINE_PROBE_MS,
@@ -600,131 +408,67 @@ function watchAdoptedEngine(pid, { graceMs = 0 } = {}) {
   });
 }
 
-function startEngine() {
-  // §51: check for an adoptable engine first. If port 54370 is already held
-  // by a cursor-byok-desktop process (from the previous supervisor
-  // instance), watch that process instead of spawning a new one.
-  const adoptPid = tryAdoptEngine();
-  if (adoptPid) {
-    adoptedEnginePid = adoptPid;
-    log(`§51 adopted existing engine pid=${adoptPid} on :54370`);
-    watchAdoptedEngine(adoptPid);
-    return;
-  }
-  // §51b 2026-11-01: fresh engine spawn must be DETACHED so a future
-  // supervisor restart can preserve it. The first §51 ship used
-  // `startChild` which spawns through Node's default Windows Job Object;
-  // when the supervisor dies, Windows auto-kills all Job Object children,
-  // defeating adoption. First live test confirmed this: engine 47532
-  // (child of supervisor 29540) was killed when 29540 died, forcing new
-  // supervisor 58348 to spawn new engine 83340 instead of adopting.
-  //
-  // Fix: spawn detached + unref + apply the same watchdog pattern the
-  // adoption path uses. This treats our own fresh engine identically to
-  // one we'd adopt from a prior supervisor — Windows Job Object escape
-  // via `detached:true`, orphan survival across supervisor restart, and
-  // watchdog respawn if the engine dies on its own.
-  const env = { ...process.env, REVERSECURSOR_FLASH: "1" };
-  const child = spawn(exe, ["--autostart"], {
-    cwd: root,
-    windowsHide: true,
-    // The engine's own output goes to a file, not nowhere: on 2026-11-29 two
-    // engines died with no log line, no Windows event and no crash dump, and a
-    // Rust panic or abort message is written to stderr before the log flushes.
-    stdio: engineStdio(),
-    env,
-    detached: true, // escape Windows Job Object; survive supervisor exit
-  });
-  child.unref(); // supervisor's event loop no longer waits on this child
-  const pid = child.pid;
-  if (pid) {
-    adoptedEnginePid = pid;
-    log(`§51b spawned detached engine pid=${pid} on :54370 (watchdog + survives supervisor restart)`);
-    watchAdoptedEngine(pid, { graceMs: ENGINE_STARTUP_GRACE_MS });
-  } else {
-    log("§51b spawn returned no pid; falling back to tracked child");
-    startChild("engine", exe, ["--autostart"], env, "ignore", startEngine);
+let engineStarting = false;
+
+/** Watch the engine that is already running, or start one. */
+async function startEngine() {
+  if (engineStarting || adoptedEnginePid) return;
+  engineStarting = true;
+  const startedAt = Date.now();
+  try {
+    const running = await findEnginePid(Object.values(await engineBoundPorts()));
+    if (stopping || !existsSync(flag)) return;
+    if (running) {
+      adoptedEnginePid = running;
+      log(`§51 adopted existing engine pid=${running}`);
+      watchAdoptedEngine(running);
+      return;
+    }
+    // Detached: Windows ends every child in Node's job object with its parent.
+    const out = openEngineLog(root);
+    const child = spawn(exe, ["--autostart"], {
+      cwd: root,
+      windowsHide: true,
+      stdio: ["ignore", out, out],
+      env: { ...process.env, REVERSECURSOR_FLASH: "1" },
+      detached: true,
+    });
+    closeSync(out);
+    child.on("error", (error) => log(`the engine could not be started: ${error?.message || error}`));
+    child.unref();
+    if (!child.pid) {
+      respawnEngineAfterDeath(startedAt);
+      return;
+    }
+    adoptedEnginePid = child.pid;
+    log(`§51b spawned detached engine pid=${child.pid} (survives a supervisor restart)`);
+    watchAdoptedEngine(child.pid, { graceMs: ENGINE_STARTUP_GRACE_MS });
+  } catch (error) {
+    log(`startEngine error: ${error?.message || error}`);
+    respawnEngineAfterDeath(startedAt);
+  } finally {
+    engineStarting = false;
   }
 }
 
+const hostGuard = createHostGuard({
+  log,
+  // A host this supervisor spawned has an exit handler and an adopted one has a
+  // watcher; either starts the next host once this one is gone.
+  restart() {
+    const pid = slotChild?.pid || adoptedSlotPid;
+    if (!pid) return;
+    slotRestarting = true;
+    setTimeout(() => { slotRestarting = false; }, 10_000).unref?.();
+    try { process.kill(pid); } catch (error) { log(`could not stop provider host pid ${pid}: ${error?.message || error}`); }
+  },
+});
+
 async function checkSlotHealth() {
-  // §74: also check an ADOPTED slot (after a supervisor restart slotChild is
-  // null and only adoptedSlotPid is set). The `!slotChild` guard skipped every
-  // check then, so a wedged slot that stayed alive was never restarted.
-  if (stopping || !existsSync(flag) || healthCheckRunning || !(slotChild || adoptedSlotPid) || slotRestarting) return;
-  // Allow startup to settle. Requiring three bounded failures avoids
-  // recycling RPC workers for one transient Windows scheduling or disk pause.
-  if (Date.now() - slotStartedAt < 15000) return;
-  healthCheckRunning = true;
-  let healthy = false;
-  let downTransports = [];
-  let health = null;
-  try {
-    health = await readSlotHealth();
-    healthy = health !== null;
-    // 2026-11-18: 8766 answering is not the whole story. On 11-18 the host
-    // answered /health for two hours while every request to the Claude
-    // transport on 8771 failed (engine DB: 338 calls, 0 successes,
-    // 11:59:23Z-13:44:38Z) and this check never noticed. Every transport the
-    // host declares is now probed end to end on its own port; one that does
-    // not answer for itself counts as an unhealthy slot.
-    if (healthy) {
-      downTransports = await deadTransports(health);
-      if (downTransports.length) {
-        healthy = false;
-        log(`slot transport down: ${downTransports.map((row) => `${row.provider}@${row.port}(${row.reason})`).join(",")}`);
-      }
-    }
-    // The third failed check is the one that kills the slot. A busy host can
-    // miss three 1.8 s probes while the slot is fine: on 2026-10-27 07:41 the
-    // slot served a request and then failed three probes with no blocked event
-    // loop. One longer confirmation separates "slow" from "wedged" before a
-    // live reply is cut, and a real wedge still fails it.
-    if (!healthy && unhealthySlotChecks >= 2) {
-      healthy = await probeSlotHealth(SLOT_CONFIRM_MS);
-      if (healthy && health) {
-        const stillDown = await deadTransports(health);
-        if (stillDown.length) healthy = false;
-        else downTransports = [];
-      }
-      if (healthy) log("slot answered the longer confirmation; not restarting");
-    }
-  } catch {
-    // This probe runs in the supervisor, so it still fires if the slot's
-    // event loop is blocked and cannot answer its own health endpoint.
-  } finally {
-    healthCheckRunning = false;
-  }
-
-  if (healthy) {
-    if (unhealthySlotChecks > 0) log(`slot health recovered after ${unhealthySlotChecks} failed checks`);
-    unhealthySlotChecks = 0;
-    return;
-  }
-
-  unhealthySlotChecks += 1;
-  log(`slot health check failed (${unhealthySlotChecks}/3)${downTransports.length ? ` transports=${downTransports.map((row) => `${row.kind}@${row.port}`).join(",")}` : ""}`);
-  if (unhealthySlotChecks >= 3 && !slotRestarting) {
-    if (slotChild) {
-      slotRestarting = true;
-      log(`restarting unresponsive slot pid=${slotChild.pid}`);
-      try { slotChild.kill(); } catch (error) {
-        slotRestarting = false;
-        log(`slot restart signal failed: ${error instanceof Error ? error.message : String(error)}`);
-      }
-    } else if (adoptedSlotPid) {
-      // §74: an adopted slot is not our child; kill it by pid and let the
-      // adoption watchdog (watchAdoptedSlot) respawn it on its next tick.
-      const pid = adoptedSlotPid;
-      slotRestarting = true;
-      unhealthySlotChecks = 0;
-      log(`restarting unresponsive adopted slot pid=${pid}`);
-      try { process.kill(pid); } catch (error) {
-        log(`adopted slot restart signal failed: ${error instanceof Error ? error.message : String(error)}`);
-      }
-      setTimeout(() => { slotRestarting = false; }, 10_000).unref?.();
-    }
-  }
+  if (stopping || !existsSync(flag) || slotRestarting || !(slotChild || adoptedSlotPid)) return;
+  // The host opens this file per line, so it can be moved aside at any moment.
+  rotateLog(slotLog, { maxBytes: 10 * 1024 * 1024, keep: 3 });
+  await hostGuard.check();
 }
 
 // §67d: the skill-description-cap watcher belongs to Flash (owner: "why

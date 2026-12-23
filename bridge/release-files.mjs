@@ -32,7 +32,7 @@ export const RELEASE_ENTRIES = Object.freeze([
   "bridge/goal-ask.mjs",
   "bridge/engine-port.mjs",
   "bridge/goal-hook-entry.mjs",
-  "bridge/goal-status.mjs",
+  "bridge/goal-judge.mjs",
   "bridge/goal-native.mjs",
   "bridge/_install_goal_user_hooks.mjs",
   "bridge/install.ps1",

@@ -22,7 +22,7 @@ use super::runtime::now_ms;
 
 pub(crate) use exec::{edit_failure, from_exec};
 pub(crate) use interaction::{complete_web_fetch, complete_web_search, from_interaction};
-pub(crate) use local::{local, local_off_runtime, plan_is_project, plan_phases, subagents_disabled, todo_items};
+pub(crate) use local::{local_off_runtime, plan_is_project, plan_phases, subagents_disabled, todo_items};
 pub(crate) use mcp::failure as mcp_failure;
 pub(crate) use search::complete as semble;
 pub(crate) use shell_await::{complete as await_shell, targets_shell};

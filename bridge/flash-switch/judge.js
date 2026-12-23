@@ -68,33 +68,51 @@ function configFile() {
   return path.join(flashRoot(), "bridge", "state", "goal-judge.json");
 }
 
-function readConfig({ readFile = (p) => fs.readFileSync(p, "utf8") } = {}) {
-  try {
-    const cfg = JSON.parse(readFile(configFile()));
-    const raw = String(cfg.judge || "");
-    const judge = Object.prototype.hasOwnProperty.call(JUDGES, raw) ? raw : "claude";
-    const defaults = JUDGES[judge];
-    return {
-      judge,
-      model: String(cfg.model || defaults.model),
-      effort: cfg.effort === undefined ? defaults.effort : String(cfg.effort || ""),
-    };
-  } catch {
-    return { judge: "claude", model: JUDGES.claude.model, effort: "" };
-  }
+/** The judge until one is chosen: DeepSeek when an OpenCode account is saved, else Claude. */
+function defaultConfig() {
+  const accounts = process.env.FLASH_GO_ROOT || path.join(flashRoot(), "bridge", "go-accounts");
+  let saved = false;
+  try { saved = fs.readdirSync(accounts).some((id) => fs.existsSync(path.join(accounts, id, "key.bin"))); } catch { /* none saved */ }
+  const judge = saved ? "deepseek" : "claude";
+  return { judge, model: JUDGES[judge].model, effort: JUDGES[judge].effort };
 }
 
-function writeConfig(next, { mkdir = fs.mkdirSync, writeFile = fs.writeFileSync } = {}) {
+/** The judge in use. The goal hook reads it through this too, so the picker cannot show another one. */
+function readConfig({ readFile = (p) => fs.readFileSync(p, "utf8") } = {}) {
+  let cfg = null;
+  try { cfg = JSON.parse(readFile(configFile())); } catch { /* none chosen yet */ }
+  const judge = String(cfg?.judge || "");
+  if (!Object.prototype.hasOwnProperty.call(JUDGES, judge)) return defaultConfig();
+  return {
+    judge,
+    model: String(cfg.model || JUDGES[judge].model),
+    effort: cfg.effort === undefined ? JUDGES[judge].effort : String(cfg.effort || ""),
+  };
+}
+
+function writeConfig(next) {
   const file = configFile();
-  mkdir(path.dirname(file), { recursive: true });
+  fs.mkdirSync(path.dirname(file), { recursive: true });
   const value = { judge: next.judge, model: next.model, effort: next.effort, at: new Date().toISOString() };
-  writeFile(file, `${JSON.stringify(value, null, 2)}\n`, "utf8");
+  // Renamed into place: the hook reads this file on every check.
+  fs.writeFileSync(`${file}.new`, `${JSON.stringify(value, null, 2)}\n`, "utf8");
+  fs.renameSync(`${file}.new`, file);
   return value;
 }
 
 /** One line describing the judge, for a Quick Pick row or a toast. */
 function summarize(cfg, deps) {
   return `${judgeLabel(cfg.judge, cfg.model, deps)} · ${cfg.model}${cfg.effort ? ` · ${cfg.effort}` : ""}`;
+}
+
+/** Could the goal hook use this answer? It needs a decision (goal.mjs parseVerdict), not just any text. */
+function isVerdict(answer) {
+  try {
+    const verdict = JSON.parse(/\{[\s\S]*\}/.exec(answer)[0]);
+    return typeof verdict.met === "boolean" || typeof verdict.impossible === "boolean";
+  } catch {
+    return false;
+  }
 }
 
 /** Run the judge's own probe so the choice is proven, not assumed. */
@@ -106,7 +124,9 @@ function probe({ flashRoot: root = flashRoot(), exec = spawn, config = null } = 
     // for the provider, model and effort the owner picked, or it proves nothing.
     const chosen = config || readConfig();
     const args = [script];
-    const env = { ...process.env };
+    // Inside Cursor `process.execPath` is Cursor itself, which runs a script only
+    // when told to. Node's warnings would hide the reason of a failure.
+    const env = { ...process.env, ELECTRON_RUN_AS_NODE: "1", NODE_NO_WARNINGS: "1" };
     // deepseek and qwen both go through the engine's routed-ask (--deepseek is
     // the engine flag; the model id chooses the row).
     if (ENGINE_JUDGES.includes(chosen.judge)) args.push("--deepseek");
@@ -119,7 +139,7 @@ function probe({ flashRoot: root = flashRoot(), exec = spawn, config = null } = 
     const child = exec(process.execPath, args, { windowsHide: true, env });
     // goal-ask reads its prompt from stdin and exits 2 on an empty one, so a probe
     // with no input could never answer; that is what this used to do.
-    try { child.stdin.end("Reply with exactly: JUDGE-OK\n"); } catch { /* injected runner without stdin */ }
+    try { child.stdin.end('Reply with one JSON object and nothing else: {"met": true, "impossible": false, "reason": "probe"}\n'); } catch { /* injected runner without stdin */ }
     const timer = setTimeout(() => {
       try { child.kill(); } catch { /* already gone */ }
       resolve({ ok: false, why: "the probe timed out" });
@@ -131,7 +151,10 @@ function probe({ flashRoot: root = flashRoot(), exec = spawn, config = null } = 
       clearTimeout(timer);
       const answer = out.trim();
       const guard = /FLASH_NET_GUARD/.test(err);
-      resolve({ ok: Boolean(answer) && !guard, answer: answer.slice(0, 120), why: guard ? "blocked by the network guard" : err.slice(0, 200) });
+      const why = guard
+        ? "blocked by the network guard"
+        : answer ? `it did not answer with a verdict: ${answer.slice(0, 120)}` : err.slice(0, 200);
+      resolve({ ok: !guard && isVerdict(answer), answer: answer.slice(0, 120), why });
     });
   });
 }
@@ -321,8 +344,8 @@ async function judgeCommand(ui = {}, options = {}) {
   }
   if (choice.action === "probe") {
     const result = await probe({ ...options, config: choice.config });
-    if (result.ok) await showInformationMessage(`Judge answered: ${result.answer}`);
-    else await showWarningMessage(`Judge did not answer: ${result.why}`);
+    if (result.ok) await showInformationMessage(`The goal judge works: ${summarize(choice.config)}`);
+    else await showWarningMessage(`The goal judge does not work: ${result.why}`);
     return { ok: result.ok, probe: result };
   }
   await showInformationMessage(`Goal judge: ${choice.says}. Takes effect on the next turn.`);
@@ -334,6 +357,7 @@ module.exports = {
   EFFORTS,
   flashRoot,
   configFile,
+  defaultConfig,
   readConfig,
   writeConfig,
   modelLabel,

@@ -73,7 +73,7 @@ check("H3 a met verdict finishes the goal and reports it once", () => {
 check("H4 a failing judge is a failed evaluation, and three pause the goal", () => {
   goal.startGoal("flaky-judge", "something");
   const out = runOnce({ conversationId: "flaky-judge", payload: {}, judgeCmd: judgeWith("", { exit: 3 }) });
-  assert.equal(out.followup_message, "");
+  assert.match(out.followup_message, /The judge could not check the last turn/, "an empty answer ends the run");
   assert.equal(goal.readGoal("flaky-judge").status, "active");
   assert.equal(goal.readGoal("flaky-judge").consecutiveFailures, 1);
   runOnce({ conversationId: "flaky-judge", payload: {}, judgeCmd: judgeWith("", { exit: 3 }) });
@@ -85,7 +85,7 @@ check("H4 a failing judge is a failed evaluation, and three pause the goal", () 
 check("H5 a prose answer is a failure, never a pass", () => {
   goal.startGoal("prose", "something judgeable");
   const out = runOnce({ conversationId: "prose", payload: {}, judgeCmd: judgeWith("Looks done to me!", { prose: true }) });
-  assert.equal(out.followup_message, "");
+  assert.match(out.followup_message, /The judge could not check the last turn/);
   assert.equal(goal.readGoal("prose").status, "active");
   assert.match(goal.readGoal("prose").lastReason, /not a verdict/);
 });

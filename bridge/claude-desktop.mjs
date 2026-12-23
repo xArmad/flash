@@ -37,7 +37,7 @@ import { fitBodyToLimit } from "./body-fit.mjs";
 import { stringifyWireBody } from "./wire-json.mjs";
 import { sizeCensus } from "./size-census.mjs";
 import { offloadImages, usesFiles, isFileRefusal, FILES_BETA } from "./image-offload.mjs";
-import { offloadCache, makeUploader } from "./image-offload-store.mjs";
+import { offloadCacheFor, makeUploader } from "./image-offload-store.mjs";
 // What the engine may hand this transport. The API limit (32 MB) is enforced
 // on the way OUT by fitBodyToLimit; this only bounds local memory.
 const INCOMING_BODY_CEILING_BYTES = 256 * 1024 * 1024;
@@ -48,25 +48,13 @@ const INCOMING_BODY_CEILING_BYTES = 256 * 1024 * 1024;
 import { elideStale, shouldElideForWindow } from "./stale-elide.mjs";
 import { dedupeContext } from "./context-dedupe.mjs";
 
-// §63: set once if the API ever rejects an elided history because a preserved
-// thinking block's prefix changed (accounts created after 2026-08-31 get a 400
-// there; this account is documented to get "no error"). From then on this
-// process sends history unelided instead of failing turns.
-let staleElideDisabled = false;
+// §63: chats whose trimmed history the API refused, because a kept thinking
+// block's prefix had changed. They are sent whole from then on.
+const staleElideRefused = new Set();
 import { createKeepalive } from "./cache-keepalive.mjs";
 import { noteRequest } from "./revert-safety.mjs";
 import { createWarmBase } from "./warm-base.mjs";
 import { stabilizePrefix } from "./prefix-stabilizer.mjs";
-import {
-  RECENT_MESSAGES,
-  OLD_RESULT_CAP,
-  RECENT_RESULT_CAP,
-  trimLatestUser,
-  trimOlderUser,
-  capResult,
-  latestUserIndex,
-  promptTokenEstimate,
-} from "./claude-prompt-trim.mjs";
 
 const ORG_FALLBACK = "b79b5a8f-fb50-46f9-a880-cca896a65ad6";
 // Claude Desktop 4.4212 (October 2026) moved its user data out of the AppX
@@ -82,13 +70,11 @@ const COPY_PS1 = join(import.meta.dirname, "_claude_copy_locked.ps1");
 // folder, so a proof of the /control id checks can never touch the real one).
 const ACCOUNTS_DIR = process.env.FLASH_CLAUDE_ACCOUNTS || join(import.meta.dirname, "claude-accounts");
 const ACTIVE_PATH = join(ACCOUNTS_DIR, "active.json");
-// §74: FLASH_CLAUDE_STATE / FLASH_WIRE_LOG / FLASH_OAUTH_AUTH exist for the
+// §74: FLASH_WIRE_LOG / FLASH_OAUTH_AUTH exist for the
 // offline proof runner only (it points them at a temp folder). Before §74 every
 // offline proof that called openCompletion appended rows (with u5h=0, u7d=0) to
 // the live claude-wire.log that the token and quota audits read. Unset in the
 // live slot, so the defaults below are what production uses.
-const STATE_PATH = process.env.FLASH_CLAUDE_STATE || join(import.meta.dirname, "claude-desktop-state.json");
-const ZERO_PARENT = "00000000-0000-4000-8000-000000000000";
 const WIRE_LOG = process.env.FLASH_WIRE_LOG || join(import.meta.dirname, "claude-wire.log");
 const SIZE_CENSUS_LOG = process.env.FLASH_SIZE_CENSUS_LOG || join(import.meta.dirname, "claude-size-census.log");
 // The transport's OAT. When it is absent or expired, ensureOAuthAccess imports
@@ -201,6 +187,7 @@ export function noteWire({ model, effort, status, promptChars, transport, usage,
     // §84: this row was paid for by a saved Console key, not the subscription.
     // Kept beside transport "api" so every existing audit filter still matches.
     if (markerInfo.apiKey) row.apiKey = true;
+    if (markerInfo.limitHeaders) row.limitHeaders = markerInfo.limitHeaders;
   }
   if (transport) row.transport = transport;
   // §32 2026-10-30: `request_id` (from `anthropic-request-id` or `request-id`
@@ -637,7 +624,13 @@ export function loadLiveDesktopSessionAsync() {
   return liveFlight;
 }
 
+/** claude.ai knows the real machine's login, so a sandboxed transport never asks it. */
+function realSiteOnly() {
+  if (SANDBOXED) throw new Error("claude-desktop: sandboxed (FLASH_ANTHROPIC_BASE); claude.ai is not asked");
+}
+
 export async function accountIdentity(session) {
+  realSiteOnly();
   const response = await fetchHeaders("https://claude.ai/api/account", { headers: headersFor(session) }, 30_000);
   if (!response.ok) {
     const detail = (await response.text()).slice(0, 120);
@@ -784,6 +777,7 @@ function breakdownRows(block) {
 }
 
 export async function accountUsage(session) {
+  realSiteOnly();
   const response = await fetch(`https://claude.ai/api/organizations/${session.orgId}/usage`, {
     headers: headersFor(session),
     signal: usageLookupSignal(),
@@ -845,6 +839,9 @@ function oauthAccess() {
     return "";
   }
 }
+
+/** Whether the login every subscription turn uses is here and has not expired. */
+export const hasClaudeLogin = () => Boolean(oauthAccess());
 
 const OAUTH_IMPORT_RETRY_MS = 5 * 60_000;
 let oauthImportInFlight = null;
@@ -1044,6 +1041,34 @@ function repairToolIds(messages) {
 }
 
 /**
+ * Give every tool call a result. A call without one makes the API refuse the
+ * request, and every later turn of that chat with it.
+ */
+function answerToolCalls(messages) {
+  for (let i = 0; i < messages.length; i += 1) {
+    if (messages[i]?.role !== "assistant") continue;
+    const open = new Set();
+    let end = i;
+    for (; messages[end]?.role === "assistant"; end += 1) {
+      for (const block of [].concat(messages[end].content)) if (block?.type === "tool_use") open.add(block.id);
+    }
+    for (let j = end; messages[j]?.role === "user"; j += 1) {
+      for (const block of [].concat(messages[j].content)) if (block?.type === "tool_result") open.delete(block.tool_use_id);
+    }
+    i = end;
+    if (!open.size) continue;
+    const results = [...open].map((id) => ({ type: "tool_result", tool_use_id: id, is_error: true, content: "This call was not run." }));
+    const next = messages[end];
+    if (next?.role === "user") {
+      const content = typeof next.content === "string" ? [{ type: "text", text: next.content }] : next.content || [];
+      messages[end] = { ...next, content: [...results, ...content] };
+    } else {
+      messages.splice(end, 0, { role: "user", content: results });
+    }
+  }
+}
+
+/**
  * §27 2026-10-30 — Backlog E2 skill scan.
  *
  * Reads every `SKILL.md` under `~/.claude/skills/` (recursively, one level
@@ -1115,7 +1140,7 @@ export function loadClaudeCodeSkills(overrideRoot) {
 
 // §82: the max_tokens cap arithmetic lives with the compaction policy (one
 // source for how a chat uses its window: trigger, verbatim share, output room).
-import { charsPerTokenMeter, outputRoom } from "./output-room.mjs";
+import { charsPerTokenMeter, contextChars, imageExcess, outputRoom } from "./output-room.mjs";
 
 // §57 → §61b 2026-11-01 — the revert-refusal detector and strip moved to
 // bridge/revert-refusal.mjs (shared with the old slot (removed)). See that file's header
@@ -1141,7 +1166,7 @@ export function noteBodyTokens(bodyChars, contextTokens) {
  */
 export function applyOutputRoom(body, { windowTokens = 1_000_000, meter = bodyTokenMeter } = {}) {
   const requested = Number(body?.max_tokens) || 0;
-  const bodyChars = JSON.stringify(body?.messages || []).length + JSON.stringify(body?.system || []).length + JSON.stringify(body?.tools || []).length;
+  const bodyChars = contextChars(body?.messages) + JSON.stringify(body?.system || []).length + JSON.stringify(body?.tools || []).length;
   const estInput = meter.estimateTokens(bodyChars);
   const maxTokens = outputRoom({ requestedMaxTokens: requested, estimatedInputTokens: estInput, windowTokens });
   const capped = requested > 0 && maxTokens < requested;
@@ -1172,9 +1197,8 @@ export function effectiveRequest(body) {
   const model = String(body?.model || "claude-sonnet-5-5");
   const requested = requestedEffort(body);
   const facts = factsFor(model);
-  const effort = requested === "xhigh" && facts.effort && facts.effort !== "xhigh"
-    ? facts.effort
-    : requested;
+  const clamped = requested === "xhigh" ? facts.effort : requested;
+  const effort = facts.effort === null ? "" : clamped;
   return { model, requested, effort };
 }
 
@@ -1266,6 +1290,7 @@ export function apiRequestBody(anthropicBody, { apiKey = false, effective = effe
       process.stderr.write(`claude-desktop tool-id-repaired model=${String(body.model || "")} n=${repairedIds}\n`);
     }
   }
+  answerToolCalls(body.messages);
   // §155: same for an empty tool name (see repairToolNames).
   const repairedNames = repairToolNames(body.messages);
   if (repairedNames) {
@@ -1276,21 +1301,12 @@ export function apiRequestBody(anthropicBody, { apiKey = false, effective = effe
     }
   }
   if (effective.effort) body.output_config = { effort: effective.effort };
-  // §117: the native Anthropic adapter enables thinking with the adaptive
-  // shape for every effort-capable row. Haiku 4.x (and other legacy-enabled
-  // families) refuse that shape; the Claude child translates it to the
-  // family's documented `enabled` + budget form and drops the effort field.
-  // This is the reverse of the §87 adaptive-always net below and keeps the
-  // model-family knowledge in claude-models.mjs.
+  // §117: the engine turns thinking on with the adaptive shape for every row.
+  // The 4.5 models refuse that shape and take a budget instead, beside the
+  // effort where they have one.
   const thinkingFacts = factsFor(String(body.model || ""));
-  // §135: effectiveRequest() already applied the facts clamp for both
-  // transports; this adapter only shapes the API body. The legacy branch
-  // below drops effort when thinking is enabled.
-  if (thinkingFacts.thinking === "enabled" && body.thinking && typeof body.thinking === "object") {
-    if (body.thinking.type === "adaptive") {
-      body.thinking = { type: "enabled", budget_tokens: Math.max(1024, Math.floor(thinkingFacts.maxTokens / 4)) };
-    }
-    delete body.output_config;
+  if (thinkingFacts.thinking === "enabled" && body.thinking?.type === "adaptive") {
+    body.thinking = { type: "enabled", budget_tokens: Math.max(1024, Math.floor(thinkingFacts.maxTokens / 4)) };
   }
   // §87 2026-11-10 (restored in §88): Fable 5.2 and the other adaptive-always
   // families refuse the engine's legacy `thinking: { type: "enabled", budget_tokens }`
@@ -1996,8 +2012,10 @@ export async function openApiCompletion(anthropicBody, sessionId = "", auth = nu
   let dedupeStats = null;
   try {
     const deduped = dedupeContext(body.messages);
+    // Always, not only when a repeated block was dropped: a result compacted on
+    // one turn and sent whole on another rewrites the cached prefix.
+    body.messages = deduped.messages;
     if (deduped.saved > 0) {
-      body.messages = deduped.messages;
       dedupeStats = deduped;
       process.stderr.write(`claude-desktop §62 dedupe saved=${deduped.saved} blocks=${deduped.blocks} tools=${deduped.toolSaved}\n`);
     }
@@ -2013,7 +2031,7 @@ export async function openApiCompletion(anthropicBody, sessionId = "", auth = nu
   let elideStats = null;
   let preElideMessages = null;
   let staleElideSkipped = null;
-  if (!staleElideDisabled) {
+  if (!staleElideRefused.has(sessionId)) {
     try {
       // §156: a jump is a full-prefix cache write. Only pay it when the
       // request is actually near the model's window; see stale-elide.mjs.
@@ -2077,11 +2095,12 @@ export async function openApiCompletion(anthropicBody, sessionId = "", auth = nu
   // to it by id afterwards, so a long screenshot-heavy chat stops re-uploading
   // tens of MB every turn. The model sees the same images. Any failure leaves
   // the image inline; this can only make a request smaller, never fail it.
+  const imageCache = offloadCacheFor(apiKey ? stableUserId(apiKey) : "");
   let preOffloadMessages = null;
   let imageOffloadStats = null;
   try {
-    const offloaded = await offloadImages(body, { cache: offloadCache, upload: makeUploader({ token, apiKey: Boolean(apiKey) }) });
-    offloadCache.flush();
+    const offloaded = await offloadImages(body, { cache: imageCache, signal, upload: makeUploader({ token, apiKey: Boolean(apiKey), signal }) });
+    imageCache.flush();
     if (offloaded.changed) {
       preOffloadMessages = body.messages;
       body.messages = offloaded.body.messages;
@@ -2156,7 +2175,7 @@ export async function openApiCompletion(anthropicBody, sessionId = "", auth = nu
     // bound to a different conversation") after we elided history. Send the
     // unelided history once, and stop eliding in this process.
     if (response.status === 400 && preElideMessages && /bound to a different conversation|Invalid `signature`/i.test(lastDetail)) {
-      staleElideDisabled = true;
+      if (sessionId) staleElideRefused.add(sessionId);
       body.messages = preElideMessages;
       preElideMessages = null;
       elideStats = null;
@@ -2168,8 +2187,8 @@ export async function openApiCompletion(anthropicBody, sessionId = "", auth = nu
     // deleted file). Send this turn with its images inline once, and forget
     // the cached ids so the next turn uploads fresh copies.
     if (preOffloadMessages && isFileRefusal(response.status, lastDetail)) {
-      offloadCache.clear();
-      offloadCache.flush();
+      imageCache.clear();
+      imageCache.flush();
       body.messages = preOffloadMessages;
       preOffloadMessages = null;
       imageOffloadStats = { ...(imageOffloadStats || {}), fellBackInline: true };
@@ -2202,7 +2221,14 @@ export async function openApiCompletion(anthropicBody, sessionId = "", auth = nu
       promptChars: JSON.stringify(body.messages || []).length,
       systemChars: JSON.stringify(body.system || []).length,
       toolsChars: JSON.stringify(body.tools || []).length,
-      markerInfo: apiKey ? { apiKey: true } : undefined,
+      markerInfo: {
+        apiKey: Boolean(apiKey),
+        // Which window refused, and until when: thirteen 429s on 2026-12-22
+        // left no trace of either.
+        limitHeaders: response.status === 429
+          ? Object.fromEntries([...response.headers].filter(([name]) => /^(anthropic-ratelimit|retry-after)/.test(name)))
+          : undefined,
+      },
       error: lastDetail || `status ${response.status} with no body`,
     });
     const refused = new Error(`Claude Messages API refused (${response.status}): ${lastDetail}${requestId ? ` [req ${requestId}]` : ""}`);
@@ -2336,11 +2362,10 @@ export async function openApiCompletion(anthropicBody, sessionId = "", auth = nu
     // The last messages this request carried, kept only so an empty answer can
     // be explained (noteEmptyEnding). A shallow slice: no copy of the body.
     tailMessages: Array.isArray(body.messages) ? body.messages.slice(-4) : [],
-    promptTokens: promptTokenEstimate(JSON.stringify(body.messages || [])),
     // §82: the serialized size this request went out with; message_start's
     // usage (input + cache read + cache write = the real context) teaches the
     // chars-per-token meter outputRoom() estimates with.
-    bodyChars: serializedBody.length,
+    bodyChars: serializedBody.length - imageExcess(body.messages),
     promptChars,
     systemChars: sysBytes,
     toolsChars: toolBytes,
@@ -2571,7 +2596,6 @@ export function startClaudeTransport(port = 8771, { background = !SANDBOXED } = 
           // spend cap's date) replaces the 15-minute guess.
           // §88: what refused it travels with the mark (an out-of-credit key
           // is re-checked every few minutes instead of benched for a day).
-          const failedOnKey = pinnedSession?.kind === "api";
           const pinned = await pinAndLoadClaude(
             affinityValue,
             true,
@@ -2581,18 +2605,9 @@ export function startClaudeTransport(port = 8771, { background = !SANDBOXED } = 
           );
           if (pinned.moved && moves < MAX_ACCOUNT_MOVES) {
             moves += 1;
-            // §84: the move can land on either kind. An API-key target travels
-            // as its route; a website target as the loaded session.
-            // §88: a website target after a KEY failure goes out unpinned: the
-            // OAuth API has not been tried in this turn (§78b's "the OAuth API
-            // was refused a moment ago" holds only when OAuth is what failed),
-            // and it is the full-fidelity path. Pinned, the moved request went
-            // through the website backup (2026-11-10 05:59:29Z: a 967K-char
-            // flattened prompt) while the OAuth API was healthy. openCompletion
-            // still falls back to the website, with the row the move selected.
-            pinnedSession = pinned.kind === "api"
-              ? { id: pinned.id, kind: "api", key: pinned.key }
-              : (failedOnKey ? null : pinned.session);
+            // §84: an API-key row travels with its key; any other row is served
+            // by the shared login.
+            pinnedSession = pinned.kind === "api" ? { id: pinned.id, kind: "api", key: pinned.key } : null;
             process.stderr.write(`claude-desktop limit-move n=${moves} from=${error?.servedAccountId || "?"} to=${pinned.id || "?"} kind=${pinned.kind}\n`);
             continue;
           }
@@ -2608,13 +2623,16 @@ export function startClaudeTransport(port = 8771, { background = !SANDBOXED } = 
     } catch (error) {
       if (res.writableEnded || clientGone || res.destroyed) return;
       const message = error instanceof Error ? error.message : String(error);
-      const status = Number(error?.status) === 429 ? 429 : 502;
+      // A request Anthropic refused keeps its status, so the engine does not take
+      // it for an outage. 401/403 stay 502: the engine would park the model for
+      // half an hour, and a new sign-in fixes them at once.
+      const status = [400, 404, 413, 422, 429].includes(Number(error?.status)) ? Number(error.status) : 502;
       const headers = { "content-type": "application/json" };
       // the engine's provider-level retry honours this (the removed agent's provider-retry.js); its
       // agent-level retry stops on the notice's own words.
       if (error?.noRetry) headers["x-should-retry"] = "false";
       res.writeHead(status, headers);
-      res.end(JSON.stringify({ type: "error", error: { type: error?.errorType || "api_error", message } }));
+      res.end(JSON.stringify({ type: "error", error: { type: error?.errorType || (status === 502 ? "api_error" : "invalid_request_error"), message } }));
       return;
     }
     turnRequestId = String(opened?.requestId || "");
@@ -2648,12 +2666,12 @@ export function startClaudeTransport(port = 8771, { background = !SANDBOXED } = 
           const data = line.slice(5).trim();
           if (!data || data === "[DONE]") continue;
           let event;
-          try { event = JSON.parse(data); } catch { continue; }
+          try { event = JSON.parse(data); } catch {
+            // Skipping it would lose text, or half a tool call, without a word.
+            event = streamCutError("an event could not be read");
+          }
           if (event.type === "message_start" && event.message) {
-            // The website sends no token counts, so Cursor's context meter read 0.
-            // Report the prompt size we actually sent (estimate, chars / 3.5).
             const reported = event.message.usage || { input_tokens: 0, output_tokens: 0 };
-            if (!Number(reported.input_tokens)) reported.input_tokens = opened.promptTokens || 0;
             event.message.usage = reported;
             // §82: real context of this request = input + cache read + cache
             // write; with the body size it calibrates the max_tokens cap.

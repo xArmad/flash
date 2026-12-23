@@ -42,7 +42,7 @@ await check("J1 the chosen judge is read from the config, defaulting to claude",
   // read, deleted or rewritten by a proof (that is what bumped its `at`).
   const box = fs.mkdtempSync(path.join(os.tmpdir(), "judge-switch-"));
   const cfg = path.join(box, "goal-judge.json");
-  const env = { ...process.env, FLASH_GOAL_JUDGE_STATE: cfg, FLASH_GOAL_DS_PORT: "1" };
+  const env = { ...process.env, FLASH_GOAL_JUDGE_STATE: cfg, FLASH_GOAL_DS_PORT: "1", FLASH_GO_ROOT: path.join(box, "no-accounts") };
   try {
     const show = spawnSync(process.execPath, [path.join(HERE, "goal-judge.mjs"), "show"], { encoding: "utf8", timeout: 60000, env });
     assert.equal(show.status, 0, show.stderr);
@@ -58,7 +58,7 @@ await check("J1 the chosen judge is read from the config, defaulting to claude",
 
 await check("J2 DeepSeek fails clearly with the external API off or the engine down, never via Claude", async () => {
   const { askDeepSeek } = await import(`./goal-ask.mjs?j2=${Date.now()}`);
-  const off = await fakeEngine(({ res }) => answered(res, "should not be asked"), { external: { enabled: false, api_key: "" } });
+  const off = await fakeEngine(({ res }) => answered(res, "should not be asked"), { external: { enabled: false, api_key: "switched-off-by-the-owner" } });
   try {
     const r = await askDeepSeek({ prompt: "x", engine: off.base });
     assert.equal(r.ok, false);

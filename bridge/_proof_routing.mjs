@@ -1,3 +1,4 @@
+// @proof-kind offline
 import assert from "node:assert/strict";
 import http from "node:http";
 import { identityHoldMs, limitFailure, mergeUsage, refreshClaudeUsage } from "./claude-accounts.mjs";

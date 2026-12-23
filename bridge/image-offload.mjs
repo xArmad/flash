@@ -34,6 +34,8 @@ export const FILES_BETA = "files-api-2025-04-14";
 // Parallel uploads and a per-turn cap keep the first turn of a huge chat fast.
 export const UPLOAD_CONCURRENCY = 8;
 export const MAX_NEW_UPLOADS_PER_TURN = 40;
+/** How long a turn waits for its uploads. A slower one finishes for the next turn. */
+export const UPLOAD_BUDGET_MS = 10_000;
 
 function base64Image(block) {
   return block?.type === "image" && block.source?.type === "base64" && typeof block.source.data === "string"
@@ -74,9 +76,10 @@ export function imageKey(source) {
  *   cache:   { get(key) -> {fileId, expiresAtMs} | undefined, set(key, entry) }
  *   upload:  async ({ bytes, mediaType }) -> { fileId, expiresAtMs }   (throws on failure)
  *   now:     () => ms
+ *   signal:  aborts when the turn is stopped
  * @returns {Promise<{ body, changed, offloaded, uploaded, reused, failed, savedBytes }>}
  */
-export async function offloadImages(body, { cache, upload, now = Date.now, minBytes, keepTail, concurrency = UPLOAD_CONCURRENCY, maxNewPerTurn = MAX_NEW_UPLOADS_PER_TURN } = {}) {
+export async function offloadImages(body, { cache, upload, now = Date.now, minBytes, keepTail, concurrency = UPLOAD_CONCURRENCY, maxNewPerTurn = MAX_NEW_UPLOADS_PER_TURN, budgetMs = UPLOAD_BUDGET_MS, signal = null } = {}) {
   const stats = { changed: false, offloaded: 0, uploaded: 0, reused: 0, failed: 0, deferred: 0, savedBytes: 0 };
   if (!Array.isArray(body?.messages) || !cache || typeof upload !== "function") return { body, ...stats };
   const sites = offloadSites(body.messages, { minBytes, keepTail });
@@ -100,10 +103,9 @@ export async function offloadImages(body, { cache, upload, now = Date.now, minBy
   // new screenshots one turn uploads; the rest stay inline this turn (body-fit
   // still keeps the request under the limit) and move on later turns.
   const batch = pending.slice(0, maxNewPerTurn);
-  for (const { key } of pending.slice(maxNewPerTurn)) resolved.set(key, null);
   let next = 0;
   async function worker() {
-    while (next < batch.length) {
+    while (next < batch.length && !signal?.aborted) {
       const { key, site } = batch[next];
       next += 1;
       try {
@@ -113,7 +115,8 @@ export async function offloadImages(body, { cache, upload, now = Date.now, minBy
         let entry;
         try {
           entry = await upload({ bytes, mediaType: site.source.media_type || "image/png" });
-        } catch {
+        } catch (error) {
+          if (signal?.aborted) throw error;
           entry = await upload({ bytes, mediaType: site.source.media_type || "image/png" });
         }
         if (!entry?.fileId) throw new Error("upload returned no file id");
@@ -126,8 +129,13 @@ export async function offloadImages(body, { cache, upload, now = Date.now, minBy
       }
     }
   }
-  await Promise.all(Array.from({ length: Math.min(concurrency, batch.length) }, worker));
-  stats.deferred = Math.max(0, pending.length - batch.length);
+  let timer;
+  await Promise.race([
+    Promise.all(Array.from({ length: Math.min(concurrency, batch.length) }, worker)),
+    new Promise((resolve) => { timer = setTimeout(resolve, budgetMs); }),
+  ]);
+  clearTimeout(timer);
+  stats.deferred = pending.length - stats.uploaded - stats.failed;
 
   const messages = body.messages.slice();
   const touched = new Set();

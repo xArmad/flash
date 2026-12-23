@@ -280,5 +280,13 @@ await check("C9 the catalogue is re-read at least hourly, so a release-day renam
   assert.ok(claude.CLAUDE_MODELS_REFRESH_MS <= 60 * 60 * 1000, `CLAUDE_MODELS_REFRESH_MS is ${claude.CLAUDE_MODELS_REFRESH_MS} ms`);
 });
 
+await check("C10 the free model follows the first account back to one it was on before", () => {
+  const db = engineDb();
+  const [a, b] = keys(2);
+  for (const order of [[a, b], [b, a], [a, b]]) rows.reconcileGoRows(db, order, { catalog: catalog("DeepSeek V4.1 Flash 1214") });
+  const free = db.prepare("select api_key from model_configs where model_id = ? and hidden = 0").all(rows.FREE_ROWS[0].modelId);
+  assert.deepEqual(free.map((row) => row.api_key), [a.key]);
+});
+
 console.log(`naming: ${passed}/${passed + failed} passed`);
 process.exitCode = failed ? 1 : 0;

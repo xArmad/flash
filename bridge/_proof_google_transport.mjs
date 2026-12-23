@@ -5,8 +5,9 @@
  * rotates to the next one, and no token reaches a log line.
  */
 import assert from "node:assert/strict";
-import { startGoogleTransport, geminiRequest, geminiContents, geminiTools, gatewayModel, gatewayTarget, supportedLevels, chunkToDelta, isQuotaAnswer, isAccountUnusable } from "./google-transport.mjs";
+import { startGoogleTransport, geminiRequest, geminiContents, geminiTools, gatewayTarget, supportedLevels, chunkToDelta, isQuotaAnswer, isAccountUnusable } from "./google-transport.mjs";
 
+const gatewayModel = (model, effort) => gatewayTarget(model, effort).model;
 let failures = 0;
 const check = (name, fn) => {
   try {
@@ -125,7 +126,7 @@ check("an unusable account is recognized, so the turn moves to the next one", ()
   assert.equal(isQuotaAnswer(403, "VALIDATION_REQUIRED"), false, "an unusable account is not a quota answer");
 });
 
-checkAsync("a quota'd account rotates to the next one", async () => {
+await checkAsync("a quota'd account rotates to the next one", async () => {
   const seen = [];
   const server = startGoogleTransport(0, {
     accounts: () => [
@@ -167,7 +168,7 @@ checkAsync("a quota'd account rotates to the next one", async () => {
   }
 });
 
-checkAsync("an unverified account rotates to the next one instead of failing the turn", async () => {
+await checkAsync("an unverified account rotates to the next one instead of failing the turn", async () => {
   const seen = [];
   const server = startGoogleTransport(0, {
     accounts: () => [
@@ -206,7 +207,7 @@ checkAsync("an unverified account rotates to the next one instead of failing the
   }
 });
 
-checkAsync("with no account signed in it says exactly what to run", async () => {
+await checkAsync("with no account signed in it says exactly what to run", async () => {
   const server = startGoogleTransport(0, { accounts: () => [], log: () => {} });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const port = server.address().port;
@@ -219,6 +220,129 @@ checkAsync("with no account signed in it says exactly what to run", async () => 
     const body = await response.json();
     assert.equal(response.status, 409);
     assert.match(body.error.message, /google-login/);
+  } finally {
+    server.close();
+  }
+});
+
+check("a tool result names its tool, and parallel results share one message", () => {
+  // The engine sends only `tool_call_id`, never a name.
+  const { contents } = geminiContents([
+    { role: "user", content: "go" },
+    {
+      role: "assistant",
+      tool_calls: [
+        { id: "c1", function: { name: "Read", arguments: "{}" } },
+        { id: "c2", function: { name: "Grep", arguments: "{}" } },
+      ],
+    },
+    { role: "tool", tool_call_id: "c1", content: "one" },
+    { role: "tool", tool_call_id: "c2", content: "two" },
+  ]);
+  assert.equal(contents.length, 3);
+  assert.deepEqual(
+    contents[2].parts.map((part) => [part.functionResponse.name, part.functionResponse.response.result]),
+    [["Read", "one"], ["Grep", "two"]],
+  );
+});
+
+/** What the engine reads when the gateway answers with these frames. */
+async function reply(frames) {
+  const server = startGoogleTransport(0, {
+    accounts: () => [{ id: "a", email: "a@x", refresh_token: "r", project: "p" }],
+    tokens: { accessToken: async () => "ya29.r" },
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      body: (async function* () {
+        for (const frame of frames) yield Buffer.from(`data: ${JSON.stringify(frame)}\n\n`);
+      })(),
+    }),
+    log: () => {},
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const response = await fetch(`http://127.0.0.1:${server.address().port}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "gemini-4-neon", stream: true, messages: [{ role: "user", content: "hi" }] }),
+    });
+    const events = (await response.text())
+      .split("\n\n")
+      .filter((line) => line.startsWith("data: {"))
+      .map((line) => JSON.parse(line.slice(6)));
+    return {
+      calls: events.flatMap((event) => event.choices?.[0]?.delta?.tool_calls || []),
+      finish: events.map((event) => event.choices?.[0]?.finish_reason).find(Boolean) || "",
+      error: events.find((event) => event.error)?.error?.message || "",
+    };
+  } finally {
+    server.close();
+  }
+}
+const parts = (list, finishReason) => ({ response: { candidates: [{ content: { parts: list }, ...(finishReason ? { finishReason } : {}) }] } });
+
+await checkAsync("two tool calls in separate frames stay two calls", async () => {
+  const { calls, finish } = await reply([
+    parts([{ functionCall: { name: "Read", args: { path: "a" } } }]),
+    parts([{ functionCall: { name: "Grep", args: { q: "b" } } }], "STOP"),
+  ]);
+  assert.deepEqual(calls.map((call) => [call.index, call.function.name]), [[0, "Read"], [1, "Grep"]]);
+  assert.equal(finish, "tool_calls");
+});
+
+await checkAsync("a failed reply is an error, never a finished answer", async () => {
+  const half = parts([{ text: "Half an ans" }]);
+  for (const [name, frames] of [
+    ["a cut stream", [half]],
+    ["an error in the middle", [half, { error: { code: 503, status: "UNAVAILABLE", message: "The service is currently unavailable." } }]],
+    ["a safety block", [parts([], "SAFETY")]],
+    ["a broken tool call", [parts([], "MALFORMED_FUNCTION_CALL")]],
+    ["a blocked prompt", [{ response: { promptFeedback: { blockReason: "PROHIBITED_CONTENT" } } }]],
+  ]) {
+    const { finish, error } = await reply(frames);
+    assert.equal(finish, "", `${name} looked finished`);
+    assert.ok(error, `${name} was not reported`);
+  }
+  assert.deepEqual(await reply([half, parts([], "STOP")]), { calls: [], finish: "stop", error: "" });
+  assert.equal((await reply([half, parts([], "MAX_TOKENS")])).finish, "length");
+});
+
+await checkAsync("Stop ends the call to Google", async () => {
+  let signal;
+  let sent = 0;
+  const server = startGoogleTransport(0, {
+    accounts: () => [{ id: "a", email: "a@x", refresh_token: "r", project: "p" }],
+    tokens: { accessToken: async () => "ya29.r" },
+    fetchImpl: async (url, init) => {
+      signal = init.signal;
+      return {
+        ok: true,
+        status: 200,
+        body: (async function* () {
+          while (sent < 100 && !signal.aborted) {
+            sent += 1;
+            yield Buffer.from(`data: ${JSON.stringify(parts([{ text: "x" }]))}\n\n`);
+            await new Promise((resolve) => setTimeout(resolve, 20));
+          }
+        })(),
+      };
+    },
+    log: () => {},
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const stop = new AbortController();
+    const response = await fetch(`http://127.0.0.1:${server.address().port}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "gemini-4-neon", stream: true, messages: [{ role: "user", content: "hi" }] }),
+      signal: stop.signal,
+    });
+    await response.body.getReader().read();
+    stop.abort();
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.equal(signal.aborted, true, "Google kept generating after Stop");
   } finally {
     server.close();
   }

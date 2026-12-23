@@ -209,10 +209,11 @@ export function deliver(payload, { env, judge, preload, timeoutMs = 120000 } = {
 }
 
 /** `goal.mjs` exactly as the `/goal` command runs it. */
-export function goalCli(args, { env, input = "" } = {}) {
+export function goalCli(args, { env, input = "", cwd } = {}) {
   const res = spawnSync(process.execPath, [path.join(BRIDGE, "goal.mjs"), ...args], {
     env: env || process.env,
     input,
+    cwd,
     encoding: "utf8",
     timeout: 30000,
     windowsHide: true,
@@ -221,10 +222,10 @@ export function goalCli(args, { env, input = "" } = {}) {
 }
 
 /** The `/goal` command path: `set-any pending`, with Cursor's exported chat id. */
-export function startViaCommand(sb, condition, { chat = "", env = {} } = {}) {
+export function startViaCommand(sb, condition, { chat = "", env = {}, cwd } = {}) {
   const childEnv = { ...sb.env, ...env };
   if (chat) childEnv.CURSOR_CONVERSATION_ID = chat;
-  return goalCli(["set-any", "pending", condition], { env: childEnv });
+  return goalCli(["set-any", "pending", condition], { env: childEnv, cwd });
 }
 
 /** A transcript that grows the way Cursor's does, with its end-of-turn marker. */

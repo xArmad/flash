@@ -219,10 +219,15 @@ export function limitResetAt(text, headers = null, fallbackIso = "", now = Date.
   const claimed = /seven_day/.test(claim) ? epoch(get("anthropic-ratelimit-unified-7d-reset"))
     : /five_hour/.test(claim) ? epoch(get("anthropic-ratelimit-unified-5h-reset")) : "";
   if (claimed) return claimed;
+  const after = Number(get("retry-after"));
+  const retryAt = Number.isFinite(after) && after > 0 ? new Date(now + after * 1000).toISOString() : "";
+  // A window that still has room did not refuse this request: its reset is
+  // hours away, while the provider asked for seconds.
+  const used = get("anthropic-ratelimit-unified-5h-utilization");
+  if (retryAt && used !== "" && Number(used) < 1) return retryAt;
   const fromHeader = epoch(get("anthropic-ratelimit-unified-5h-reset")) || epoch(get("anthropic-ratelimit-unified-reset"));
   if (fromHeader) return fromHeader;
-  const after = Number(get("retry-after"));
-  if (Number.isFinite(after) && after > 0) return new Date(now + after * 1000).toISOString();
+  if (retryAt) return retryAt;
   const body = String(text || "");
   // §84: an API key stopped by the Console's monthly spend cap answers a 429
   // with no retry-after and no resetsAt; its body says when access returns

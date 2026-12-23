@@ -9,8 +9,8 @@
 # One named mutex serializes ensure, on, off, restart-slot, and the D1
 # watchdog. The state file is written only by the lock holder.
 #
-# Environment overrides exist for the offline harness and for the Work lane:
-#   FLASH_MUTEX_NAME, FLASH_SLOT_PORT, FLASH_WORK_SLOT_PORT,
+# Environment overrides exist for the offline harness:
+#   FLASH_MUTEX_NAME, FLASH_SLOT_PORT,
 #   FLASH_PROXY_PORT, FLASH_SERVICE_PORT, FLASH_SETTINGS_PATH, FLASH_DB.
 # Production uses the defaults.
 
@@ -27,43 +27,29 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $flag = Join-Path $root "flash.on"
 $pidFile = Join-Path $root "flash-supervisor.pid"
-$deadHold = Join-Path $root "flash-supervisor-dead.hold"
-$pauseMarker = Join-Path $root "flash-engine-pause.json"
 $stateFile = Join-Path $root "flash-engine-state.json"
 $taskName = "ReverseCursor Flash"
 $settingsPath = if ($env:FLASH_SETTINGS_PATH) { $env:FLASH_SETTINGS_PATH } else { Join-Path $env:APPDATA "Cursor\User\settings.json" }
 $db = if ($env:FLASH_DB) { $env:FLASH_DB } else { Join-Path $env:USERPROFILE ".cursor-byok-v3\cursor-byok.db" }
 
-# cursor-byok rewrites `network_ports` on every start and this build uses
-# 55613, not the old 56374. Read the port it actually chose, or `on` waits 15 s
-# on a dead port, exits 77, and the extension deletes flash.on.
-function Get-ConfiguredServicePort {
-    if (-not (Test-Path -LiteralPath $db)) { return 56374 }
+$slotPort = if ($env:FLASH_SLOT_PORT) { [int]$env:FLASH_SLOT_PORT } else { 8766 }
+
+# The ports the engine bound, from its own record. It takes its usual ports when
+# they are free and others when they are not, so nothing here may name a number:
+# waiting on a dead one made `on` exit 77 on a healthy system (2026-12-04).
+function Get-EnginePorts {
     try {
-        # node:sqlite, not python: node is the one runtime Flash already needs.
-        $env:FLASH_DB_PATH = $db
-        $raw = (& node --no-warnings -e "const {DatabaseSync}=require('node:sqlite');const d=new DatabaseSync(process.env.FLASH_DB_PATH,{readOnly:true});const r=d.prepare('SELECT value_json FROM service_settings WHERE setting_key=?').get('network_ports');console.log(r?JSON.parse(r.value_json).service_port??'':'')" 2>$null | Select-Object -First 1)
-        $value = 0
-        if ([int]::TryParse(([string]$raw).Trim(), [ref]$value) -and $value -gt 0 -and $value -lt 65536) { return $value }
+        $ports = & node --no-warnings (Join-Path $root "engine-port.mjs") 2>$null | Select-Object -Last 1 | ConvertFrom-Json
+        if ($ports.service -gt 0 -and $ports.proxy -gt 0) { return $ports }
     } catch { }
-    return 56374
+    return [pscustomobject]@{ service = 56374; proxy = 54370 }
 }
 
-$slotPort = if ($env:FLASH_SLOT_PORT) { [int]$env:FLASH_SLOT_PORT } else { 8766 }
-$workSlotPort = if ($env:FLASH_WORK_SLOT_PORT) { [int]$env:FLASH_WORK_SLOT_PORT } else { 8767 }
-$proxyPort = if ($env:FLASH_PROXY_PORT) {
-    [int]$env:FLASH_PROXY_PORT
-} else {
-    # The engine takes 54370 when it is free and a random port otherwise
-    # (measured 2026-12-04: the live engine was on 65180 while this default made
-    # `status` report proxyPort=false and `ensure` fail on a healthy system).
-    # Ask the engine which port it bound; fall back to the old default.
-    $live = 0
-    try {
-        $ports = Invoke-RestMethod -Uri "http://127.0.0.1:$(if ($env:FLASH_SERVICE_PORT) { [int]$env:FLASH_SERVICE_PORT } else { Get-ConfiguredServicePort })/__byok-api__/api/settings/ports" -TimeoutSec 3
-        if ($ports.proxy_port -gt 0) { $live = [int]$ports.proxy_port }
-    } catch { }
-    if ($live -gt 0) { $live } else { 54370 }
+function Update-EnginePorts {
+    $ports = Get-EnginePorts
+    $script:servicePort = [int]$ports.service
+    $script:proxyPort = [int]$ports.proxy
+    $script:proxyUrl = "http://127.0.0.1:$($script:proxyPort)"
 }
 
 # The scheduled healer is what restores Flash after a `taskkill /F /IM node.exe`
@@ -101,8 +87,7 @@ function Ensure-SelfHealTask {
     } catch { }
 }
 Ensure-SelfHealTask
-$servicePort = if ($env:FLASH_SERVICE_PORT) { [int]$env:FLASH_SERVICE_PORT } else { Get-ConfiguredServicePort }
-$proxyUrl = "http://127.0.0.1:$proxyPort"
+Update-EnginePorts
 $mutexName = if ($env:FLASH_MUTEX_NAME) { $env:FLASH_MUTEX_NAME } else { "Global\ReverseCursorFlashEngine" }
 
 $script:engineMutex = $null
@@ -115,10 +100,12 @@ function Test-PidAlive([int]$ProcessId) {
 
 function Get-SupervisorPid {
     if (-not (Test-Path -LiteralPath $pidFile)) { return 0 }
-    $raw = (Get-Content -LiteralPath $pidFile -Raw).Trim()
     $n = 0
-    if (-not [int]::TryParse($raw, [ref]$n)) { return 0 }
-    if (Test-PidAlive $n) { return $n }
+    if (-not [int]::TryParse(([string](Get-Content -LiteralPath $pidFile -Raw)).Trim(), [ref]$n)) { return 0 }
+    # Windows reuses ids. After a crash or a reboot this file can name any
+    # program, and `on` and `off` force-stop what this returns.
+    $line = (Get-ProcessCommandLine $n).ToLowerInvariant()
+    if ($line.Contains((Join-Path $root "flash-supervisor.mjs").ToLowerInvariant())) { return $n }
     return 0
 }
 
@@ -174,7 +161,7 @@ function Test-Slot {
 }
 
 function Test-Healthy {
-    return ((Get-SupervisorPid) -ne 0) -and (Test-Slot) -and (Test-Port $proxyPort) -and (Test-Port $servicePort) -and (-not (Test-Path -LiteralPath $deadHold))
+    return ((Get-SupervisorPid) -ne 0) -and (Test-Slot) -and (Test-Port $proxyPort) -and (Test-Port $servicePort)
 }
 
 # §77b 2026-11-08: the slot's own account of open turns (`/health.busy`, filled
@@ -326,7 +313,7 @@ function Wait-PortsFree {
     $deadline = (Get-Date).AddSeconds(5)
     do {
         $owners = @()
-        foreach ($port in @($slotPort, $workSlotPort, $proxyPort, $servicePort)) {
+        foreach ($port in @($slotPort, $proxyPort, $servicePort)) {
             $owner = Get-PortOwner $port
             if ($owner) { $owners += $owner }
         }
@@ -342,7 +329,7 @@ function Wait-PortsFree {
         Start-Sleep -Milliseconds 250
     } while ((Get-Date) -lt $deadline)
     $script:lastForeign = @()
-    foreach ($port in @($slotPort, $workSlotPort, $proxyPort, $servicePort)) {
+    foreach ($port in @($slotPort, $proxyPort, $servicePort)) {
         $owner = Get-PortOwner $port
         if ($owner) { $script:lastForeign += $owner }
     }
@@ -361,13 +348,13 @@ function Start-Supervisor {
     return $p.Id
 }
 
-# What is still missing, in words. Empty when ready. The service port is
-# re-read every time: on a new machine the engine creates its store and picks
-# a port only after it starts, so a port read before that was a guess and the
+# What is still missing, in words. Empty when ready. The ports are re-read
+# every time: on a new machine the engine creates its store and picks its
+# ports only after it starts, so ports read before that were a guess and the
 # check could never pass ("Flash did not become ready", owner's laptop
 # 2026-11-29).
 function Get-NotReady {
-    if (-not $env:FLASH_SERVICE_PORT) { $script:servicePort = Get-ConfiguredServicePort }
+    Update-EnginePorts
     $missing = @()
     if (-not (Test-Slot)) { $missing += "the provider host (port $slotPort) is not answering" }
     if (-not (Test-Port $proxyPort)) {
@@ -396,8 +383,16 @@ function Wait-Ready {
 
 function Clear-OwnedProxy {
     if (-not (Test-Path -LiteralPath $settingsPath)) { return }
-    $j = Get-Content -LiteralPath $settingsPath -Raw | ConvertFrom-Json
-    if ([string]$j.'http.proxy' -ne $proxyUrl) { return }
+    # Not Get-Content: Windows PowerShell reads UTF-8 without a BOM as ANSI, and
+    # writing that back broke every accented character in the person's settings.
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    $j = [System.IO.File]::ReadAllText($settingsPath, $utf8) | ConvertFrom-Json
+    # The engine writes these values together (local_app/settings.rs). The port
+    # is not compared: a dead engine cannot say which one it had, and a proxy
+    # setting left behind takes Cursor offline.
+    $loopback = [string]$j.'http.proxy' -match '^http://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?/?$'
+    $managed = $j.'http.proxySupport' -eq "on" -and $j.'cursor.general.disableHttp2' -eq $true -and $j.'http.experimental.systemCertificatesV2' -eq $true
+    if (-not ($loopback -and ($managed -or [string]$j.'http.proxy' -eq $proxyUrl))) { return }
     foreach ($key in @(
             "http.proxy",
             "http.proxyKerberosServicePrincipal",
@@ -405,11 +400,9 @@ function Clear-OwnedProxy {
             "cursor.general.disableHttp2",
             "http.experimental.systemCertificatesV2"
         )) {
-        if ($j.PSObject.Properties.Name -contains $key) {
-            $j.PSObject.Properties.Remove($key)
-        }
+        $j.PSObject.Properties.Remove($key)
     }
-    $j | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $settingsPath -Encoding utf8
+    [System.IO.File]::WriteAllText($settingsPath, ($j | ConvertTo-Json -Depth 20), $utf8)
 }
 
 function Read-EngineState {
@@ -562,8 +555,6 @@ function Get-Status {
         cursorRunning = [bool](Get-Process -Name Cursor -ErrorAction SilentlyContinue | Select-Object -First 1)
         engineState = $engineState
         busy = $busy
-        deadHold = (Test-Path -LiteralPath $deadHold)
-        paused = (Test-Path -LiteralPath $pauseMarker)
         skillCap = (Get-SkillCapStatus)
     }
 }
@@ -584,10 +575,6 @@ switch ($Action) {
             if (-not (Test-Path -LiteralPath $flag)) {
                 $state = "off"
                 Write-EngineState $state
-            } elseif (Test-Path -LiteralPath $deadHold) {
-                $state = "deadHold"
-                Write-EngineState $state
-                $code = 76
             } elseif ((Get-SupervisorPid) -ne 0 -and (Test-Slot) -and (Test-Port $proxyPort) -and (Test-Port $servicePort)) {
                 $state = "healthy"
                 Write-EngineState $state
@@ -636,11 +623,6 @@ switch ($Action) {
                     $ready = Wait-Ready
                     if ($ready) {
                         Write-EngineState "on"
-                        if ($env:FLASH_TEST_BEFORE_HOLD_MS) {
-                            Start-Sleep -Milliseconds ([int]$env:FLASH_TEST_BEFORE_HOLD_MS)
-                        }
-                        if (Test-Path -LiteralPath $deadHold) { Remove-Item -LiteralPath $deadHold -Force -ErrorAction SilentlyContinue }
-                        if (Test-Path -LiteralPath $pauseMarker) { Remove-Item -LiteralPath $pauseMarker -Force -ErrorAction SilentlyContinue }
                     } else {
                         $failed = "not ready: " + ($script:notReady -join "; ")
                         Write-EngineState "failed" $failed
@@ -688,18 +670,12 @@ switch ($Action) {
                 Write-MidTurnResult $busy
                 $code = 76
             }
-            $line = if ($code -eq 0) { netstat -ano | Select-String ":$slotPort\s+.*LISTENING\s+(\d+)" | Select-Object -First 1 } else { $null }
+            $owner = if ($code -eq 0) { Get-PortOwner $slotPort } else { $null }
             if ($code -ne 0) {
                 # refused above
-            } elseif ($line) {
-                $slotPid = [int]$line.Matches[0].Groups[1].Value
-                $cmd = Get-ProcessCommandLine $slotPid
-                $proc = Get-Process -Id $slotPid -ErrorAction SilentlyContinue
-                $isSlot = $false
-                if ($proc -and $proc.ProcessName -eq "node" -and $cmd -match "provider-host\.mjs") {
-                    $isSlot = $true
-                }
-                if ($isSlot) {
+            } elseif ($owner) {
+                $slotPid = $owner.Pid
+                if ($owner.Name -eq "node.exe" -and $owner.CommandLine -match "provider-host\.mjs") {
                     Stop-Process -Id $slotPid -Force
                 } else {
                     # Port holder is not our provider host — refuse to kill.
@@ -717,13 +693,8 @@ switch ($Action) {
         exit $code
     }
     "restart-supervisor" {
-        # §51 2026-10-31: supervisor-only restart. Kills just the supervisor
-        # process; the cursor-byok-desktop engine survives on :54370 because
-        # Stop-Process -Force uses TerminateProcess which does NOT cascade.
-        # The new supervisor adopts the live engine via tryAdoptEngine() in
-        # flash-supervisor.mjs, shrinking the restart gap from ~15s to ~4s.
-        # Slot still cycles (it uses pipe stdio to supervisor so dies via
-        # EPIPE on supervisor exit; §52 would add file-based stdio).
+        # Only the supervisor process. The engine and the provider host are
+        # detached, keep serving, and are adopted by the new supervisor.
         if (-not (Lock-Engine 5000)) {
             Write-BusyResult "restart-supervisor"
             exit 75
@@ -733,7 +704,7 @@ switch ($Action) {
             $sup = Get-SupervisorPid
             if ($sup -eq 0) { $code = 1 }
             else {
-                $engineBefore = Get-PortOwner 54370
+                $engineBefore = Get-PortOwner $proxyPort
                 $engineBeforePid = if ($engineBefore) { $engineBefore.Pid } else { 0 }
                 Stop-Process -Id $sup -Force -ErrorAction SilentlyContinue
                 # Wait for supervisor to actually be gone.
@@ -744,27 +715,19 @@ switch ($Action) {
                 if (Test-Path -LiteralPath $pidFile) {
                     Remove-Item -LiteralPath $pidFile -Force -ErrorAction SilentlyContinue
                 }
-                # Give the slot (child of old supervisor) a moment to drop
-                # its listening socket on 8766 so the new slot can bind.
-                $slotDeadline = (Get-Date).AddSeconds(3)
-                while ((Get-Date) -lt $slotDeadline) {
-                    $owner = Get-PortOwner $slotPort
-                    if (-not $owner) { break }
-                    Start-Sleep -Milliseconds 100
-                }
-                Start-Supervisor
-                if (-not (Wait-Ready 15)) { $code = 2 }
+                Start-Supervisor | Out-Null
+                if (-not (Wait-Ready)) { $code = 2 }
                 else {
                     # Verify §51 adoption actually fired: engine pid must be
                     # unchanged. If a new engine spawned, the restart gap
                     # wasn't closed (either §51 broke or the engine died
                     # on its own during the window).
-                    $engineAfter = Get-PortOwner 54370
+                    $engineAfter = Get-PortOwner $proxyPort
                     $engineAfterPid = if ($engineAfter) { $engineAfter.Pid } else { 0 }
                     $status = Get-Status
-                    $status | Add-Member -NotePropertyName engineBeforePid -NotePropertyValue $engineBeforePid -Force
-                    $status | Add-Member -NotePropertyName engineAfterPid -NotePropertyValue $engineAfterPid -Force
-                    $status | Add-Member -NotePropertyName engineAdopted -NotePropertyValue ($engineBeforePid -ne 0 -and $engineBeforePid -eq $engineAfterPid) -Force
+                    $status.engineBeforePid = $engineBeforePid
+                    $status.engineAfterPid = $engineAfterPid
+                    $status.engineAdopted = ($engineBeforePid -ne 0 -and $engineBeforePid -eq $engineAfterPid)
                     $status | ConvertTo-Json -Depth 6 -Compress
                 }
             }
@@ -789,8 +752,6 @@ switch ($Action) {
             if (Test-Path -LiteralPath $flag) { Remove-Item -LiteralPath $flag -Force }
             Stop-OwnedProcesses
             Clear-OwnedProxy
-            if (Test-Path -LiteralPath $deadHold) { Remove-Item -LiteralPath $deadHold -Force -ErrorAction SilentlyContinue }
-            if (Test-Path -LiteralPath $pauseMarker) { Remove-Item -LiteralPath $pauseMarker -Force -ErrorAction SilentlyContinue }
             Write-EngineState "off"
         } finally {
             Unlock-Engine

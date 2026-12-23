@@ -46,8 +46,12 @@ import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { answered, fakeEngine, refused } from "./_fake_engine.mjs";
+import { answered, fakeClaudeModels, fakeEngine, refused } from "./_fake_engine.mjs";
 import { pathToFileURL } from "node:url";
+
+process.env.FLASH_CLAUDE_MODELS_SNAPSHOT = fakeClaudeModels();
+// The default judge depends on the saved OpenCode accounts: none here.
+process.env.FLASH_GO_ROOT = path.join(os.tmpdir(), "flash-proof-no-accounts");
 
 const HERE = path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1"));
 const ASK_PATH = path.join(HERE, "goal-ask.mjs");
@@ -481,7 +485,7 @@ await check("G0 engineBase follows the port the engine recorded, and FLASH_GOAL_
     assert.equal(await engineBase(), "http://127.0.0.1:4321");
     delete process.env.FLASH_GOAL_DS_PORT;
     process.env.FLASH_DB = path.join(dbDir, "missing.db");
-    assert.equal(await engineBase(), "http://127.0.0.1:55613", "an unreadable store falls back to the default");
+    assert.equal(await engineBase(), "http://127.0.0.1:56374", "an unreadable store falls back to the port a new engine binds");
   } finally {
     for (const [k, v] of [["FLASH_DB", saved.db], ["FLASH_GOAL_DS_PORT", saved.port], ["FLASH_SERVICE_PORT", saved.svc]]) {
       if (v === undefined) delete process.env[k]; else process.env[k] = v;
@@ -831,6 +835,9 @@ process.stdout.write(String(bad));
   const readerPath = path.join(root, "read.mjs");
   fs.writeFileSync(readerPath, readerSrc);
   const reader = spawn(process.execPath, [readerPath, cfg, "600"], { stdio: ["ignore", "pipe", "inherit"] });
+  // Listened for from the start: slow saves can outlast the reader, and waiting
+  // for a close that has already happened never ends.
+  const readerClosed = new Promise((r) => reader.on("close", r));
   let readerOut = "";
   reader.stdout.on("data", (c) => { readerOut += c; });
   const levels = ["max", "low", "high", "max", "low", "high"];
@@ -857,7 +864,7 @@ process.stdout.write(String(bad));
     true,
     "the config is unreadable after the race",
   );
-  await new Promise((r) => reader.on("close", r));
+  await readerClosed;
   await new Promise((r) => setTimeout(r, 100));
   const litter = fs.readdirSync(root).filter((f) => f.endsWith(".tmp"));
   const stored = JSON.parse(fs.readFileSync(cfg, "utf8"));

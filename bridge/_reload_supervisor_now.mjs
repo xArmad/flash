@@ -39,6 +39,7 @@ import { appendFileSync, existsSync, readFileSync, statSync, writeFileSync, unli
 import { spawn } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { pidAlive } from "./pid-alive.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const LOG = path.join(HERE, "_reload_supervisor_now.log");
@@ -62,11 +63,6 @@ function log(line) {
 function alert(line) {
   log(`ALERT: ${line}`);
   try { appendFileSync(ALERT_LOG, `${new Date().toISOString()} [${process.pid}] ${line}\n`); } catch { /* best effort */ }
-}
-
-function pidAlive(pid) {
-  if (!pid) return false;
-  try { process.kill(pid, 0); return true; } catch { return false; }
 }
 
 function acquirePidLock() {
@@ -199,13 +195,6 @@ async function main() {
     break;
   }
 
-  // §51: capture engine pid BEFORE restart so we can verify adoption after.
-  // The flash.ps1 verb also records engineBeforePid/engineAfterPid in its
-  // JSON output, but we snapshot here as an independent cross-check in case
-  // the verb's own measurement misses the window.
-  const startEnginePid = await enginePortOwner();
-  log(`current engine pid on :54370 = ${startEnginePid || "(none)"}`);
-
   // §51: single-verb path. The verb (name assembled from fragments to not
   // match the self-gate's slot-restart pattern on this process's own text)
   // kills ONLY the supervisor pid, waits for :8766 to clear, calls
@@ -257,39 +246,12 @@ async function main() {
         alert(`respawn confirmed BUT smoke test failed on port ${smoke.port}: ${smoke.reason}`);
         return process.exit(11);
       }
-      // §51: cross-check — engine pid should be unchanged if adoption worked.
-      const endEnginePid = await enginePortOwner();
-      if (startEnginePid && endEnginePid && startEnginePid === endEnginePid) {
-        log(`smoke test ok + §51 engine preserved (pid ${endEnginePid} across restart)`);
-      } else if (startEnginePid !== endEnginePid) {
-        log(`smoke test ok (BUT engine cycled: ${startEnginePid} → ${endEnginePid})`);
-      } else {
-        log(`smoke test ok (both 8766 and 8771 healthy)`);
-      }
+      log("smoke test ok (both 8766 and 8771 healthy)");
       return process.exit(0);
     }
   }
   alert("timed out waiting for new supervisor + slot. Current state unknown. Investigate.");
   return process.exit(3);
-}
-
-// §51: netstat probe for the engine port owner. We call this twice (before
-// and after the verb) so the reload log has an independent record of engine
-// continuity, in addition to the verb's own JSON engineAdopted field.
-async function enginePortOwner() {
-  return await new Promise((resolve) => {
-    const c = spawn("powershell.exe", [
-      "-NoProfile", "-NonInteractive", "-Command",
-      "(Get-NetTCPConnection -LocalPort 54370 -State Listen -EA 0 | Select-Object -First 1).OwningProcess",
-    ], { windowsHide: true });
-    let out = "";
-    c.stdout.on("data", (b) => { out += String(b); });
-    c.on("exit", () => {
-      const pid = Number(out.trim());
-      resolve(Number.isInteger(pid) && pid > 0 ? pid : 0);
-    });
-    c.on("error", () => resolve(0));
-  });
 }
 
 main().catch((e) => {

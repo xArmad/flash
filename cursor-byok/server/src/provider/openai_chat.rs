@@ -346,26 +346,24 @@ fn openai_chat_messages(instructions: &str, messages: &[ProjectedMessage]) -> Re
                 // and DeepSeek refused the whole turn ("messages.5.tool.content.str
                 // ... Input should be a valid string", 422). Images inside a tool
                 // result travel as a short marker; the text is what the model reads.
+                // The parts repeat `content`, so they replace it, as they do in
+                // the Anthropic and Responses adapters.
                 let content = if result.provider_parts.is_empty() {
-                    Value::String(result.content.clone())
+                    result.content.clone()
                 } else {
-                    let mut text = result.content.clone();
-                    for part in &result.provider_parts {
-                        match part {
-                            ContentPart::Text { text: part } => {
-                                if !text.is_empty() {
-                                    text.push('\n');
-                                }
-                                text.push_str(part);
-                            }
+                    result
+                        .provider_parts
+                        .iter()
+                        .map(|part| match part {
+                            ContentPart::Text { text } => text.clone(),
                             ContentPart::Image { mime_type, .. } => {
-                                text.push_str(&format!("\n[image: {mime_type}]"));
+                                format!("[image: {mime_type}]")
                             }
-                        }
-                    }
-                    Value::String(text)
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
                 };
-                value.insert("content".into(), content);
+                value.insert("content".into(), Value::String(content));
                 value.insert("tool_call_id".into(), Value::String(result.call_id.clone()));
             }
         }
@@ -521,7 +519,7 @@ pub(crate) fn openai_usage(value: &Value) -> Usage {
 mod tests {
     use super::*;
     use crate::api::byok::shape_native_body;
-    use crate::model::{PromptSpec, ToolResultContent};
+    use crate::model::ToolResultContent;
 
     /// Measured 2026-12-03: a tool result that carried an image went out as a
     /// content array, and DeepSeek refused the whole turn ("messages.5.tool
@@ -540,7 +538,7 @@ mod tests {
                 image: None,
                 provider_parts: vec![
                     ContentPart::Text {
-                        text: "second line".into(),
+                        text: "took a screenshot".into(),
                     },
                     ContentPart::Image {
                         mime_type: "image/png".into(),
@@ -549,25 +547,48 @@ mod tests {
                 ],
             }),
         };
-        let prompt = PromptSpec {
-            instructions: String::new(),
-            tools: Vec::new(),
-        };
-        let messages = openai_chat_messages("", &[message]).expect("messages build");
-        let tool = messages
-            .iter()
-            .find(|message| message.get("role").and_then(Value::as_str) == Some("tool"))
-            .expect("a tool message");
-        let content = tool.get("content").expect("content");
-        assert!(
-            content.is_string(),
-            "tool content must be a string, got {content}"
+        assert_eq!(
+            tool_message_content(&message),
+            json!("took a screenshot\n[image: image/png]")
         );
-        let text = content.as_str().unwrap_or_default();
-        assert!(text.contains("took a screenshot"), "{text}");
-        assert!(text.contains("second line"), "{text}");
-        assert!(text.contains("[image: image/png]"), "{text}");
-        drop(prompt);
+    }
+
+    /// Cursor carries every tool result twice: as `result`, and as the same
+    /// text again in `experimental_content`. Measured 2026-12-22 over 30,111
+    /// stored results in 220 chats: the copies were identical in every result
+    /// that had both. Joining them sent each file, search and command output to
+    /// the model twice (34% of the request in chat b17d11be).
+    #[test]
+    fn a_tool_result_reaches_the_model_once() {
+        let output = "1|first line\n2|second line";
+        let result = |provider_parts| ProjectedMessage {
+            message_id: "tool-1".into(),
+            role: Role::Tool,
+            content: ProjectedContent::ToolResult(ToolResultContent {
+                call_id: "call-1".into(),
+                name: "Grep".into(),
+                content: output.into(),
+                is_error: false,
+                image: None,
+                provider_parts,
+            }),
+        };
+        let text = |text: &str| ContentPart::Text { text: text.into() };
+        assert_eq!(
+            tool_message_content(&result(vec![text(output)])),
+            json!(output)
+        );
+        assert_eq!(
+            tool_message_content(&result(vec![text("1|first line"), text("2|second line")])),
+            json!(output)
+        );
+        assert_eq!(tool_message_content(&result(Vec::new())), json!(output));
+    }
+
+    fn tool_message_content(message: &ProjectedMessage) -> Value {
+        openai_chat_messages("", std::slice::from_ref(message)).expect("messages build")[0]
+            ["content"]
+            .clone()
     }
 
     #[test]

@@ -22,10 +22,11 @@
  *      now fails with GUARD instead of touching the live slot or the internet.
  */
 import { spawn } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
+import { offlineEnv } from "./proof-sandbox.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const args = process.argv.slice(2);
@@ -110,47 +111,14 @@ for (const name of files) {
 }
 console.log(`mode=${mode} proofs=${chosen.length} of ${files.length} ${JSON.stringify(counts)}`);
 
-const guardImport = `--import=${pathToFileURL(path.join(here, "_proof_net_guard.mjs")).href}`;
-/**
- * §178 2026-11-18: proofs that take an argument from the runner. The engine
- * swap proof refuses to start without `--sandbox` (it replaces process and
- * binary side effects with fakes), and a bare offline run would only ever see
- * its refusal. Naming the flag here keeps `--offline` meaningful without
- * weakening the refusal: the proof still checks its sandbox before acting.
- */
-const PROOF_ARGS = {
-  "_proof_swap_engine_idle.mjs": ["--sandbox"],
-};
-// §74: offline proofs write their logs/state into a temp folder, never into
-// the live claude-wire.log / claude-desktop-state.json / context-pipeline.log,
-// and see a fake OAuth token instead of the owner's.
 const sandbox = mkdtempSync(path.join(os.tmpdir(), "flash-proofs-"));
-const fakeAuth = path.join(sandbox, "auth.json");
-writeFileSync(fakeAuth, JSON.stringify({ anthropic: { type: "oauth", access: "sk-ant-oat-offline-proof-fake-token", expires: Date.now() + 86_400_000 } }));
-const offlineEnv = {
-  FLASH_WIRE_LOG: path.join(sandbox, "claude-wire.log"),
-  FLASH_CLAUDE_STATE: path.join(sandbox, "claude-desktop-state.json"),
-  FLASH_OAUTH_AUTH: fakeAuth,
-  PI_PIPELINE_LOG: path.join(sandbox, "context-pipeline.log"),
-  // 2026-11-18: provider-host.mjs writes `provider-host.pid`, the file the
-  // supervisor adopts and respawns the LIVE host through. An offline proof that
-  // started the host in-process overwrote it with a short-lived proof pid (two
-  // runs of _proof_host_transport_liveness did this to the live host 28968).
-  // The proof now refuses to run without this, and the runner points it at the
-  // sandbox.
-  FLASH_HOST_PID_FILE: path.join(sandbox, "provider-host.pid"),
-  FLASH_SUPERVISOR_PID_FILE: path.join(sandbox, "flash-supervisor.pid"),
-};
+
 const results = [];
 for (const file of chosen) {
   const started = Date.now();
   const kind = classify(file);
-  const env = { ...process.env };
-  if (kind === "offline") {
-    env.NODE_OPTIONS = `${env.NODE_OPTIONS || ""} ${guardImport}`.trim();
-    Object.assign(env, offlineEnv);
-  }
-  const child = spawn(process.execPath, [file, ...(PROOF_ARGS[file] || [])], {
+  const env = kind === "offline" ? offlineEnv(sandbox) : { ...process.env };
+  const child = spawn(process.execPath, [file], {
     cwd: here,
     env,
     stdio: ["ignore", "pipe", "pipe"],
@@ -196,7 +164,7 @@ for (const file of chosen) {
 /** A proof that ABORTS or SKIPs on purpose is not a failure. */
 function selfSkippedProof(result) {
   if (result.code !== 2 || result.timedOut) return false;
-  return /\b(ABORT|SKIP)\b/.test(`${result.stdout || ""}\n${result.stderr || ""}`);
+  return /\b(ABORT|SKIP)\b/.test(result.detail);
 }
 const skipped = results.filter(selfSkippedProof);
 const failed = results.filter((result) => !selfSkippedProof(result) && (result.timedOut || result.code !== 0));
@@ -204,7 +172,6 @@ for (const result of results) {
   // Reporting a self-abort as red made a clean clone look broken for reasons the
   // clone cannot control: a proof that refuses to touch a real process, or whose
   // subject (the gitignored Rust sibling) is absent, has nothing to assert here.
-  const out = `${result.stdout || ""}\n${result.stderr || ""}`;
   const selfSkipped = selfSkippedProof(result);
   const state = result.timedOut
     ? "TIMEOUT"

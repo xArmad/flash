@@ -159,6 +159,30 @@ await check("the netstat parser reads only the engine's own listening ports", as
   assert.deepEqual(await listListeningPorts(21180, { run: async () => { throw new Error("spawn failed"); } }), []);
 });
 
+// Windows translates netstat's state column. With only the English word known,
+// a healthy engine had no ports at all, was probed on a port it never bound,
+// and was stopped again and again.
+await check("a translated netstat still finds the engine's ports", async () => {
+  const table = [
+    "  TCP    127.0.0.1:54370        0.0.0.0:0              ABH\u00d6REN         21180",
+    "  TCP    [::1]:56374            [::]:0                 ABH\ufffdREN         21180",
+    "  TCP    127.0.0.1:54370        127.0.0.1:58856        HERGESTELLT     21180",
+  ].join("\r\n");
+  assert.deepEqual(parseListeningPorts(table, 21180), [54370, 56374]);
+});
+
+await check("with no port list, the port the engine recorded is asked", async () => {
+  const engine = await servingServer(204);
+  const saved = process.env.FLASH_SERVICE_PORT;
+  process.env.FLASH_SERVICE_PORT = String(engine.port);
+  try {
+    assert.equal(await probeEnginePid(4242, { timeoutMs: 300, listPorts: async () => [] }), true);
+  } finally {
+    if (saved === undefined) delete process.env.FLASH_SERVICE_PORT; else process.env.FLASH_SERVICE_PORT = saved;
+    await engine.close();
+  }
+});
+
 await check("a failing port discovery never calls a healthy engine dead", async () => {
   const engine = await servingServer(204);
   try {

@@ -254,13 +254,6 @@ check("A10 through the command path, amend amends instead of replacing", () => {
   assert.equal(bare.status, 0, bare.stdout);
   assert.match(bare.stdout, /scope|text/i, `a bare amend did not explain itself: ${bare.stdout}`);
   assert.equal(g.readGoal(CHAT_A).condition, ORIGINAL, "a bare amend started a new goal");
-
-  // The grammar the command text uses.
-  assert.deepEqual(g.parseGoalText(`/goal amend ${EXTRA_TWO}`), { type: "amend", text: EXTRA_TWO });
-  assert.deepEqual(g.parseGoalText("/goal amend"), { type: "amend", text: "" });
-  // A sentence that merely contains the word is still a condition.
-  assert.deepEqual(g.parseGoalText("/goal amend the migration by hand"), { type: "amend", text: "the migration by hand" });
-  assert.deepEqual(g.parseGoalText("/goal all tests pass"), { type: "set", condition: "all tests pass" });
 });
 
 check("A11 a revert keeps them, a new goal starts with none, and the worker is told", () => {
@@ -323,11 +316,12 @@ check("A13 after a couple of turns the wording is gone from what the judge reads
   const file = path.join(dir, "chat.jsonl");
   const row = (text) => JSON.stringify({ role: "user", message: { content: [{ type: "text", text }] } });
   const end = JSON.stringify({ type: "turn_ended", status: "success" });
+  const work = JSON.stringify({ role: "assistant", message: { content: [{ type: "text", text: "worked on it" }] } });
   const lines = [
-    row("BROADEN-MARKER also explore the exporter path"), end,
-    row("turn two"), end,
-    row("turn three"), end,
-    row("NEWEST-MARKER the parser suite is green"), end,
+    row("BROADEN-MARKER also explore the exporter path"), work, end,
+    row("turn two"), work, end,
+    row("turn three"), work, end,
+    row("NEWEST-MARKER the parser suite is green"), work, end,
   ];
   fs.writeFileSync(file, `${lines.join("\n")}\n`, "utf8");
   const captured = path.join(box, "judge-a13.txt");

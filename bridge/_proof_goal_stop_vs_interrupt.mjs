@@ -11,7 +11,7 @@
  *   S1  the owner's Stop (reason user_stopped_generation) PAUSES the goal
  *   S2  an interrupted turn (aborted, no owner reason) SKIPS and stays active
  *   S3  a bare aborted status with no transcript does not pause
- *   S4  a genuine error skips and stays active
+ *   S4  a genuine error is not a stop: the goal stays active
  *   S5  a clean turn is judged and followed up
  *   S6  a paused goal records WHY it stayed quiet, instead of returning in silence
  *
@@ -77,7 +77,7 @@ check("S3 a bare aborted status with no transcript does not pause", () => {
   assert.equal(goal.status, "active", "a bare abort paused the goal");
 });
 
-check("S4 a genuine error skips and stays active", () => {
+check("S4 a genuine error is not a stop: the goal stays active", () => {
   const { goal } = turn("s4", { payload: { status: "error" }, txStatus: "error", txReason: "upstream exploded" });
   assert.equal(goal.status, "active", "a plain error paused the goal");
   assert.equal(goal.stoppedByUserAt, null, "a plain error was recorded as an owner stop");

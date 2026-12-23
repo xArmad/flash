@@ -246,6 +246,34 @@ async fn duplicate_public_model_ids_use_the_first_configured_model() {
     assert_eq!(provider.requests()[0].model.model_id, first.model_hash);
 }
 
+/// A long chat replayed through this API was refused with 413 "length limit
+/// exceeded" at the framework's default of 2 MB (2026-12-22), while Cursor's
+/// own route has no limit.
+#[tokio::test]
+async fn a_long_chat_is_not_refused_for_its_size() {
+    let (router, provider, store, _directory) = setup().await;
+    store
+        .set_external_api_settings(ExternalApiSettings {
+            enabled: true,
+            api_key: "secret".into(),
+        })
+        .await
+        .unwrap();
+    provider.push(vec![
+        ModelEvent::TextDelta("ok".into()),
+        ModelEvent::Done(FinishReason::Stop),
+    ]);
+    let (status, body) = send(
+        router,
+        "POST",
+        "/byok/v1/chat/completions",
+        Some("secret"),
+        json!({"model":"work/qwen/model","messages":[{"role":"user","content":"x".repeat(3 * 1024 * 1024)}]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
 #[tokio::test]
 async fn all_three_protocols_use_the_public_model_id() {
     let (router, provider, store, _directory) = setup().await;

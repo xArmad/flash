@@ -40,7 +40,7 @@ pub use recorder::CallRecorder;
 #[cfg(test)]
 pub(crate) use anthropic::apply_model_for_test as apply_anthropic_model_for_test;
 pub(crate) use route_health::{
-    absolute_local, format_route_failure, is_fail_fast, is_upstream_fault, label_for, relative,
+    absolute_local, format_route_failure, is_fail_fast, is_upstream_fault, label_for,
     unix_now_ms, RouteHealth, RouteSlot,
 };
 // The prefix every "every account is cooling" terminal starts with: the tests
@@ -48,12 +48,9 @@ pub(crate) use route_health::{
 // the whole provider is out (not one account).
 pub(crate) use route_health::ALL_ROUTES_COOLING_PREFIX;
 pub(crate) use failure::{
-    classify_failure, decide, earliest_reset, is_quota_refusal, log_terminal, redact_secrets,
-    should_hand_over, Decision, DecisionContext, DecisionOutcome, Failure, FailureKind,
-    RouteAvailability,
+    classify_failure, decide, log_terminal, redact_secrets,
+    DecisionContext, DecisionOutcome, Failure, FailureKind,
 };
-#[cfg(test)]
-pub(crate) use failure::is_route_refusal;
 pub(crate) use meter::{
     meter_kind, meter_url, parse_meter, request_timeout as meter_timeout, MeterReading, Meters,
 };

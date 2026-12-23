@@ -26,6 +26,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { pidAlive } from "./pid-alive.mjs";
 
 const run = promisify(execFile);
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -171,9 +172,8 @@ async function schedule() {
   fs.writeFileSync(stamp, JSON.stringify({ at: Date.now() }));
   const pidFile = path.join(STATE_DIR, "waiter.pid");
   try {
-    const pid = Number(fs.readFileSync(pidFile, "utf8"));
-    if (pid) { process.kill(pid, 0); return; }
-  } catch { /* no live waiter */ }
+    if (pidAlive(Number(fs.readFileSync(pidFile, "utf8")))) return;
+  } catch { /* no waiter yet */ }
   const child = spawn(process.execPath, [fileURLToPath(import.meta.url), "--wait"], { detached: true, stdio: "ignore", windowsHide: true, cwd: SOURCE, env: cleanGitEnv() });
   fs.writeFileSync(pidFile, String(child.pid));
   child.unref();

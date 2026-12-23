@@ -27,7 +27,7 @@
 use std::{
     collections::HashMap,
     sync::Mutex,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 use super::route_health::{CooldownClass, RouteHealth};
@@ -43,13 +43,6 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Consecutive failures double the wait up to this, so an outage does not
 /// become a request storm against the same provider.
 const MAX_BACKOFF: Duration = Duration::from_secs(10 * 60);
-
-pub(crate) fn unix_now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis() as u64)
-        .unwrap_or_default()
-}
 
 /// One window of a Go account's usage.
 #[derive(Clone, Debug, PartialEq)]
@@ -366,8 +359,7 @@ impl Meters {
 
     /// Applies every cached reading to the health table. Called before a chain
     /// is resolved, so a dry row is known to be dry without a network call.
-    /// The meter wins over a class default, but never shortens a longer
-    /// cooldown a refusal already armed from explicit reset text.
+    /// The meter wins over whatever a refusal armed: it is the newer fact.
     pub(crate) fn apply_to(&self, health: &RouteHealth, now_ms: u64) {
         let readings = self
             .readings
@@ -445,15 +437,6 @@ impl Meters {
             pins.by_conversation.remove(&oldest);
             pins.used_at.remove(&oldest);
         }
-    }
-
-    pub(crate) fn unpin(&self, conversation: &str) {
-        let mut pins = self
-            .pins
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        pins.by_conversation.remove(conversation);
-        pins.used_at.remove(conversation);
     }
 
     /// Per-row meter detail for `/__byok-api__/api/route-health`.

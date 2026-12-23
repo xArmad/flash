@@ -73,6 +73,10 @@ const reserved = engineRestartDecision({ handoff: { pid: 0, reserved: true }, pi
 check("a reserved restart waits instead of spawning a second engine", reserved.action === "wait", JSON.stringify(reserved));
 const gaveUp = engineRestartDecision({ handoff: { pid: 0, reserved: true }, pidAlive: alive, waitedMs: HANDOFF_WAIT_MS });
 check("a reservation that is never named stops blocking the respawn", gaveUp.action === "spawn" && gaveUp.gaveUpOnReservation, JSON.stringify(gaveUp));
+const longWait = { pid: 0, reserved: true, by: 222, waitMs: 300_000 };
+check("a swap that shrinks the database keeps the restart for longer", engineRestartDecision({ handoff: longWait, pidAlive: alive, waitedMs: 60_000 }).action === "wait");
+check("but not for ever", engineRestartDecision({ handoff: longWait, pidAlive: alive, waitedMs: 300_000 }).action === "spawn");
+check("and not once that swap is gone", engineRestartDecision({ handoff: { ...longWait, by: 999 }, pidAlive: alive, waitedMs: 100 }).action === "spawn");
 const dead = engineRestartDecision({ handoff: { pid: 999, reserved: false }, pidAlive: alive });
 check("a handoff naming a dead pid is not adopted", dead.action === "spawn", JSON.stringify(dead));
 

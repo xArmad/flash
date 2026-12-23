@@ -28,13 +28,14 @@ import {
   accountUsage,
   activeAccountId,
   clearSessionCache,
+  hasClaudeLogin,
   loadAccountSessionAsync,
-  loadDesktopSessionAsync,
   loadLiveDesktopSessionAsync,
   snapshotLiveCookies,
 } from "./claude-desktop.mjs";
 import { findSavedAccount, loginStatus, startSignIn } from "./claude-login.mjs";
-import { WINDOW_LABELS, cooldownUntil, effectiveUsed, exhaustedWindow, isUnfundedKey, limitHit, limitNotice, limitResetAtForModel, nextAccountAfterLimit, otherAccounts, pickAccount, tightest } from "./routing.mjs";
+import { WINDOW_LABELS, cooldownUntil, cooling, effectiveUsed, exhaustedWindow, isUnfundedKey, limitHit, limitNotice, limitResetAtForModel, nextAccountAfterLimit, otherAccounts, pickAccount, tightest } from "./routing.mjs";
+import { SNAPSHOT_FILE as MODELS_SNAPSHOT_PATH } from "./claude-models.mjs";
 import { writeJsonFile } from "./atomic-json.mjs";
 import { clearSecretCache, protectText, unprotectTextAsync } from "./claude-secret.mjs";
 import { accountDir, isAccountId } from "./account-ids.mjs";
@@ -283,7 +284,6 @@ function setHotProvider(provider) {
 
 // §86: the Claude model list as last fetched from Anthropic (claude-models.mjs,
 // written by _sync_claude_models.mjs). The panel shows it and offers a refresh.
-const MODELS_SNAPSHOT_PATH = process.env.FLASH_CLAUDE_MODELS_SNAPSHOT || join(accountPaths().dir, "claude-models.json");
 function claudeModelsSnapshot() {
   const row = readJson(MODELS_SNAPSHOT_PATH, null);
   if (!row || typeof row !== "object" || !Array.isArray(row.models)) return null;
@@ -706,11 +706,27 @@ export function refreshClaudeSoon() {
   return claudeFlight;
 }
 
+/**
+ * Every website login is answered by the one Claude login Flash holds
+ * (credentials.json). So they reach a limit together, and one whose own cookie
+ * has expired still answers.
+ */
+function sharedLogin(accounts) {
+  const [held] = accounts
+    .filter((row) => row.kind !== "api" && row.enabled !== false && cooling({ exhaustedUntil: row.exhaustedUntil }))
+    .sort((a, b) => Boolean(a.exhaustedScope) - Boolean(b.exhaustedScope) || Date.parse(b.exhaustedUntil) - Date.parse(a.exhaustedUntil));
+  return {
+    limit: held ? { exhaustedUntil: held.exhaustedUntil, exhaustedScope: held.exhaustedScope } : null,
+    works: hasClaudeLogin(),
+  };
+}
+
 function overlayClaude(accounts) {
   const active = activeAccountId();
   // §88: `selected` = serving now (unchanged); `preferred` = the owner's pick
   // when routing has moved the turns off it (false on every row otherwise)
   const preferred = preferredAccountId();
+  const login = sharedLogin(accounts);
   return accounts.map((account) => {
     const cached = usageCache.get(account.id);
     // §88: a limit mark's synthetic 100 ends with the mark (currentUsage)
@@ -721,6 +737,7 @@ function overlayClaude(accounts) {
       used: tightest(usage),
       selected: account.id === active,
       preferred: preferred !== active && account.id === preferred,
+      ...(account.kind === "api" ? {} : { ...login.limit, signedOut: account.signedOut && !login.works }),
       enabled: account.enabled !== false,
     };
   });
@@ -1091,12 +1108,16 @@ export async function pinAndLoadClaude(sessionId, failed = false, servedId = "",
   const saved = overlayClaude(listSavedAccounts());
   const failedRow = full ? saved.find((row) => row.id === full) || null : null;
   const model = String(why?.model || "");
-  const counts = failed ? otherAccounts(saved, full, Date.now(), { model }) : { others: 0, othersWithRoom: 0 };
+  // After a limit on the subscription, another website login would ask the same
+  // Claude login again.
+  const onSubscription = Boolean(full) && failedRow?.kind !== "api";
+  const elsewhere = saved.filter((row) => row.id !== full && !(onSubscription && row.kind !== "api"));
+  const counts = failed ? otherAccounts(elsewhere, full, Date.now(), { model }) : { others: 0, othersWithRoom: 0 };
   if (mode !== "off") {
     refreshClaudeSoon();
     // §68: a login Claude refuses (401/403) cannot serve a turn (pickAccount
     // also skips signed-out and cooling rows).
-    const rows = saved.filter((row) => !row.signedOut && (!failed || row.id !== full));
+    const rows = elsewhere.filter((row) => !row.signedOut);
     // §88: each of these moves who SERVES; the owner's pick (active.json
     // `preferred`) is untouched, and returnToPreferred() comes back to it.
     if (failed) {
@@ -1112,16 +1133,10 @@ export async function pinAndLoadClaude(sessionId, failed = false, servedId = "",
   const pinned = activeAccountId();
   const moved = pinned !== before;
   const kind = pinned === "desktop" ? "code" : accountKind(readJson(join(accountDir(accountPaths().dir, pinned), "meta.json"), null));
-  const result = { id: pinned, kind, session: null, moved, mode, failed: failedRow, ...counts };
-  // §78b: a failed turn that did not move needs no login: loading one here
-  // used to throw first (a sandboxed transport has none) and hide the limit.
-  if (failed && !moved) return result;
-  // §84: an API-key row has no website login; its key is the session.
-  if (kind === "api") {
-    result.key = await readClaudeApiKey(pinned);
-    return result;
-  }
-  result.session = pinned === "desktop" ? await loadDesktopSessionAsync() : await loadAccountSessionAsync(pinned);
+  const result = { id: pinned, kind, moved, mode, failed: failedRow, ...counts };
+  // §84: an API-key row is served by its key. Every other row is served by the
+  // shared login, so there is nothing to load for it.
+  if (kind === "api" && (moved || !failed)) result.key = await readClaudeApiKey(pinned);
   return result;
 }
 

@@ -219,14 +219,7 @@ check("R8 a goal replaced before adoption keeps its history when the chat adopts
 
 check("R9 the owner's sentence is a new direction, and each revert walks back one goal", () => {
   fresh("r9");
-  // The literal sentence is not a control verb today: it becomes a new goal.
-  assert.deepEqual(g.parseGoalText("/goal use the older goal directions in the same chat"), {
-    type: "set",
-    condition: "use the older goal directions in the same chat",
-  });
-  assert.deepEqual(g.parseGoalText("/goal revert"), { type: "revert" });
-  // ...and a sentence that merely starts with the word is still a condition.
-  assert.deepEqual(g.parseGoalText("/goal revert the migration by hand"), { type: "set", condition: "revert the migration by hand" });
+  // The literal sentence is not a control verb: it becomes a new goal.
 
   startOld(CHAT_A, "direction ONE");
   reaim(CHAT_A, "direction TWO");

@@ -1,6 +1,5 @@
 //! External OpenAI and Anthropic compatible API.
 mod context;
-mod context_ledger;
 mod direct;
 mod models;
 mod output;
@@ -11,7 +10,7 @@ mod tool_results;
 use std::sync::Arc;
 
 use axum::{
-    extract::State,
+    extract::{DefaultBodyLimit, State},
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -110,6 +109,7 @@ pub fn router(
         .route("/byok/v1/chat/completions", post(chat))
         .route("/byok/v1/responses", post(responses))
         .route("/byok/v1/messages", post(messages))
+        .layer(DefaultBodyLimit::disable())
         .with_state(ApiState {
             store,
             plugins,

@@ -167,6 +167,26 @@ export function isBridgeModelId(id, models = GO_MODELS) {
   return models.some((m) => m.id === id);
 }
 
+/** A key that may answer: ticked as a backup, or the one picked in the panel. */
+function usable(k) {
+  return Boolean(k) && (k.enabled !== false || k.picked === true) && !k.signedOut && String(k.key || "").length >= 8;
+}
+
+/**
+ * Tell the engine which account was picked and what follows when it runs out
+ * (inference.rs resolve_chain). The picker lists one row per model, so a chat
+ * cannot name the account itself.
+ */
+function writeRouting(db, keys, mode) {
+  const key = (keys || []).find((k) => k?.picked && usable(k))?.key;
+  const picked = key
+    ? db.prepare("select model_hash from model_configs where base_url like '%opencode.ai%' and api_key = ? order by model_hash").all(key).map((row) => row.model_hash)
+    : [];
+  db.prepare(`insert into service_settings (setting_key, value_json, updated_at_ms) values ('go_routing', ?, ?)
+    on conflict(setting_key) do update set value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms
+    where value_json <> excluded.value_json`).run(JSON.stringify({ picked, mode }), Date.now());
+}
+
 /**
  * Every row the saved keys call for, in picker order.
  *
@@ -191,7 +211,7 @@ export function isBridgeModelId(id, models = GO_MODELS) {
  * "(Go N)" suffix exists any more: there is nothing to disambiguate.
  */
 export function desiredGoRows(keys, { catalog = null, zen = null, models = GO_MODELS } = {}) {
-  const live = (keys || []).filter((k) => k && k.enabled !== false && !k.signedOut && String(k.key || "").length >= 8);
+  const live = (keys || []).filter(usable);
   const rows = [];
   const ordered = [...models].sort((a, b) => a.tier - b.tier);
   for (const model of ordered) {
@@ -234,7 +254,7 @@ export function desiredGoRows(keys, { catalog = null, zen = null, models = GO_MO
  * the id is the fallback.
  */
 export function freeRowsForKeys(keys, { catalog = null, zen = null } = {}) {
-  const live = (keys || []).filter((k) => k && k.enabled !== false && !k.signedOut && String(k.key || "").length >= 8);
+  const live = (keys || []).filter(usable);
   if (!live.length) return [];
   return FREE_ROWS.map((row) => {
     const display = goLabel(row.modelId, catalog);
@@ -305,6 +325,17 @@ export function reconcileGoRows(db, keys, { now = Date.now(), catalog = null, ze
   // A retired row keeps its hash and fields but loses its key, so the engine
   // never spends a fallback slot on an account that can no longer answer.
   const retire = db.prepare("update model_configs set api_key = '', updated_at_ms = ? where model_hash = ?");
+  /** The row of this model and key, or one whose key was removed, given this key. */
+  const claim = (modelId, key) => {
+    const found = byModelKey.get(`${modelId}\0${key}`);
+    if (found) return found;
+    const spare = (retiredByModelKey.get(modelId) || []).shift();
+    if (spare) {
+      db.prepare("update model_configs set api_key = ?, updated_at_ms = ? where model_hash = ?").run(key, now, spare.model_hash);
+      spare.api_key = key;
+    }
+    return spare;
+  };
   const out = { added: [], shown: [], hidden: [], renamed: [], kept: [] };
   const kept = new Set();
   // Only a readable catalogue may rename a row. A sync that ran without one
@@ -313,18 +344,7 @@ export function reconcileGoRows(db, keys, { now = Date.now(), catalog = null, ze
   // would flip it forward again, and the row would churn.
   const mayRename = Boolean(catalog?.ok);
   for (const row of want) {
-    let have = byModelKey.get(`${row.modelId}\0${row.key}`);
-    // The owner's key came back after being retired: reuse the blank row
-    // instead of inserting a duplicate, and give it its key again.
-    if (!have) {
-      const spare = (retiredByModelKey.get(row.modelId) || []).shift();
-      if (spare) {
-        db.prepare("update model_configs set api_key = ?, updated_at_ms = ? where model_hash = ?").run(row.key, now, spare.model_hash);
-        spare.api_key = row.key;
-        have = spare;
-        byModelKey.set(`${row.modelId}\0${row.key}`, spare);
-      }
-    }
+    const have = claim(row.modelId, row.key);
     const wantHidden = row.hidden === true;
     if (!have) {
       insert.run(row.hash, row.order, row.displayName, GO_BASE_URL, row.key, row.tooltip, row.modelId, GO_ENDPOINT, row.context, row.output, now, now, row.group, wantHidden ? 1 : 0, row.levels);
@@ -352,7 +372,7 @@ export function reconcileGoRows(db, keys, { now = Date.now(), catalog = null, ze
     }
   }
   for (const row of freeRowsForKeys(keys, { catalog, zen })) {
-    const have = byModelKey.get(`${row.modelId}\0${row.key}`);
+    const have = claim(row.modelId, row.key);
     if (have) {
       // Same rule as the paid rows: a free row's name is refreshed only from a
       // catalogue that answered. A free row is always visible.
@@ -406,11 +426,11 @@ export function reconcileGoRows(db, keys, { now = Date.now(), catalog = null, ze
  * the name it has, and a name derived from the id is used only for a row that
  * does not exist yet.
  */
-export async function syncGoRows(keys, { dbPath = ENGINE_DB, log = () => {}, catalog: injected = null, zen: injectedZen = null, models = GO_MODELS } = {}) {
+export async function syncGoRows(keys, { dbPath = ENGINE_DB, log = () => {}, catalog: injected = null, zen: injectedZen = null, models = GO_MODELS, mode = "order" } = {}) {
   if (!existsSync(dbPath)) return { ok: false, reason: "engine store not created yet", dbPath };
   let catalog = injected;
   let zen = injectedZen;
-  const key = (keys || []).find((k) => k && k.enabled !== false && !k.signedOut && String(k.key || "").length >= 8)?.key || "";
+  const key = (keys || []).find(usable)?.key || "";
   if (!catalog) {
     catalog = await goCatalog({ key });
     if (!catalog.ok && catalog.why) log(`go catalogue: ${catalog.why} (rows keep what they have)`);
@@ -423,6 +443,7 @@ export async function syncGoRows(keys, { dbPath = ENGINE_DB, log = () => {}, cat
   try {
     db.exec("PRAGMA busy_timeout = 5000");
     const result = reconcileGoRows(db, keys, { catalog, zen, models });
+    writeRouting(db, keys, mode);
     if (result.added.length || result.shown.length || result.hidden.length || result.renamed.length) {
       log(`go rows: +${result.added.length} renamed ${result.renamed.length} shown ${result.shown.length} hidden ${result.hidden.length} kept ${result.kept.length}`);
     }

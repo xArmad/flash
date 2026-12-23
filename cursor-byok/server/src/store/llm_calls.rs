@@ -8,6 +8,10 @@ use crate::{
 
 use super::{now_ms, Store};
 
+/// Detailed logging keeps the full request and response of this many calls.
+/// Without a limit, one week in November 2026 grew the database by 85 GB.
+const KEPT_DETAILED_CALLS: i64 = 200;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ContextUsageAnchor {
     pub(crate) context_input_tokens: u64,
@@ -124,12 +128,27 @@ impl Store {
         let mut write = self.writes.lock().await;
         let mut transaction = write.transaction().await?;
         if detailed {
-            sqlx::query("INSERT INTO llm_call_requests(call_id, headers_json, body_json, byte_count) SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM llm_calls WHERE call_id = ?)")
+            sqlx::query("DELETE FROM llm_call_response_chunks WHERE call_id = ?")
+                .bind(call_id)
+                .execute(&mut *transaction)
+                .await?;
+            sqlx::query("INSERT OR REPLACE INTO llm_call_requests(call_id, headers_json, body_json, byte_count) SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM llm_calls WHERE call_id = ?)")
                 .bind(call_id)
                 .bind(headers_json)
                 .bind(&body_json)
                 .bind(body_json.len() as i64)
                 .bind(call_id)
+                .execute(&mut *transaction)
+                .await?;
+        }
+        // A few at a time: freeing one long chat's body takes about 7 ms, and
+        // every other write waits for this transaction.
+        for old in [
+            "DELETE FROM llm_call_response_chunks WHERE call_id IN (SELECT call_id FROM llm_call_requests WHERE rowid <= (SELECT MAX(rowid) FROM llm_call_requests) - ? ORDER BY rowid LIMIT 4)",
+            "DELETE FROM llm_call_requests WHERE rowid IN (SELECT rowid FROM llm_call_requests WHERE rowid <= (SELECT MAX(rowid) FROM llm_call_requests) - ? ORDER BY rowid LIMIT 4)",
+        ] {
+            sqlx::query(old)
+                .bind(KEPT_DETAILED_CALLS)
                 .execute(&mut *transaction)
                 .await?;
         }
@@ -573,6 +592,78 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count, 1, "the row is reused, not duplicated");
+    }
+
+    #[tokio::test]
+    async fn detailed_logging_keeps_only_the_newest_calls() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&format!(
+            "sqlite://{}",
+            directory.path().join("test.db").display()
+        ))
+        .await
+        .unwrap();
+        let total = KEPT_DETAILED_CALLS + 5;
+        for index in 0..total {
+            let id = format!("call-{index}");
+            store.start_llm_call(&test_call(&id)).await.unwrap();
+            store
+                .record_llm_request(&id, &serde_json::json!({}), &serde_json::json!({ "n": index }), true)
+                .await
+                .unwrap();
+            store.record_llm_chunk(&id, 0, 1, b"data", true).await.unwrap();
+        }
+        let count = |sql: &'static str| {
+            let store = store.clone();
+            async move { sqlx::query_scalar::<_, i64>(sql).fetch_one(&store.pool).await.unwrap() }
+        };
+        assert_eq!(count("SELECT COUNT(*) FROM llm_call_requests").await, KEPT_DETAILED_CALLS);
+        assert_eq!(count("SELECT COUNT(*) FROM llm_call_response_chunks").await, KEPT_DETAILED_CALLS);
+        assert_eq!(count("SELECT COUNT(*) FROM llm_calls").await, total, "the calls themselves stay");
+        assert!(store.llm_call_request("call-4").await.unwrap().is_none());
+        assert!(store.llm_call_request("call-5").await.unwrap().is_some());
+
+        // With detailed logging off again, what is left over still shrinks.
+        sqlx::query("UPDATE llm_call_requests SET rowid = rowid - 1000 WHERE call_id IN ('call-5', 'call-6')")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        store.start_llm_call(&test_call("plain")).await.unwrap();
+        store
+            .record_llm_request("plain", &serde_json::json!({}), &serde_json::json!({}), false)
+            .await
+            .unwrap();
+        assert!(store.llm_call_request("call-6").await.unwrap().is_none());
+        assert!(store.llm_call_chunks("call-6").await.unwrap().is_empty());
+        assert!(store.llm_call_request("call-7").await.unwrap().is_some());
+    }
+
+    /// A retry reuses its call id. With detailed logging on, saving the body a
+    /// second time failed the turn with a UNIQUE error.
+    #[tokio::test]
+    async fn a_repeated_call_saves_its_newest_request() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&format!(
+            "sqlite://{}",
+            directory.path().join("test.db").display()
+        ))
+        .await
+        .unwrap();
+        for attempt in ["first", "second"] {
+            store.start_llm_call(&test_call("retry-me")).await.unwrap();
+            store
+                .record_llm_request("retry-me", &serde_json::json!({}), &serde_json::json!({ "attempt": attempt }), true)
+                .await
+                .expect("a repeated call id must be accepted, not abort the turn");
+            store
+                .record_llm_chunk("retry-me", 0, 1, attempt.as_bytes(), true)
+                .await
+                .expect("and so must its answer");
+        }
+        let request = store.llm_call_request("retry-me").await.unwrap().unwrap();
+        assert_eq!(request.body["attempt"], "second");
+        let chunks = store.llm_call_chunks("retry-me").await.unwrap();
+        assert_eq!(chunks.iter().map(|chunk| chunk.data.as_str()).collect::<Vec<_>>(), ["second"]);
     }
 
     /// `answered_route` reads a hand-over's hops by key range now (`base:` up

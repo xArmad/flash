@@ -51,6 +51,7 @@ export function setRoutingMode(kind, mode) {
   parsed[kind] = mode;
   mkdirSync(dirname(ROUTING), { recursive: true });
   writeJsonFile(ROUTING, parsed);
+  if (kind === "go") changed();
   return { claude: routingMode("claude"), go: routingMode("go") };
 }
 
@@ -209,10 +210,11 @@ export function moveGo(id, direction) {
 /** Every saved key, unlocked, in rank order: what the engine's rows are built from. */
 export async function goKeysForRows() {
   const out = [];
+  const picked = activeGoAccountId();
   for (const meta of listMeta().sort((a, b) => (Number(a.rank) || 100) - (Number(b.rank) || 100))) {
     try {
       const key = await unprotectTextAsync(readFileSync(join(accountDir(ROOT, meta.id), "key.bin"), "utf8"));
-      out.push({ id: meta.id, label: meta.label, rank: Number(meta.rank) || 100, enabled: meta.enabled !== false, signedOut: meta.signedOut === true, key });
+      out.push({ id: meta.id, picked: meta.id === picked, label: meta.label, rank: Number(meta.rank) || 100, enabled: meta.enabled !== false, signedOut: meta.signedOut === true, key });
     } catch { /* a key this machine cannot unlock is not a row */ }
   }
   return out;

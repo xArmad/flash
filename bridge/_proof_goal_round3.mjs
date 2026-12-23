@@ -258,7 +258,6 @@ await check("T1 every mutator refuses to resurrect a cleared goal", async () => 
     pauseGoal: (c) => g.pauseGoal(c, "late pause"),
     linkBoundGoal: (c) => g.linkBoundGoal(c, "C:\\Users\\armad\\Documents\\reversecursor"),
     revertGoal: (c) => g.revertGoal(c),
-    rememberCheck: (c) => g.rememberCheck(c, { met: false, reason: "late check" }),
   };
   const bad = [];
   for (const [name, call] of Object.entries(mutators)) {

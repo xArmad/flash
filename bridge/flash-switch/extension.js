@@ -363,7 +363,7 @@ function statusText() {
   if (!isOn()) return "$(zap) Flash off";
   // §89: the pill itself says when Flash is on but not serving (it used to
   // keep showing usage numbers; only the tooltip knew)
-  if (engineState === "error" || engineState === "manual") return "$(warning) Flash not running";
+  if (engineState === "error") return "$(warning) Flash not running";
   if (engineState === "busy") return "$(zap) Flash starting";
   const pair = activePair(usageCache);
   // §86: the API key's pill reads "$0.37 today" (what this key cost so far today)
@@ -399,8 +399,6 @@ function paint(item) {
     item.tooltip = buildTooltip();
   } else if (engineState === "busy") {
     item.tooltip = "Flash is starting. Another engine operation holds the lock.";
-  } else if (engineState === "manual") {
-    item.tooltip = "Flash needs manual recovery. Open Flash controls.";
   } else if (engineState === "error") {
     item.tooltip = "Flash did not become ready. Open Flash controls.";
   } else {
@@ -443,12 +441,11 @@ function queueEngine(task) {
 function startFailureReason(status, output) {
   const lines = String(output || "").split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("{") && !l.startsWith("*"));
   const said = lines.length ? lines[lines.length - 1] : "";
-  if (status?.deadHold) return "Flash stopped itself after repeated crashes. Press Start again to clear that and retry.";
   if (/foreign process/i.test(said)) return `Another program is using Flash's ports (${said.replace(/^.*foreign process:\s*/i, "")}). Close it, then press Start again.`;
   const missing = [];
   if (status && !status.supervisor) missing.push("the supervisor is not running");
   if (status && status.slot === false) missing.push("the provider host (port 8766) is not answering");
-  if (status && status.proxyPort === false) missing.push("the Cursor proxy (port 54370) is not answering");
+  if (status && status.proxyPort === false) missing.push("the Cursor proxy is not answering");
   if (status && status.servicePort === false) missing.push("the proxy's service port is not answering");
   if (status?.busy) return "Another start or stop is still running. This page updates when it finishes.";
   if (missing.length) return `It did not come up: ${missing.join("; ")}.`;
@@ -600,9 +597,11 @@ function portOpen(port) {
 
 // Opening a window used to start PowerShell even when the engine was already
 // up. The pill is already painted. PowerShell only runs when a port is down
-// or the slot is no longer serving DeepSeek.
+// or the slot is no longer serving DeepSeek. The proxy port is the one Cursor
+// is set to use: the engine does not always get the same one.
 async function slotHealthy() {
-  if (!(await portOpen(8766)) || !(await portOpen(54370))) return false;
+  const proxy = /^http:\/\/127\.0\.0\.1:(\d+)/.exec(String(vscode.workspace.getConfiguration("http").get("proxy") || ""));
+  if (!proxy || !(await portOpen(8766)) || !(await portOpen(Number(proxy[1])))) return false;
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 400);
   try {
@@ -926,7 +925,7 @@ function activate(context) {
     // running" or "starting" verdict left by an earlier start script ends
     // here, by itself (the supervisor heals the engine without this window
     // knowing); every successful /control read comes through this function.
-    if (engineState === "busy" || engineState === "error" || engineState === "manual") {
+    if (engineState === "busy" || engineState === "error") {
       engineState = "ready";
       engineReason = "";
     }
@@ -967,14 +966,8 @@ function activate(context) {
       const outcome = await ensureWithRetry();
       engineState = outcome.outcome === "ready" ? "ready" : outcome.outcome;
       // §89: the page's status card carries the reason and a Start again button
-      engineReason = outcome.outcome === "manual"
-        ? "Flash stopped itself after repeated crashes. Press Start again to clear that and retry."
-        : outcome.outcome === "error" ? startFailureReason(outcome.result, "") : "";
-      if (outcome.outcome === "manual") {
-        vscode.window.showWarningMessage("Flash needs manual recovery. Run flash.ps1 on from a plain PowerShell window.");
-      } else if (outcome.outcome === "error") {
-        void autoDiagnose();
-      }
+      engineReason = outcome.outcome === "error" ? startFailureReason(outcome.result, "") : "";
+      if (outcome.outcome === "error") void autoDiagnose();
       paint(item);
       return outcome.code;
     });
@@ -1050,7 +1043,7 @@ function activate(context) {
     // Flash is off (the message is user-facing, not an error).
     // §89: while the engine is known to be down or starting, the list is the
     // last one seen but the status card must say so: no silent stale paint.
-    const engineDown = engineState === "error" || engineState === "manual" || engineState === "busy";
+    const engineDown = engineState === "error" || engineState === "busy";
     if (isOn() && error && !control && lastGoodControl && !engineDown) {
       draw(lastGoodControl, "");
       lastRefreshStale = true;

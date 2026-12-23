@@ -1,4 +1,4 @@
-﻿//! Cursor 3.30.8 local-loop inference bridge.
+//! Cursor 3.30.8 local-loop inference bridge.
 //!
 //! Unlike the legacy `AgentService/Run` transport, Cursor 3.30.8 opens
 //! `InferenceService/RunInferenceSSE`, sends `RunInferenceRunRequest` and
@@ -36,7 +36,7 @@ use crate::{
     },
     model::{
         configured_task_models, estimate_context_tokens, estimate_context_tokens_at,
-        estimate_projected_messages_tokens, estimate_projected_messages_tokens_at,
+        estimate_projected_messages_tokens_at,
         ContentPart, ModelInvocation, ModelRequest, ModelSpec, ModelType, ProjectedContent,
         ProjectedMessage, PromptSpec, Role, TaskModel, ToolCallContent, ToolDefinition,
         ToolResultContent, Usage,
@@ -45,7 +45,9 @@ use crate::{
     run::model_cycle::is_rejected_request,
     store::Store,
     Error, Result,
-};const READY_TIMEOUT: Duration = Duration::from_secs(60);
+};
+
+const READY_TIMEOUT: Duration = Duration::from_secs(60);
 /// A configured model normally declares its window. This fallback keeps a
 /// RunInference call bounded when Cursor selects a model the bridge cannot
 /// resolve to a configuration row.
@@ -56,11 +58,6 @@ const DEFAULT_OUTPUT_TOKEN_RESERVE: u64 = 16_384;
 /// The provider tokenizer and this estimate drift apart; compaction reserves
 /// the same 10% so trimming does not land one call over the real limit.
 const CONTEXT_RESERVE_DIVISOR: u64 = 10;
-/// How many hand-overs one invocation may make. A chain is three routes deep
-/// (OpenCode account 1 → account 2 → the direct route); this cap is belt and
-/// braces on top of the used-row check, because a cycle would otherwise spend
-/// the whole turn on refusals.
-const FALLBACK_HOP_LIMIT: u32 = 3;
 /// How long a RunInference session may cook with no Cursor stream, append,
 /// heartbeat or `FinishRun`. Cursor sends a client heartbeat only while its
 /// stream is open (the harness keeps one every few seconds), and a busy turn
@@ -74,6 +71,10 @@ const FALLBACK_HOP_LIMIT: u32 = 3;
 /// shows between a tool result and its next invocation (measured p99 20 s,
 /// max 23095 s only for turns whose client was already gone).
 const CLIENT_LEASE: Duration = Duration::from_secs(120);
+/// A session no stream has read for this long is dropped. Cursor can vanish
+/// without a `FinishRun` (266 times in two weeks of logs), and nothing else
+/// would ever remove that session and its frame buffer.
+const ABANDONED_AFTER: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Clone)]
 pub struct InferenceRegistry {
@@ -125,7 +126,11 @@ struct Session {
     ready: Notify,
     events: broadcast::Sender<SessionEvent>,
     invoke_gate: Mutex<()>,
-    cancellation: Mutex<Option<CancellationToken>>,
+    /// One token per invocation, stored before its task starts, so a Stop
+    /// reaches the call it names even when it arrives first.
+    cancellation: Mutex<HashMap<String, CancellationToken>>,
+    /// Open response streams. After a reconnect the old one may close last.
+    readers: Arc<std::sync::atomic::AtomicUsize>,
     /// Cursor can abort the local RunInference response without sending a
     /// `CancelInvocation` append. Dropping this response is then the only
     /// signal; the stream guard cancels this token so `invoke` stops the
@@ -335,13 +340,7 @@ impl Provider for PreEventRetryProvider {
         let health = self.health.clone();
         let meters = self.meters.clone();
         let network = self.network.clone();
-        // One client for the free meters: they are the only outbound calls a
-        // turn makes that are not a model call, and a shared pool keeps them
-        // from costing a connection setup on a refusal.
-        let meter_client = reqwest::Client::builder()
-            .timeout(crate::provider::meter_timeout())
-            .build()
-            .ok();
+        let meter_client = meter_client();
         // The engine-swap gate reads this counter: a provider call in flight
         // is a turn a binary swap would cut. The guard decrements on drop, so
         // a cancelled, errored or finished stream all release it.
@@ -456,7 +455,8 @@ fn route_attempt_stream(
         match active.poll_next_unpin(context) {
             std::task::Poll::Pending => return std::task::Poll::Pending,
             std::task::Poll::Ready(Some(Ok(event))) => {
-                emitted = true;
+                // `Start` only says the request was accepted.
+                emitted |= !matches!(event, ModelEvent::Start { .. });
                 return std::task::Poll::Ready(Some(Ok(event)));
             }
             std::task::Poll::Ready(Some(Err(error))) => {
@@ -737,12 +737,10 @@ enum HoldEnd {
 /// here sends a frame: Cursor's two-strike resume guard only spends a strike
 /// on a non-heartbeat frame (the `CLIENT_LEASE`/`emitted` path in this file).
 async fn when_no_row_can_serve(
-    store: &Store,
     health: &crate::provider::RouteHealth,
     chain: &[String],
     cursor: usize,
     route_id: &str,
-    attempts: &[String],
     cancellation: &CancellationToken,
     base_call_id: &str,
     labels: &std::collections::BTreeMap<String, String>,
@@ -776,7 +774,8 @@ async fn when_no_row_can_serve(
             chain,
             cursor: reset_from,
             cooldowns: &|route, now| health.availability(route, now),
-            attempts,
+            // Every row counts as tried: this function never calls one.
+            attempts: chain,
             now_ms,
             emitted: false,
             cancellation: cancellation.is_cancelled(),
@@ -800,7 +799,6 @@ async fn when_no_row_can_serve(
             );
             match hold_until_row_available(
                 health,
-                &store,
                 chain,
                 budget,
                 timing,
@@ -821,9 +819,6 @@ async fn when_no_row_can_serve(
                         call_id = %base_call_id,
                         "the exhaustion hold reached its cap; ending with the named reset"
                     );
-                    // The persisted table is the source of truth across
-                    // processes; adopt it before naming the reset.
-                    restore_route_cooldowns(&store, health).await;
                     Survive::Terminal(exhaustion_message(
                         chain,
                         health,
@@ -848,13 +843,10 @@ async fn when_no_row_can_serve(
 /// at the end of the chain once the walk found no row, and a deadline keyed to
 /// it would see no row at all and end the hold at once. The budget is measured
 /// on tokio's monotonic clock, never on wall time, so a system clock change
-/// cannot extend a hold. The cooldown question is asked each tick: the
-/// in-memory table first, then the persisted one, which is the source of truth
-/// across processes and is restored into memory before the walk resumes. A row
-/// that comes back early is used at once; a cooling row is never called.
+/// cannot extend a hold. A row that comes back early is used at once; a cooling
+/// row is never called.
 async fn hold_until_row_available(
     health: &crate::provider::RouteHealth,
-    store: &Store,
     chain: &[String],
     budget: Duration,
     timing: HoldTiming,
@@ -893,10 +885,6 @@ async fn hold_until_row_available(
             _ = cancellation.cancelled() => return HoldEnd::Cancelled,
             _ = tokio::time::sleep(tick.max(Duration::from_millis(1))) => {}
         }
-        // The persisted table is how a cooldown survives a process and how a
-        // meter poller writes the exact reset it just read; the in-memory
-        // table only sees what this turn refused. Re-read it once per recheck.
-        restore_route_cooldowns(store, health).await;
     }
 }
 
@@ -973,6 +961,10 @@ fn policy_only_stream(
             // retry after one stays on the row serving the turn instead of
             // returning to the row that already refused.
             let mut current = invocation;
+            // Which rows an earlier process saw refused, so a restart does not
+            // spend a 402 on the dry account again (2026-11-18: 13,149 of
+            // them). Before the meters: a fresh reading beats a saved one.
+            restore_route_cooldowns(&store, &health).await;
             // The free meter is applied before any ordering decision: a row it
             // calls exhausted is skipped without a provider call, which is the
             // owner's 12:07 point ("if you already know ... why would you keep
@@ -982,7 +974,7 @@ fn policy_only_stream(
             // finds them all cooling can say which and until when instead of
             // calling them. A row with no configured fallback ends the chain.
             let pinned = meters.pinned(&current.conversation_id);
-            let mut chain = resolve_chain(
+            let chain = resolve_chain(
                 &store,
                 &current,
                 pinned.as_deref(),
@@ -990,11 +982,6 @@ fn policy_only_stream(
                 crate::provider::unix_now_ms(),
             )
             .await?;
-            // Which rows were refused for their own reason in an earlier turn,
-            // including in an earlier process. Without this, every restart
-            // addressed the exhausted account first and spent a 402 on it
-            // (the owner, 2026-11-18: 13,149 refusals on the dry row).
-            restore_route_cooldowns(&store, &health).await;
             // Every owner-visible string names a row by its configured display
             // label, never its hash (D4). Read once per chain; the table also
             // keeps them so `GET /__byok-api__/api/route-health` can show a
@@ -1019,9 +1006,10 @@ fn policy_only_stream(
             // either cooling or already tried this turn, so a refused row is
             // never asked twice.
             let mut cursor = 0usize;
-            let mut used = vec![requested.clone()];
+            let mut used = vec![chain[0].clone()];
             let mut switches = 0u32;
             let mut rate_retries = 0u32;
+            let mut walks = 0u32;
             let mut emitted = false;
             'walk: loop {
             if !spend_route(&health, &chain, &mut current, &mut cursor, &base_call_id) {
@@ -1032,12 +1020,10 @@ fn policy_only_stream(
                 // model (capped), or ends with one named, labelled reason. It
                 // never switches to another model (owner, 2026-12-16).
                 match when_no_row_can_serve(
-                    &store,
                     &health,
                     &chain,
                     cursor,
                     &requested,
-                    &used,
                     &cancellation,
                     &base_call_id,
                     &labels,
@@ -1074,6 +1060,8 @@ fn policy_only_stream(
                 };
                 let Some(event) = next else { return; };
                 match event {
+                    // Accepted, but nothing shown: another row can still answer.
+                    Ok(event @ ModelEvent::Start { .. }) => yield event,
                     Ok(event) => {
                         if !emitted {
                             // The first event proves the route serves this
@@ -1194,7 +1182,6 @@ fn policy_only_stream(
                         // steer this turn to Direct ahead of an untried Go
                         // account. A refused row is never revisited.
                         if decision.outcome == crate::provider::DecisionOutcome::RetrySameGroup
-                            && switches < FALLBACK_HOP_LIMIT
                         {
                             // From the cursor: the row just refused sits
                             // before it, and every cooling row the walk passes
@@ -1273,12 +1260,10 @@ fn policy_only_stream(
                         // cause is never replaced by a cooling list again.
                         crate::provider::log_terminal("all_routes_cooling", &base_call_id, &error);
                         match when_no_row_can_serve(
-                            &store,
                             &health,
                             &chain,
                             cursor,
                             &requested,
-                            &used,
                             &cancellation,
                             &base_call_id,
                             &labels,
@@ -1288,6 +1273,8 @@ fn policy_only_stream(
                         {
                             Survive::Live => {
                                 cursor = 0;
+                                walks += 1;
+                                current.call_id = format!("{base_call_id}:walk-{walks}");
                                 drop(stream);
                                 continue 'walk;
                             }
@@ -1336,7 +1323,7 @@ fn policy_only_stream(
 /// Go 2's next hop came from the host entry `opencode.ai` → Direct, and
 /// `sort_order` put Direct (99) ahead of Go 2 (100).
 ///
-///  1. the row this turn started on (the chat's own pick);
+///  1. the account picked in the panel, else the row this turn started on;
 ///  2. every other Go row serving the same model (`same_model`, base_url on
 ///     opencode.ai), by sort_order then hash — so a newly added Go account
 ///     joins with no settings change;
@@ -1369,9 +1356,22 @@ async fn resolve_chain(
         // the only thing that can answer.
         return Ok(vec![primary]);
     };
+    // The picker lists one row per model, so a chat cannot name an account. The
+    // one picked in the panel answers, whichever row the chat names.
+    let routing = store.go_routing().await.unwrap_or_default();
+    let on_go = is_go_row(primary_row);
+    let first = rows
+        .iter()
+        .filter(|row| on_go && routing.picked.contains(&row.model_hash))
+        .find(|row| same_go_family(primary_row, row) && !is_retired_row(row))
+        .map_or(&primary, |row| &row.model_hash)
+        .clone();
+    if on_go && routing.mode == "off" {
+        return Ok(vec![first]);
+    }
     let go_rows: Vec<&crate::model::ModelConfig> = rows
         .iter()
-        .filter(|row| row.model_hash != primary && same_go_family(primary_row, row))
+        .filter(|row| row.model_hash != first && same_go_family(primary_row, row))
         .filter(|row| !is_retired_row(row))
         .collect();
     // DeepSeek Direct is a fallback for a DeepSeek model only. A Claude row
@@ -1402,18 +1402,17 @@ async fn resolve_chain(
         })
         .map(str::to_owned);
 
-    let mut chain = vec![primary.clone()];
-    // Which Go row leads after the chat's own pick: the pinned account while
-    // it is live (its cache holds this conversation), otherwise the live row
-    // with the most headroom so a new chat's cache lands where there is room.
-    let lead_go = pinned_live
-        .clone()
-        .or_else(|| most_headroom(&go_rows, meters, now_ms).map(|row| row.model_hash.clone()));
-    if let Some(lead) = &lead_go {
-        if *lead != primary {
-            chain.push(lead.clone());
+    let mut chain = vec![first];
+    // Which Go row follows: the pinned account while it is live (its cache
+    // holds this conversation), then the panel's order, or in any other mode
+    // the row with the most headroom.
+    let lead_go = pinned_live.or_else(|| {
+        if routing.mode == "order" {
+            return None;
         }
-    }
+        most_headroom(&go_rows, meters, now_ms).map(|row| row.model_hash.clone())
+    });
+    chain.extend(lead_go);
     for row in ordered(&go_rows) {
         if !chain.contains(&row.model_hash) {
             chain.push(row.model_hash.clone());
@@ -1588,6 +1587,19 @@ async fn restore_route_cooldowns(store: &Store, health: &crate::provider::RouteH
         }
         Err(error) => tracing::warn!(%error, "could not read the route cooldown table"),
     }
+}
+
+/// The client for the free usage meters, the only outbound calls here that are
+/// not model calls. None in unit tests: their rows name real providers, and one
+/// test run tried 41 usage requests with made-up keys.
+fn meter_client() -> Option<reqwest::Client> {
+    if cfg!(test) {
+        return None;
+    }
+    reqwest::Client::builder()
+        .timeout(crate::provider::meter_timeout())
+        .build()
+        .ok()
 }
 
 /// Reads one row's free meter right now and feeds the result in. Called when a
@@ -1774,64 +1786,6 @@ fn spend_route(
     false
 }
 
-/// Resolves the row that serves this request when the current one cannot
-/// serve it at all. `None` for a row with no fallback configured and for a
-/// mapping that points back at the row that just failed (a fallback must never
-/// be able to loop).
-async fn fallback_for(store: &Store, invocation: &ModelInvocation) -> Result<Option<String>> {
-    let primary = invocation.request.model.model_id.as_str();
-    let Some(fallback) = configured_fallback(store, primary).await? else {
-        return Ok(None);
-    };
-    if fallback == primary {
-        return Ok(None);
-    }
-    if store.model(&fallback).await?.is_none() {
-        tracing::warn!(
-            model = %primary,
-            fallback = %fallback,
-            "configured fallback model row no longer exists; not falling back"
-        );
-        return Ok(None);
-    }
-    Ok(Some(fallback))
-}
-
-/// The configured fallback for a row: its own hash first, then its request
-/// host. The host entry keeps the mapping alive when the row is renamed,
-/// because a model row's hash covers its display name.
-async fn configured_fallback(store: &Store, primary: &str) -> Result<Option<String>> {
-    let mut fallbacks = store.model_fallbacks().await?;
-    if let Some(fallback) = fallbacks.remove(primary) {
-        return Ok(Some(fallback.trim().to_owned()).filter(|fallback| !fallback.is_empty()));
-    }
-    let Some(row) = store.model(primary).await? else {
-        return Ok(None);
-    };
-    let Some(host) = row
-        .request_url()
-        .ok()
-        .and_then(|url| reqwest::Url::parse(&url).ok())
-        .and_then(|url| url.host_str().map(str::to_owned))
-    else {
-        return Ok(None);
-    };
-    Ok(fallbacks
-        .remove(&host)
-        .map(|fallback| fallback.trim().to_owned())
-        .filter(|fallback| !fallback.is_empty()))
-}
-
-/// Provider refusals that name an exhausted balance or an enforced quota. They
-/// repeat identically, so they are the one failure another route fixes. A
-/// plain 429 is included: the turn still completes on the fallback, and the
-/// next turn asks the primary again, so a short rate limit costs one refusal.
-use crate::provider::failure;
-
-fn is_quota_refusal(error: &Error) -> bool {
-    failure::is_quota_refusal(error)
-}
-
 /// The call id of a hand-over. The first hop keeps the bare `:fallback`
 /// suffix so its recorded calls stay recognisable; later hops number
 /// themselves, because `llm_calls.call_id` is a primary key and every attempt
@@ -1844,30 +1798,12 @@ fn fallback_call_id(base_call_id: &str, hop: u32) -> String {
     }
 }
 
-/// Whether another route could serve this refusal.
-///
-/// An exhausted balance always can, from any row, and so can a gateway whose
-/// own upstream failed: the body is fine, the route is not. A row that was
-/// itself a hand-over is the owner's last resort, so a hard 4xx there (a
-/// privacy region that blocks the model, a key the account revoked) hops at
-/// once instead of stranding the turn one route short of an answer; the
-/// request is not what failed. A transport failure is never a hand-over: it
-/// is the network, which is offline for every route, and the caller's
-/// transport branch has already held the invocation open for it.
-fn should_hand_over(error: &Error, on_fallback: bool) -> bool {
-    failure::should_hand_over(error, on_fallback)
-}
-
 /// Where a reachability probe should knock for this row: the provider host and
 /// port the request would go to. `None` when the row is gone or its URL cannot
 /// be read, in which case the request itself is the probe.
 async fn provider_target(store: &Store, route: &str) -> Option<String> {
     store.model(route).await.ok().flatten().and_then(|row| row.request_url().ok())
 }
-
-/// The provider's reachability check for this row: the URL the request would go
-/// to. `None` when the row is gone or its URL cannot be read, in which case the
-/// request itself is the probe.
 
 impl InferenceRegistry {
     pub fn new(
@@ -1908,13 +1844,7 @@ impl InferenceRegistry {
         let health = self.inner.route_health.clone();
         let meters = self.inner.meters.clone();
         tokio::spawn(async move {
-            let Ok(client) = reqwest::Client::builder()
-                .timeout(crate::provider::meter_timeout())
-                .build()
-            else {
-                tracing::warn!("meter poller disabled: no HTTP client");
-                return;
-            };
+            let Some(client) = meter_client() else { return };
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
@@ -2004,7 +1934,7 @@ impl InferenceRegistry {
         let _cancel_on_drop = cancellation.clone().drop_guard();
         let hold = HoldTiming { cap: hold_cap.min(HoldTiming::PRODUCTION.cap), recheck: HoldTiming::PRODUCTION.recheck };
         let in_flight = InFlightGuard::new(self.inner.turns_in_flight.clone());
-        let meter_client = reqwest::Client::builder().timeout(crate::provider::meter_timeout()).build().ok();
+        let meter_client = meter_client();
         let mut stream = route_policy_stream(
             self.inner.raw_provider.clone(),
             self.inner.store.clone(),
@@ -2074,7 +2004,7 @@ impl InferenceRegistry {
         let Some(session) = session else {
             return false;
         };
-        if session.cancellation.lock().await.is_some() {
+        if !session.cancellation.lock().await.is_empty() {
             return false;
         }
         session.finish().await;
@@ -2086,6 +2016,7 @@ impl InferenceRegistry {
         if let Some(session) = sessions.get(request_id) {
             return session.clone();
         }
+        sessions.retain(|_, session| !session.abandoned());
         let (events, _) = broadcast::channel(1024);
         let session = Arc::new(Session {
             request_id: request_id.into(),
@@ -2102,7 +2033,8 @@ impl InferenceRegistry {
             ready: Notify::new(),
             events,
             invoke_gate: Mutex::new(()),
-            cancellation: Mutex::new(None),
+            cancellation: Mutex::new(HashMap::new()),
+            readers: Default::default(),
             client_gone: Mutex::new(CancellationToken::new()),
             client_seen_at_ms: Arc::new(std::sync::atomic::AtomicU64::new(
                 crate::provider::unix_now_ms(),
@@ -2161,9 +2093,13 @@ impl InferenceRegistry {
             }
             Some(inf::run_inference_client_message::Message::InvokeModel(invoke)) => {
                 let session = session.clone();
+                let cancellation = CancellationToken::new();
+                session.cancellation.lock().await.insert(invoke.invocation_id.clone(), cancellation.clone());
                 tokio::spawn(async move {
                     let invocation_id = invoke.invocation_id.clone();
-                    if let Err(error) = session.invoke(invoke).await {
+                    let result = session.invoke(invoke, cancellation).await;
+                    session.cancellation.lock().await.remove(&invocation_id);
+                    if let Err(error) = result {
                         tracing::warn!(
                             request_id = session.request_id,
                             error = %error,
@@ -2182,6 +2118,9 @@ impl InferenceRegistry {
             }
             Some(inf::run_inference_client_message::Message::FinishRun(finish)) => {
                 session.finish_run(&finish).await;
+                if session.heartbeat_stop.is_cancelled() && session.events.receiver_count() == 0 {
+                    self.remove(request_id, &session).await;
+                }
             }
             Some(inf::run_inference_client_message::Message::ClientHeartbeat(_)) => {}
             Some(inf::run_inference_client_message::Message::AgentEvent(event)) => {
@@ -2277,17 +2216,20 @@ impl Session {
 
     async fn finish(&self) {
         self.heartbeat_stop.cancel();
-        if let Some(cancellation) = self.cancellation.lock().await.take() {
+        for (_, cancellation) in self.cancellation.lock().await.drain() {
             cancellation.cancel();
         }
         let _ = self.events.send(SessionEvent::Close);
     }
 
-    async fn fresh_client_gone(&self) -> CancellationToken {
+    async fn fresh_client_gone(&self) -> ClientGoneGuard {
         self.client_seen();
         let mut token = self.client_gone.lock().await;
-        *token = CancellationToken::new();
-        token.clone()
+        if token.is_cancelled() {
+            *token = CancellationToken::new();
+        }
+        self.readers.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        ClientGoneGuard { token: token.clone(), readers: self.readers.clone() }
     }
 
     /// Records that a Cursor stream (or an append from one) is alive.
@@ -2307,9 +2249,13 @@ impl Session {
         (idle > CLIENT_LEASE.as_millis() as u64).then(|| Duration::from_millis(idle))
     }
 
-    fn start_heartbeat(self: &Arc<Self>) {
+    fn abandoned(&self) -> bool {
+        self.events.receiver_count() == 0
+            && self.client_absent_for().is_some_and(|absent| absent > ABANDONED_AFTER)
+    }
+
+    fn start_heartbeat(self: &Arc<Self>, stop: CancellationToken) {
         let session = self.clone();
-        let stop = self.heartbeat_stop.clone();
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -2330,8 +2276,13 @@ impl Session {
         });
     }
 
+    fn send_finished_tool_call(&self, invocation_id: &str, index: usize, call: &ToolCallState) {
+        let args = if call.args.is_empty() { "{}" } else { &call.args };
+        self.send_tool_call_part(invocation_id, index, &call.call_id, &call.name, args, true);
+    }
+
     async fn cancel(&self, invocation_id: &str) {
-        if let Some(cancellation) = self.cancellation.lock().await.take() {
+        if let Some(cancellation) = self.cancellation.lock().await.get(invocation_id) {
             cancellation.cancel();
         }
         tracing::info!(
@@ -2341,7 +2292,7 @@ impl Session {
         );
     }
 
-    async fn invoke(&self, invoke: inf::RunInferenceInvokeModel) -> Result<()> {
+    async fn invoke(&self, invoke: inf::RunInferenceInvokeModel, cancellation: CancellationToken) -> Result<()> {
         self.beacon.set_invoke();
         let _gate = self.invoke_gate.lock().await;
         let client_gone = self.client_gone.lock().await.clone();
@@ -2393,9 +2344,7 @@ impl Session {
             .or_else(|| request.conversation_id.clone())
             .unwrap_or_else(|| self.request_id.clone());
         let measured_conversation = conversation_id.clone();
-        // The row's own model id decides the token density of the history trim:
-        // Gemini ids are measured at two chars per token (Google refused a
-        // history the four-char estimate called 883,616 tokens, 2026-11-30).
+        // The row's own model id decides the token density of the history trim.
         let row_model_id = self
             .store
             .model(&hash)
@@ -2403,14 +2352,9 @@ impl Session {
             .ok()
             .flatten()
             .map(|config| config.model_id);
-        // Every non-Claude row (Gemini, DeepSeek, OpenCode) is measured at
-        // two chars per token. Measured 2026-11-22 and again 2026-12-03: these
-        // chats run about 2.04 chars per token, so the four-char estimate called
-        // 516k tokens a history that was really ~1.0M, and DeepSeek refused it
-        // ("model limit 1048576 tokens, requested 1262498", 21 failing turns).
-        // Anthropic rows keep four: their API takes the prompt and the output
-        // separately, and a denser estimate there would trim ~2x more history
-        // than needed on every turn.
+        // Non-Claude rows are measured at DENSE_CHARS_PER_TOKEN. Anthropic rows
+        // keep four: their API takes the prompt and the output separately, and a
+        // denser estimate there would trim more history than needed.
         let base_chars_per_token = match row_model_id.as_deref() {
             Some(id) if id.starts_with("claude-") => 4,
             Some(_) => crate::model::DENSE_CHARS_PER_TOKEN,
@@ -2477,7 +2421,7 @@ impl Session {
             image_bytes = history_image_bytes(&model.request.history),
             "Cursor RunInference invocation started"
         );
-        if client_gone.is_cancelled() {
+        if client_gone.is_cancelled() || cancellation.is_cancelled() {
             tracing::info!(
                 request_id = self.request_id,
                 invocation_id,
@@ -2502,8 +2446,6 @@ impl Session {
             );
             return Ok(());
         }
-        let cancellation = CancellationToken::new();
-        *self.cancellation.lock().await = Some(cancellation.clone());
         self.send_response(
             &invocation_id,
             inf::inference_stream_response::Response::InvocationId(
@@ -2519,6 +2461,7 @@ impl Session {
         self.beacon.set_provider();
         let mut stream = self.provider.stream(model, cancellation.clone());
         let mut tool_calls = HashMap::<usize, ToolCallState>::new();
+        let mut unparsed = Vec::new();
         let mut provider_error = None;
         // Anything the model actually streamed. Cursor counts these frames as
         // progress for its resume guard, so a turn with none must not claim any.
@@ -2526,6 +2469,7 @@ impl Session {
         let mut text_chars: usize = 0;
         let mut thinking_chars: usize = 0;
         let mut full_text = String::new();
+        let mut replay_state = None;
         loop {
             let event = tokio::select! {
                 _ = client_gone.cancelled() => {
@@ -2602,15 +2546,14 @@ impl Session {
                     );
                 }
                 Ok(ModelEvent::ToolCallEnd { index }) => {
-                    if let Some(state) = tool_calls.get(&index) {
-                        self.send_tool_call_part(
-                            &invocation_id,
-                            index,
-                            &state.call_id,
-                            &state.name,
-                            if state.args.is_empty() { "{}" } else { &state.args },
-                            true,
-                        );
+                    // Cut arguments and malformed ones look the same here; how
+                    // the reply ends tells them apart.
+                    match tool_calls.get(&index) {
+                        Some(state) if state.args_parse() => {
+                            self.send_finished_tool_call(&invocation_id, index, state);
+                        }
+                        Some(_) => unparsed.push(index),
+                        None => {}
                     }
                 }
                 Ok(ModelEvent::Usage(usage)) => {
@@ -2623,6 +2566,22 @@ impl Session {
                         }
                     }
                     self.send_usage(&invocation_id, usage);
+                }
+                Ok(ModelEvent::ProviderReplayState(state)) => replay_state = Some(state),
+                // Cursor answers this flag by telling the model to continue
+                // in smaller pieces (runWithMaxTokensRetry, Cursor 3.33).
+                Ok(ModelEvent::Done(crate::provider::FinishReason::Length)) => {
+                    let message = "the answer reached the model's output limit and is incomplete";
+                    self.send_response(
+                        &invocation_id,
+                        inf::inference_stream_response::Response::Error(inf::InferenceStreamError {
+                            message: message.into(),
+                            is_output_token_limit_error: true,
+                            ..Default::default()
+                        }),
+                    );
+                    provider_error = Some(Error::Provider(message.into()));
+                    break;
                 }
                 Ok(ModelEvent::Done(_)) => break,
                 Ok(_) => {}
@@ -2642,6 +2601,13 @@ impl Session {
                     provider_error = Some(error);
                     break;
                 }
+            }
+        }
+        // The reply was not cut, so the model really wrote these arguments:
+        // Cursor must get the call, and tells the model what is wrong with it.
+        if provider_error.is_none() {
+            for index in unparsed {
+                self.send_finished_tool_call(&invocation_id, index, &tool_calls[&index]);
             }
         }
         // The final text marker is the client's finish signal. Send it after all
@@ -2704,6 +2670,11 @@ impl Session {
                 .values()
                 .map(|call| (call.call_id.clone(), call.name.clone(), call.args.clone()))
                 .collect::<Vec<_>>();
+            let thinking = replay_state
+                .filter(|_| !summarization)
+                .zip(row_model_id.as_deref())
+                .map(|(state, model_id)| stored_thinking(&state, model_id))
+                .unwrap_or_default();
             self.send_response(
                 &invocation_id,
                 inf::inference_stream_response::Response::ResponseInfo(response_info_frame(
@@ -2711,6 +2682,7 @@ impl Session {
                     &hash,
                     &full_text,
                     &calls,
+                    thinking,
                 )),
             );
             self.send_server(inf::run_inference_server_message::Message::InvocationEnd(
@@ -2724,7 +2696,6 @@ impl Session {
         if terminal {
             close_terminal_session(&self.events, &self.heartbeat_stop);
         }
-        *self.cancellation.lock().await = None;
         Ok(())
     }
 
@@ -3048,16 +3019,20 @@ impl Drop for HeartbeatGuard {
     }
 }
 
-/// Couples the lifetime of one RunInference response to the session's
-/// cancellation token. Dropping the response (Cursor aborted the turn or the
-/// SSE connection died) cancels the in-flight provider call.
-struct ClientGoneGuard(CancellationToken);
+/// Couples the RunInference responses of a session to its cancellation token.
+/// When the last one is dropped (Cursor aborted the turn or the connection
+/// died), the in-flight provider call is cancelled.
+struct ClientGoneGuard {
+    token: CancellationToken,
+    readers: Arc<std::sync::atomic::AtomicUsize>,
+}
 
 impl Drop for ClientGoneGuard {
     fn drop(&mut self) {
-        if !self.0.is_cancelled() {
+        let last = self.readers.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1;
+        if last && !self.token.is_cancelled() {
             tracing::info!("Cursor RunInference client stream closed; cancelling the active provider call");
-            self.0.cancel();
+            self.token.cancel();
         }
     }
 }
@@ -3127,20 +3102,26 @@ struct ToolCallState {
     args: String,
 }
 
+impl ToolCallState {
+    fn args_parse(&self) -> bool {
+        self.args.is_empty() || serde_json::from_str::<serde_json::Value>(&self.args).is_ok()
+    }
+}
+
 pub async fn stream(registry: &InferenceRegistry, request_id: &str) -> Result<Response<Body>> {
     tracing::info!(request_id, "Cursor RunInference SSE subscribed");
     let session = registry.get_or_create(request_id).await;
     let client_gone = session.fresh_client_gone().await;
     let mut receiver = session.events.subscribe();
     let ready = session.wait_run_ready().await;
-    session.start_heartbeat();
+    let heartbeat_stop = session.heartbeat_stop.child_token();
+    session.start_heartbeat(heartbeat_stop.clone());
     let registry = registry.clone();
     let request_id = request_id.to_string();
     let session_for_stream = session.clone();
-    let heartbeat_stop = session.heartbeat_stop.clone();
     let body_stream = async_stream::stream! {
         let _heartbeat_guard = HeartbeatGuard(heartbeat_stop.clone());
-        let _client_gone_guard = ClientGoneGuard(client_gone);
+        let _client_gone_guard = client_gone;
         if let Some(ready) = ready {
             if let Ok(frame) = connect::encode_message(&ready) {
                 yield Ok::<Bytes, Infallible>(frame);
@@ -3186,14 +3167,14 @@ pub async fn poll(registry: &InferenceRegistry, request_id: &str) -> Result<Resp
     let client_gone = session.fresh_client_gone().await;
     let mut receiver = session.events.subscribe();
     let ready = session.wait_run_ready().await;
-    session.start_heartbeat();
+    let heartbeat_stop = session.heartbeat_stop.child_token();
+    session.start_heartbeat(heartbeat_stop.clone());
     let registry = registry.clone();
     let request_id = request_id.to_string();
     let session_for_stream = session.clone();
-    let heartbeat_stop = session.heartbeat_stop.clone();
     let body_stream = async_stream::stream! {
         let _heartbeat_guard = HeartbeatGuard(heartbeat_stop.clone());
-        let _client_gone_guard = ClientGoneGuard(client_gone);
+        let _client_gone_guard = client_gone;
         let mut seqno = 0_i64;
         let send = |message: Bytes, seqno: &mut i64, eof: bool| -> Option<Bytes> {
             *seqno += 1;
@@ -3434,11 +3415,8 @@ fn build_model_request(
     build_model_request_at(request, hash, requested, configured_window, is_subagent, None, 4)
 }
 
-/// The same request, with the provider's model id when it is known. Gemini ids
-/// switch the history trim to a dense token estimate: this project's chats
-/// measure about two chars per token, and a history that read 883,616 tokens at
-/// four chars was 1,049,815 real tokens, which Google refused ("input token
-/// count exceeds the maximum ... 1048576", 2026-11-30, 16 chats).
+/// The same request for a known provider model: its id selects the stored
+/// thinking to send back, and `chars_per_token` the density the trim assumes.
 fn build_model_request_at(
     request: &inf::InferenceStreamRequest,
     hash: &str,
@@ -3485,11 +3463,8 @@ fn build_model_request_at(
                             .unwrap_or_else(|| serde_json::json!({})),
                     })
                     .collect::<Vec<_>>();
-                let thinking = message
-                    .reasoning_parts
-                    .iter()
-                    .map(|part| part.text.as_str())
-                    .collect::<String>();
+                let (thinking, replay_state) =
+                    replayed_thinking(&message.reasoning_parts, provider_model_id);
                 let text = message_text(message);
                 if !text.is_empty() || !thinking.is_empty() || !calls.is_empty() {
                     history.push(ProjectedMessage {
@@ -3498,7 +3473,7 @@ fn build_model_request_at(
                         content: ProjectedContent::Assistant {
                             text,
                             thinking,
-                            replay_state: None,
+                            replay_state,
                             calls,
                         },
                     });
@@ -3611,6 +3586,11 @@ fn build_model_request_at(
         instructions,
         tools,
     };
+    let reminders = if is_summarization_request(request) {
+        Vec::new()
+    } else {
+        super::lookup_reminder::due_after(&history)
+    };
     if let Some(trimmed) = trim_history_to_context_at(
         &mut history,
         &prompt,
@@ -3628,6 +3608,7 @@ fn build_model_request_at(
             "Cursor RunInference history trimmed to fit the context window"
         );
     }
+    super::lookup_reminder::insert(&mut history, &reminders);
     if is_summarization_request(request) {
         let budget = context_budget(configured_window, model.context_window_tokens, model.max_output_tokens);
         if let Some((before, after)) = cap_summary_transcript(&mut history, budget) {
@@ -3739,15 +3720,6 @@ fn cap_summary_transcript(history: &mut [ProjectedMessage], budget: u64) -> Opti
     Some((total, after))
 }
 
-/// Keeps the newest suffix of a RunInference history that fits the provider
-/// window. Cursor's local loop sends the whole chat on every invocation; a
-/// conversation that accumulated failed retries can therefore reach millions
-/// of tokens and fail before the model sees the current turn.
-///
-/// Only whole messages are removed, and the retained suffix starts at a user
-/// turn. Cutting inside a tool round would leave a tool result without its
-/// assistant call, and starting with an assistant message can be read as a
-/// prefill; both are rejected by providers.
 /// How far this conversation's real size runs above the engine's estimate, in
 /// thousandths (1000 = the estimate is right). `measured` is the provider's
 /// count for this conversation's last request against the engine's own
@@ -3787,20 +3759,23 @@ fn refused_prompt_tokens(message: &str) -> Option<u64> {
     number_after("prompt is too long:").or_else(|| number_after("requested"))
 }
 
-fn trim_history_to_context(
-    history: &mut Vec<ProjectedMessage>,
-    prompt: &PromptSpec,
-    configured_window: Option<u64>,
-    requested_window: Option<u64>,
-    output_tokens: Option<u64>,
-) -> Option<TrimmedHistory> {
-    trim_history_to_context_at(history, prompt, configured_window, requested_window, output_tokens, 4)
-}
+/// Share of the budget one trim step removes, in tenths.
+const TRIM_CHUNK_TENTHS: u64 = 3;
 
-/// The same trim, measuring text at `chars_per_token`. Gemini rows pass
-/// [`crate::model::DENSE_CHARS_PER_TOKEN`]: this project's chats measure about
-/// two chars per token, and a history that read 883,616 tokens at four chars was
-/// 1,049,815 real tokens, which Google refused (2026-11-30, 16 chats).
+/// Share of the budget the pinned requests may take (a quarter).
+const PINNED_BUDGET_DIVISOR: u64 = 4;
+
+/// Drops the oldest part of a history that does not fit the model's window.
+/// Cursor's local loop sends the whole chat on every invocation, so a long chat
+/// reaches the window however short its newest turn is.
+///
+/// - The owner's requests stay (see [`pinned_requests`]). Chat b17d11be
+///   (2026-12-22) was one long turn: its only request was the oldest message, so
+///   the trim removed it and left the model tool results with no task.
+/// - The cut is a whole number of chunks from the start, so it stays put while
+///   the chat grows by about a chunk. A cut that moves on every call rewrites
+///   the provider's whole cached prefix (600k-875k tokens, 2026-11-21).
+/// - A tool result is never kept without its call.
 fn trim_history_to_context_at(
     history: &mut Vec<ProjectedMessage>,
     prompt: &PromptSpec,
@@ -3815,79 +3790,130 @@ fn trim_history_to_context_at(
         return None;
     }
 
-    // Cut on a stable boundary first. Cursor resends the whole history every
-    // turn, so a cut recomputed as "the most that fits" moves forward on every
-    // turn once a chat is over budget, and each move rewrites the provider's
-    // whole cached prefix (measured 2026-11-21: 600k-875k token cache writes,
-    // the largest share of a long chat's usage). Cutting at whole chunks counted
-    // from the start keeps the same first kept message for many turns, so the
-    // cache is rewritten about once per chunk of new history instead.
-    if let Some(start) = stable_chunk_start(history, prompt, budget, chars_per_token) {
-        let mut kept = history.split_off(start);
-        while kept.first().is_some_and(|message| message.role == Role::Tool) {
-            kept.remove(0);
-        }
-        *history = kept;
-        return Some(TrimmedHistory {
-            messages_before,
-            messages_after: history.len(),
-            estimated_tokens: estimate_context_tokens_at(prompt, history, chars_per_token),
-            budget,
-        });
+    let sizes = history
+        .iter()
+        .map(|message| {
+            estimate_projected_messages_tokens_at(std::slice::from_ref(message), chars_per_token)
+        })
+        .collect::<Vec<_>>();
+    // before[i] = tokens of messages [0, i)
+    let mut before = vec![0_u64];
+    for size in &sizes {
+        before.push(before[before.len() - 1].saturating_add(*size));
     }
+    let total = before[history.len()];
+    let prompt_tokens = estimate_context_tokens_at(prompt, &[], chars_per_token);
+    let fits = |cut: usize| {
+        let pinned = pinned_requests(history, &sizes, cut, budget)
+            .into_iter()
+            .map(|index| sizes[index])
+            .sum::<u64>();
+        prompt_tokens.saturating_add(pinned).saturating_add(total - before[cut]) <= budget
+    };
 
-    // Walk back from the newest message, adding whole messages while they
-    // fit. The prompt (instructions and tool schemas) is counted first. Start
-    // at a user message, not merely the first message under budget: an
-    // assistant-first history reads as a prefill, and a tool result cut away
-    // from its call is invalid.
-    let mut kept_tokens = estimate_context_tokens_at(prompt, &[], chars_per_token);
-    let mut fit_start = history.len();
-    let mut user_start = None;
-    for index in (0..history.len()).rev() {
-        let message =
-            estimate_projected_messages_tokens_at(std::slice::from_ref(&history[index]), chars_per_token);
-        if kept_tokens.saturating_add(message) > budget {
-            break;
-        }
-        kept_tokens = kept_tokens.saturating_add(message);
-        fit_start = index;
-        if history[index].role == Role::User {
-            user_start = Some(index);
-        }
-    }
-    // Prefer the earliest user boundary that fits. A chat whose retry loop
-    // appended only assistant messages may have no user boundary inside the
-    // fitting suffix; then take the first user after the fitting start, which
-    // is a subset that still fits. Only a malformed history with no user at
-    // all falls back to the raw fitting suffix.
-    let mut start = user_start.unwrap_or_else(|| {
-        history[fit_start..]
-            .iter()
-            .position(|message| message.role == Role::User)
-            .map(|offset| fit_start + offset)
-            .unwrap_or(fit_start)
+    let cuts = (1..history.len())
+        .filter(|index| history[*index].role != Role::Tool)
+        .collect::<Vec<_>>();
+    let chunk = (budget.saturating_mul(TRIM_CHUNK_TENTHS) / 10).max(1);
+    let mut chunks_before = 0;
+    let chunk_cuts = cuts
+        .iter()
+        .copied()
+        .filter(|cut| {
+            let chunks = before[*cut] / chunk;
+            let first_of_chunk = chunks > chunks_before;
+            chunks_before = chunks;
+            first_of_chunk
+        })
+        .collect::<Vec<_>>();
+    // When not even the newest round fits, send it anyway: the model must see
+    // the current step, and an empty history fails just as surely.
+    let cut = chunk_cuts
+        .into_iter()
+        .find(|cut| fits(*cut))
+        .or_else(|| cuts.iter().copied().find(|cut| fits(*cut)))
+        .or_else(|| cuts.last().copied())
+        .unwrap_or(0);
+
+    let pinned = pinned_requests(history, &sizes, cut, budget);
+    let mut index = 0;
+    history.retain(|_| {
+        let keep = index >= cut || pinned.contains(&index);
+        index += 1;
+        keep
     });
-    // The newest turn alone can exceed the budget. Keep it anyway rather than
-    // sending an empty history: the current turn is the part the model must
-    // see, and dropping it makes the call fail just as surely.
-    if start >= history.len() && !history.is_empty() {
-        start = history.len() - 1;
-    }
-    let mut kept = history.split_off(start);
-    // No user boundary means the history was already malformed; do not make
-    // it worse by leaving a leading tool result.
-    while kept.first().is_some_and(|message| message.role == Role::Tool) {
-        kept.remove(0);
-    }
-    *history = kept;
-
     Some(TrimmedHistory {
         messages_before,
         messages_after: history.len(),
         estimated_tokens: estimate_context_tokens_at(prompt, history, chars_per_token),
         budget,
     })
+}
+
+/// The user messages a trim keeps although they are older than its cut: the
+/// newest request before the cut, then the messages that opened the chat (the
+/// rules and the first request). A message that would push them past their share
+/// of the budget is dropped like any other.
+fn pinned_requests(
+    history: &[ProjectedMessage],
+    sizes: &[u64],
+    cut: usize,
+    budget: u64,
+) -> Vec<usize> {
+    let dropped = &history[..cut];
+    let opening = dropped
+        .iter()
+        .position(|message| message.role != Role::User)
+        .unwrap_or(cut);
+    let newest = dropped
+        .iter()
+        .rposition(|message| message.role == Role::User && !written_by_cursor(message));
+    let mut room = budget / PINNED_BUDGET_DIVISOR;
+    let mut pinned = Vec::new();
+    for index in newest.into_iter().chain(0..opening) {
+        if sizes[index] <= room && !pinned.contains(&index) {
+            room -= sizes[index];
+            pinned.push(index);
+        }
+    }
+    pinned
+}
+
+/// How Cursor's own follow-up to a finished background task begins. It sends
+/// these inside `<user_query>`, like a message the owner typed.
+const CURSOR_QUERIES: &[&str] = &[
+    "Briefly inform the user about the task result",
+    "Perform any necessary follow-up actions in response to the",
+];
+
+/// Whether Cursor, not the owner, wrote this user message: nothing is left of
+/// it without Cursor's reminders, notifications and canned queries.
+fn written_by_cursor(message: &ProjectedMessage) -> bool {
+    let ProjectedContent::Parts(parts) = &message.content else { return false };
+    let mut rest = String::new();
+    for part in parts {
+        match part {
+            ContentPart::Text { text } => rest.push_str(text),
+            _ => return false,
+        }
+    }
+    let mut found = false;
+    for tag in ["system_reminder", "system_notification", "user_query"] {
+        let (open, close) = (format!("<{tag}>"), format!("</{tag}>"));
+        let mut from = 0;
+        while let Some(start) = rest[from..].find(&open).map(|at| from + at) {
+            let body = start + open.len();
+            let Some(end) = rest[body..].find(&close).map(|at| body + at) else { break };
+            let query = rest[body..end].trim_start();
+            if tag == "user_query" && !CURSOR_QUERIES.iter().any(|canned| query.starts_with(canned)) {
+                return false;
+            }
+            rest.replace_range(start..end + close.len(), "");
+            found = true;
+            from = start;
+        }
+    }
+    found && rest.trim().is_empty()
 }
 
 /// Raw image bytes in a projected history (user parts and tool results).
@@ -3926,56 +3952,6 @@ fn usage_prompt_tokens(usage: &Usage) -> i32 {
         .or(usage.input_tokens)
         .unwrap_or_default()
         .min(i32::MAX as u64) as i32
-}
-
-/// Fraction of the budget one trim step removes, in tenths. Each step drops a
-/// whole chunk counted from the start of the history, so the first kept
-/// message stays the same until the chat grows by about this much again.
-const TRIM_CHUNK_TENTHS: u64 = 3;
-
-/// The start index of the kept suffix when the history is cut at a whole
-/// chunk boundary (counted from message 0), moved forward to a user turn.
-/// Returns the smallest such cut that fits the budget, or `None` when no
-/// chunk boundary fits (then the caller's newest-first walk decides).
-///
-/// Being a pure function of the message sizes, the same history always gives
-/// the same cut, and adding messages at the end leaves the cut where it was
-/// until the kept part outgrows the budget again.
-fn stable_chunk_start(
-    history: &[ProjectedMessage],
-    prompt: &PromptSpec,
-    budget: u64,
-    chars_per_token: u64,
-) -> Option<usize> {
-    let chunk = budget.saturating_mul(TRIM_CHUNK_TENTHS) / 10;
-    if chunk == 0 || history.is_empty() {
-        return None;
-    }
-    let prompt_tokens = estimate_context_tokens_at(prompt, &[], chars_per_token);
-    // prefix[i] = tokens of messages [0, i)
-    let mut prefix = Vec::with_capacity(history.len() + 1);
-    prefix.push(0u64);
-    for message in history {
-        let tokens = estimate_projected_messages_tokens_at(std::slice::from_ref(message), chars_per_token);
-        prefix.push(prefix.last().copied().unwrap_or(0).saturating_add(tokens));
-    }
-    let total = *prefix.last().unwrap_or(&0);
-    let mut step = 1u64;
-    while step.saturating_mul(chunk) <= total {
-        let target = step.saturating_mul(chunk);
-        let boundary = prefix.iter().position(|&tokens| tokens >= target)?;
-        let cut = (boundary..history.len()).find(|&index| history[index].role == Role::User)?;
-        if cut == 0 {
-            step += 1;
-            continue;
-        }
-        let kept = total.saturating_sub(prefix[cut]);
-        if prompt_tokens.saturating_add(kept) <= budget {
-            return Some(cut);
-        }
-        step += 1;
-    }
-    None
 }
 
 fn message_text(message: &inf::InferenceCoreMessage) -> String {
@@ -4132,6 +4108,82 @@ fn args_struct(args: &str) -> prost_types::Struct {
     }
 }
 
+/// The thinking Cursor stores with a reply and returns on every later request.
+/// It is named after its model, so only that model gets it back.
+fn stored_thinking(
+    state: &crate::model::ProviderReplayState,
+    model_id: &str,
+) -> Vec<inf::InferenceReasoningPart> {
+    let part = |text: &str, signature: Option<&str>| inf::InferenceReasoningPart {
+        text: text.to_owned(),
+        signature: signature.map(str::to_owned),
+        model_name: Some(model_id.to_owned()),
+        ..Default::default()
+    };
+    match state.provider_kind.as_str() {
+        "openai_chat" => state.value["reasoning_content"]
+            .as_str()
+            .map(|text| part(text, None))
+            .into_iter()
+            .collect(),
+        "anthropic" => state.value["blocks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|block| {
+                if let Some(data) = block["data"].as_str() {
+                    return Some(inf::InferenceReasoningPart {
+                        is_redacted: true,
+                        redacted_data: Some(data.to_owned()),
+                        ..part("", None)
+                    });
+                }
+                Some(part(block["thinking"].as_str()?, Some(block["signature"].as_str()?)))
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The reverse of [`stored_thinking`]: the text, and the state the model's own
+/// adapter sends back. Only Claude signs its thinking.
+fn replayed_thinking(
+    parts: &[inf::InferenceReasoningPart],
+    model_id: Option<&str>,
+) -> (String, Option<crate::model::ProviderReplayState>) {
+    let own = parts
+        .iter()
+        .filter(|part| part.model_name.is_some() && part.model_name.as_deref() == model_id)
+        .collect::<Vec<_>>();
+    let text = own.iter().map(|part| part.text.as_str()).collect::<String>();
+    let signed = own
+        .iter()
+        .filter_map(|part| {
+            if let Some(data) = part.redacted_data.as_deref() {
+                return Some(serde_json::json!({"type": "redacted_thinking", "data": data}));
+            }
+            let signature = part.signature.as_deref()?;
+            Some(serde_json::json!({
+                "type": "thinking",
+                "thinking": part.text,
+                "signature": signature,
+            }))
+        })
+        .collect::<Vec<_>>();
+    let (provider_kind, value) = if !signed.is_empty() {
+        ("anthropic", serde_json::json!({ "blocks": signed }))
+    } else if !text.is_empty() {
+        ("openai_chat", serde_json::json!({ "reasoning_content": text }))
+    } else {
+        return (text, None);
+    };
+    let state = crate::model::ProviderReplayState {
+        provider_kind: provider_kind.into(),
+        value,
+    };
+    (text, Some(state))
+}
+
 /// The finished assistant message for one invocation, as Cursor's own backend
 /// sends it in `response_info`. Cursor resolves `stream.response` from this
 /// frame only; its summarizer reads `response.messages`, so without it every
@@ -4143,6 +4195,7 @@ fn response_info_frame(
     model: &str,
     text: &str,
     tool_calls: &[(String, String, String)],
+    thinking: Vec<inf::InferenceReasoningPart>,
 ) -> inf::InferenceResponseInfo {
     inf::InferenceResponseInfo {
         id: invocation_id.to_owned(),
@@ -4161,6 +4214,7 @@ fn response_info_frame(
                     raw_tool_call_args: Some(args.clone()),
                 })
                 .collect(),
+            reasoning_parts: thinking,
         }],
         error_message: None,
     }
@@ -4341,10 +4395,12 @@ mod tests {
         );
         assert!(model.history.len() < 2_000, "old retry history must be dropped");
         assert_eq!(model.history.first().map(|message| &message.role), Some(&Role::User));
+        // The message that opened the chat stays; the retries after it go.
+        assert_eq!(model.history[0].message_id, "inference:1");
         assert!(!model
             .history
             .iter()
-            .any(|message| message.message_id == "inference:1"));
+            .any(|message| message.message_id == "inference:3"));
 
         let call = model
             .history
@@ -4373,6 +4429,16 @@ mod tests {
             ProjectedContent::Parts(parts)
                 if parts.iter().any(|part| matches!(part, ContentPart::Text { text } if text == "finish the task"))
         )));
+    }
+
+    fn trim_history_to_context(
+        history: &mut Vec<ProjectedMessage>,
+        prompt: &PromptSpec,
+        configured_window: Option<u64>,
+        requested_window: Option<u64>,
+        output_tokens: Option<u64>,
+    ) -> Option<TrimmedHistory> {
+        trim_history_to_context_at(history, prompt, configured_window, requested_window, output_tokens, 4)
     }
 
     #[test]
@@ -4592,11 +4658,10 @@ mod tests {
     /// Measured 2026-11-30: a Gemini chat's history read 883,616 tokens at the
     /// four-chars estimate and was 1,049,815 real tokens, so Google refused it
     /// ("input token count exceeds the maximum number of tokens allowed
-    /// (1048576)", 16 chats). The same history must be trimmed when measured at
-    /// two chars per token, the density this project's chats measure.
+    /// (1048576)", 16 chats). The same history must be trimmed at the density
+    /// non-Claude rows use.
     #[test]
-    fn a_gemini_history_is_trimmed_at_two_chars_per_token() {
-        // Code-like text: 4,000 chars per message, ~2,000 tokens at two chars.
+    fn a_gemini_history_is_trimmed_at_its_measured_density() {
         let message = |index: usize| ProjectedMessage {
             message_id: format!("g{index}"),
             role: if index % 2 == 0 { Role::User } else { Role::Assistant },
@@ -4605,20 +4670,20 @@ mod tests {
             }]),
         };
         let prompt = PromptSpec { instructions: String::new(), tools: Vec::new() };
-        let mut dense_history: Vec<ProjectedMessage> = (0..60).map(message).collect();
-        let dense_before = estimate_context_tokens_at(&prompt, &dense_history, 2);
+        let mut dense_history: Vec<ProjectedMessage> = (0..76).map(message).collect();
+        let dense_before = estimate_context_tokens_at(&prompt, &dense_history, crate::model::DENSE_CHARS_PER_TOKEN);
         let loose_before = estimate_context_tokens_at(&prompt, &dense_history, 4);
         assert!(loose_before <= 90_000, "fixture must fit the budget at four chars: {loose_before}");
-        assert!(dense_before > 90_000, "and not at two chars: {dense_before}");
+        assert!(dense_before > 90_000, "and not at the dense estimate: {dense_before}");
 
-        let trimmed = trim_history_to_context_at(&mut dense_history, &prompt, Some(100_000), None, Some(1), 2)
-            .expect("a history over budget at two chars must be trimmed");
+        let trimmed = trim_history_to_context_at(&mut dense_history, &prompt, Some(100_000), None, Some(1), crate::model::DENSE_CHARS_PER_TOKEN)
+            .expect("a history over budget at the dense estimate must be trimmed");
         assert!(trimmed.estimated_tokens <= trimmed.budget);
-        assert!(dense_history.len() < 60);
+        assert!(dense_history.len() < 76);
 
         // The same history measured at four chars still fits, so the four-char
         // path leaves it alone: the density is what changes the outcome.
-        let mut loose_history: Vec<ProjectedMessage> = (0..60).map(message).collect();
+        let mut loose_history: Vec<ProjectedMessage> = (0..76).map(message).collect();
         assert!(trim_history_to_context(&mut loose_history, &prompt, Some(100_000), None, Some(1)).is_none());
     }
 
@@ -4643,17 +4708,163 @@ mod tests {
             },
         };
         let prompt = PromptSpec { instructions: String::new(), tools: Vec::new() };
-        let first_kept = |count: usize| {
+        let trimmed_ids = |count: usize| {
             let mut history: Vec<ProjectedMessage> = (0..count).map(message).collect();
             trim_history_to_context(&mut history, &prompt, Some(100_000), None, Some(1))
                 .expect("history must be trimmed");
             assert!(estimate_context_tokens(&prompt, &history) <= 90_000);
             assert_eq!(history[0].role, Role::User);
-            history[0].message_id.clone()
+            history.into_iter().map(|message| message.message_id).collect::<Vec<_>>()
         };
-        let base = first_kept(60);
-        assert_eq!(first_kept(62), base, "two more turns must not move the cut");
-        assert_eq!(first_kept(64), base, "four more turns must not move the cut");
+        // 58 messages is where the cut has just moved.
+        let base = trimmed_ids(58);
+        assert!(trimmed_ids(60).starts_with(&base), "two more messages must not move the cut");
+        assert!(trimmed_ids(62).starts_with(&base), "four more messages must not move the cut");
+        // Whatever the starting point, it moves about once per chunk (4.5
+        // messages here), never on every message. Two pinned messages come first.
+        let cuts = (58..98).map(|count| trimmed_ids(count)[2].clone()).collect::<std::collections::HashSet<_>>();
+        assert!(cuts.len() <= 10, "{} cuts over 40 messages", cuts.len());
+    }
+
+    /// Chat b17d11be, 2026-12-22: one long agentic turn holds the owner's
+    /// request at the start and only tool rounds after it. With no later user
+    /// message to cut at, the trim dropped the request itself and moved its cut
+    /// on almost every call, so the provider's cache restarted from the system
+    /// prompt again and again.
+    #[test]
+    fn a_long_turn_keeps_the_request_and_a_steady_cut() {
+        let user = |id: &str, text: &str| ProjectedMessage {
+            message_id: id.into(),
+            role: Role::User,
+            content: ProjectedContent::Parts(vec![ContentPart::Text { text: text.into() }]),
+        };
+        let history = |rounds: usize| {
+            let mut history = vec![
+                user("context", "<user_info>Windows</user_info>"),
+                user("request", "build the per-chat judge"),
+            ];
+            for round in 0..rounds {
+                history.push(ProjectedMessage {
+                    message_id: format!("call-{round}"),
+                    role: Role::Assistant,
+                    content: ProjectedContent::Assistant {
+                        text: String::new(),
+                        thinking: String::new(),
+                        replay_state: None,
+                        calls: vec![ToolCallContent {
+                            index: 0,
+                            call_id: format!("id-{round}"),
+                            name: "Read".into(),
+                            arguments: serde_json::json!({"path": "/tmp/file"}),
+                        }],
+                    },
+                });
+                history.push(ProjectedMessage {
+                    message_id: format!("result-{round}"),
+                    role: Role::Tool,
+                    content: ProjectedContent::ToolResult(ToolResultContent {
+                        call_id: format!("id-{round}"),
+                        name: "Read".into(),
+                        content: "r".repeat(8_000),
+                        is_error: false,
+                        image: None,
+                        provider_parts: Vec::new(),
+                    }),
+                });
+            }
+            history
+        };
+        let prompt = PromptSpec { instructions: String::new(), tools: Vec::new() };
+        let trimmed_ids = |rounds: usize| {
+            let mut history = history(rounds);
+            trim_history_to_context(&mut history, &prompt, Some(100_000), None, Some(1))
+                .expect("history must be trimmed");
+            assert!(estimate_context_tokens(&prompt, &history) <= 90_000);
+            history.into_iter().map(|message| message.message_id).collect::<Vec<_>>()
+        };
+
+        let base = trimmed_ids(60);
+        assert_eq!(base[..2], ["context", "request"], "the owner's request is never trimmed");
+        assert_eq!(base.last().map(String::as_str), Some("result-59"), "the newest round is kept");
+        for pair in base[2..].chunks(2) {
+            assert_eq!(
+                pair[0].strip_prefix("call-"),
+                pair[1].strip_prefix("result-"),
+                "a result stays with its call"
+            );
+        }
+        for rounds in 61..=64 {
+            assert!(
+                trimmed_ids(rounds).starts_with(&base),
+                "{rounds} rounds: a few more rounds must not move the cut"
+            );
+        }
+    }
+
+    /// Chat 99e37990, 2026-12-23: a reply hit its output limit, Cursor added a
+    /// note about it as a user message, and the trim cut the chat to that note
+    /// (886 messages to 1). The model answered "I don't have a task to work on".
+    #[test]
+    fn a_note_from_cursor_is_never_taken_for_the_request() {
+        let user = |id: &str, text: &str| ProjectedMessage {
+            message_id: id.into(),
+            role: Role::User,
+            content: ProjectedContent::Parts(vec![ContentPart::Text { text: text.into() }]),
+        };
+        let work = |range: std::ops::Range<usize>| {
+            range.map(|index| ProjectedMessage {
+                message_id: format!("work-{index}"),
+                role: Role::Assistant,
+                content: ProjectedContent::Assistant {
+                    text: "w".repeat(8_000),
+                    thinking: String::new(),
+                    replay_state: None,
+                    calls: Vec::new(),
+                },
+            })
+        };
+        let note = "<system_reminder>Your response was cut off because it exceeded the output token limit. Please break your work into smaller pieces. Continue from where you left off.</system_reminder>";
+        let prompt = PromptSpec { instructions: String::new(), tools: Vec::new() };
+        let trimmed_ids = |mut history: Vec<ProjectedMessage>| {
+            trim_history_to_context(&mut history, &prompt, Some(100_000), None, Some(1))
+                .expect("history must be trimmed");
+            history.into_iter().map(|message| message.message_id).collect::<Vec<_>>()
+        };
+        let opening = || vec![user("first", "review Flash"), user("rules", "be brief")];
+
+        // The note is the newest message: the work before it stays.
+        let mut history = opening();
+        history.extend(work(0..10));
+        history.push(user("request", "go ahead with everything"));
+        history.extend(work(10..80));
+        history.push(user("note", note));
+        let kept = trimmed_ids(history);
+        assert!(kept.contains(&"request".to_string()), "{kept:?}");
+        assert!(kept.contains(&"work-79".to_string()), "{kept:?}");
+        assert!(kept.len() > 20, "{} messages kept", kept.len());
+
+        // The note is older than the cut: the owner's request is pinned, not the note.
+        let mut history = opening();
+        history.extend(work(0..10));
+        history.push(user("request", "go ahead with everything"));
+        history.extend(work(10..12));
+        history.push(user("note", note));
+        history.extend(work(12..80));
+        let kept = trimmed_ids(history);
+        assert!(kept.contains(&"request".to_string()), "{kept:?}");
+        assert!(!kept.contains(&"note".to_string()), "{kept:?}");
+
+        let finished = "<system_notification>\nThe following task has finished.\n</system_notification>\n<user_query>Briefly inform the user about the task result and perform any follow-up actions (if needed).</user_query>";
+        assert!(written_by_cursor(&user("task", finished)));
+        for owners in [
+            "go ahead with everything".to_string(),
+            "<user_query>\nfix it\n</user_query>".to_string(),
+            format!("{note}\n<user_query>fix it</user_query>"),
+            format!("{finished}<user_query>\nYou just stopped generating.\n</user_query>"),
+            String::new(),
+        ] {
+            assert!(!written_by_cursor(&user("owner", &owners)), "{owners}");
+        }
     }
 
     /// Measured 2026-11-21: Claude's `input_tokens` is only the uncached part
@@ -5304,6 +5515,7 @@ mod tests {
             let model_call_id = invocation.call_id.clone();
             Box::pin(futures_util::stream::iter(vec![
                 Ok(ModelEvent::Start { model_call_id }),
+                Ok(ModelEvent::TextDelta("half an".into())),
                 Err(transport_error()),
             ]))
         }
@@ -5379,7 +5591,7 @@ mod tests {
 
         let active = registry.get_or_create("active-subagent").await;
         let cancellation = CancellationToken::new();
-        *active.cancellation.lock().await = Some(cancellation.clone());
+        active.cancellation.lock().await.insert("active".into(), cancellation.clone());
         assert!(
             !registry
                 .finish_idle_after_subagent_completion("active-subagent")
@@ -5516,12 +5728,12 @@ mod tests {
         );
     }
 
-    /// The other half of the owner's rule: the wait is bounded. Twenty minutes
-    /// of a dead network ends the turn with one error naming the outage, not a
+    /// The other half of the owner's rule: the wait is bounded. A network still
+    /// dead at the cap ends the turn with one error naming the outage, not a
     /// chain of refusals and not a silent hang.
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn a_network_that_never_returns_ends_with_one_clear_error() {
-        let store = retry_test_store_off_clock();
+        let store = retry_test_store().await;
         let primary = store.create_model(&ordered_go("Go 1", 0)).await.unwrap();
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let provider = PreEventRetryProvider::new(
@@ -5534,11 +5746,10 @@ mod tests {
         )
         .with_network(
             crate::provider::NetworkWait::driven(
-                // The production cap: a 20-minute outage must end at 15 minutes.
-                Duration::from_secs(15 * 60),
+                Duration::from_millis(200),
                 crate::provider::Probe::from_fn(|_| async { false }),
             )
-            .with_delays(Duration::from_secs(1), Duration::from_secs(30)),
+            .with_delays(Duration::from_millis(10), Duration::from_millis(50)),
         );
         let mut invocation = retry_invocation();
         invocation.request.model.model_id = primary.model_hash.clone();
@@ -5552,7 +5763,7 @@ mod tests {
         let Err(Error::Provider(message)) = &events[0] else {
             panic!("the outage must end in one provider error: {events:?}");
         };
-        assert!(message.contains("unreachable for 15m"), "{message}");
+        assert!(message.contains("the network was unreachable for"), "{message}");
         assert!(message.contains("not sent to another route"), "{message}");
         assert!(message.contains("connection reset"), "{message}");
         let seen = seen.lock().unwrap().clone();
@@ -5629,9 +5840,9 @@ mod tests {
         let seen = seen.lock().unwrap().clone();
 
         assert_eq!(seen.len(), 1, "no retry after output: {seen:?}");
-        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(events.len(), 3, "{events:?}");
         assert!(matches!(events[0], Ok(ModelEvent::Start { .. })));
-        let Err(Error::Provider(message)) = &events[1] else {
+        let Err(Error::Provider(message)) = &events[2] else {
             panic!("the cut must end in a provider error: {events:?}");
         };
         assert!(message.contains("cut mid-answer"), "{message}");
@@ -5746,7 +5957,10 @@ mod tests {
     fn client_gone_guard_cancels_the_active_provider_token() {
         let token = CancellationToken::new();
         {
-            let _guard = ClientGoneGuard(token.clone());
+            let _guard = ClientGoneGuard {
+                token: token.clone(),
+                readers: Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+            };
             assert!(!token.is_cancelled());
         }
         assert!(token.is_cancelled());
@@ -6336,39 +6550,6 @@ mod tests {
             .expect("test store")
     }
 
-    /// The same store, opened on its own runtime that this process keeps alive.
-    /// A `start_paused` proof fast-forwards tokio's clock whenever the runtime
-    /// has nothing to run, which fires every timer in the process - including
-    /// sqlx's pool-acquire timeout - so the store must not be opened on the
-    /// paused runtime.
-    fn retry_test_store_off_clock() -> Store {
-        static STORE: std::sync::OnceLock<Store> = std::sync::OnceLock::new();
-        static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
-        STORE
-            .get_or_init(|| {
-                let (sender, receiver) = std::sync::mpsc::channel();
-                std::thread::spawn(move || {
-                    let runtime = tokio::runtime::Builder::new_multi_thread()
-                        .worker_threads(1)
-                        .enable_all()
-                        .build()
-                        .expect("store runtime");
-                    let store = runtime.block_on(retry_test_store());
-                    // Park the runtime forever: its pool tasks must keep running.
-                    RUNTIME
-                        .set(runtime)
-                        .map_err(|_| ())
-                        .expect("store runtime installed once");
-                    let _ = sender.send(store);
-                    loop {
-                        std::thread::park();
-                    }
-                });
-                receiver.recv().expect("store from its own runtime")
-            })
-            .clone()
-    }
-
     fn fallback_model_input(display_name: &str, model_id: &str) -> crate::model::ModelConfigInput {
         // A real Go URL: the chain is derived from the rows now (§178), and a
         // placeholder host would classify as neither a Go account nor Direct.
@@ -6607,6 +6788,12 @@ mod tests {
 
     #[test]
     fn quota_refusals_are_recognised_and_other_failures_are_not() {
+        let is_quota_refusal = |error: &Error| {
+            matches!(
+                crate::provider::classify_failure(error, None, None, "row").kind,
+                crate::provider::FailureKind::Balance | crate::provider::FailureKind::Quota
+            )
+        };
         for message in [
             "OpenAI Chat 402 Payment Required: {\"error\":{\"message\":\"Insufficient balance\"}}",
             "OpenAI Chat 429 Too Many Requests: {\"error\":{\"type\":\"GoUsageLimitError\"},\"message\":\"usage limit reached (5-hour, resets in 48m)\"}",
@@ -7275,7 +7462,11 @@ mod tests {
             }),
             store.clone(),
             health.clone(),
-        );
+        )
+        .with_hold_timing(HoldTiming {
+            cap: Duration::from_millis(200),
+            recheck: Duration::from_millis(20),
+        });
         let mut invocation = retry_invocation();
         invocation.request.model.model_id = row.model_hash.clone();
         provider
@@ -8451,6 +8642,151 @@ mod tests {
         frames
     }
 
+    /// Thinks, then calls a tool, the way the Chat Completions adapter reports
+    /// a DeepSeek reply.
+    struct ThinkingProvider;
+
+    impl Provider for ThinkingProvider {
+        fn stream(
+            &self,
+            _invocation: ModelInvocation,
+            _cancellation: CancellationToken,
+        ) -> ProviderStream {
+            let thought = "plan: one judge file per chat";
+            Box::pin(futures_util::stream::iter(vec![
+                Ok::<ModelEvent, Error>(ModelEvent::ThinkingStart),
+                Ok(ModelEvent::ThinkingDelta(thought.into())),
+                Ok(ModelEvent::ThinkingEnd),
+                Ok(ModelEvent::ToolCallStart {
+                    index: 0,
+                    call_id: "call-1".into(),
+                    name: "Read".into(),
+                }),
+                Ok(ModelEvent::ToolCallEnd { index: 0 }),
+                Ok(ModelEvent::ProviderReplayState(crate::model::ProviderReplayState {
+                    provider_kind: "openai_chat".into(),
+                    value: serde_json::json!({"reasoning_content": thought}),
+                })),
+                Ok(ModelEvent::Done(crate::provider::FinishReason::ToolUse)),
+            ]))
+        }
+    }
+
+    /// Chat b17d11be, 2026-12-22: none of its 98 stored replies kept the
+    /// model's thinking, so DeepSeek planned the same feature again and again.
+    /// Cursor stores the message in `response_info` and returns it on every
+    /// later request, so the thinking has to be in it.
+    #[tokio::test]
+    async fn a_model_gets_its_own_thinking_back() {
+        let frames = drive_invocation(Arc::new(ThinkingProvider)).await;
+        let reply = frames
+            .iter()
+            .find_map(|response| match response {
+                inf::inference_stream_response::Response::ResponseInfo(info) => {
+                    info.messages.first().cloned()
+                }
+                _ => None,
+            })
+            .expect("a finished message");
+        let request = inf::InferenceStreamRequest {
+            messages: vec![
+                text_message(1, "build it".into()),
+                inf::InferenceCoreMessage {
+                    role: reply.role,
+                    tool_calls: reply.tool_calls,
+                    reasoning_parts: reply.reasoning_parts,
+                    ..Default::default()
+                },
+                tool_result_message("call-1", "file".into()),
+            ],
+            ..Default::default()
+        };
+        let replayed = |model_id: &str| {
+            build_model_request_at(&request, "hash", &None, Some(1_000_000), false, Some(model_id), 3)
+                .unwrap()
+                .history
+                .into_iter()
+                .find_map(|message| match message.content {
+                    ProjectedContent::Assistant { replay_state, .. } => Some(replay_state),
+                    _ => None,
+                })
+                .expect("the assistant message")
+                .map(|state| state.value)
+        };
+        assert_eq!(
+            replayed("only-model"),
+            Some(serde_json::json!({"reasoning_content": "plan: one judge file per chat"}))
+        );
+        assert_eq!(replayed("another-model"), None, "never another model's thinking");
+    }
+
+    /// Claude signs each thinking block and accepts it back only with that
+    /// signature, so the blocks must survive Cursor's stored history unchanged.
+    #[test]
+    fn claude_gets_its_signed_thinking_back() {
+        let state = crate::model::ProviderReplayState {
+            provider_kind: "anthropic".into(),
+            value: serde_json::json!({"blocks": [
+                {"type": "thinking", "thinking": "read the judge first", "signature": "sig-1"},
+                {"type": "redacted_thinking", "data": "encrypted"},
+                {"type": "thinking", "thinking": "", "signature": "sig-2"},
+            ]}),
+        };
+        let request = inf::InferenceStreamRequest {
+            messages: vec![
+                text_message(1, "build it".into()),
+                inf::InferenceCoreMessage {
+                    reasoning_parts: stored_thinking(&state, "claude-opus-5-5")
+                        .into_iter()
+                        .collect(),
+                    ..tool_call_message("call-1")
+                },
+                tool_result_message("call-1", "file".into()),
+            ],
+            ..Default::default()
+        };
+        let replayed = |model_id: &str| {
+            build_model_request_at(&request, "hash", &None, Some(1_000_000), false, Some(model_id), 4)
+                .unwrap()
+                .history
+                .into_iter()
+                .find_map(|message| match message.content {
+                    ProjectedContent::Assistant { replay_state, .. } => Some(replay_state),
+                    _ => None,
+                })
+                .expect("the assistant message")
+        };
+        assert_eq!(replayed("claude-opus-5-5"), Some(state));
+        assert_eq!(replayed("claude-opus-5-6"), None, "a signature belongs to one model");
+    }
+
+    /// The reminder has to reach the provider, and never a compaction request.
+    #[test]
+    fn a_long_run_of_lookups_sends_the_reminder() {
+        let mut messages = vec![text_message(1, "build it".into())];
+        for id in 0..20 {
+            messages.push(tool_call_message(&format!("call-{id}")));
+            messages.push(tool_result_message(&format!("call-{id}"), "file".into()));
+        }
+        let mut request = inf::InferenceStreamRequest { messages, ..Default::default() };
+        let reminded = |request: &inf::InferenceStreamRequest| {
+            build_model_request(request, "hash", &None, Some(1_000_000), false)
+                .unwrap()
+                .history
+                .iter()
+                .any(|message| message.message_id.ends_with(":reminder"))
+        };
+        assert!(reminded(&request));
+        request.messages.insert(
+            0,
+            text_message(
+                4,
+                "You are an intelligent assistant, tasked with summarizing the following conversation.".into(),
+            ),
+        );
+        assert!(!reminded(&request), "a summary request is not a task");
+    }
+
     /// Answers with a short text, and optionally a tool call, the way a
     /// working provider does.
     struct AnsweringProvider {
@@ -9285,4 +9621,6 @@ mod tests {
             seen.lock().unwrap()
         );
     }
+
+    include!("routing_tests.rs");
 }

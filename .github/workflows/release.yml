@@ -11,6 +11,7 @@ on:
 
 permissions:
   contents: write
+  issues: write
 
 concurrency:
   group: flash-release
@@ -77,6 +78,21 @@ jobs:
         with:
           workspaces: "cursor-byok -> target"
 
+      - name: Test the engine
+        if: steps.reuse.outputs.hit != 'true'
+        shell: pwsh
+        working-directory: cursor-byok
+        # Tests must not call a real service: some tried api2.cursor.sh. The
+        # crates are fetched first, then every outside request is refused.
+        run: |
+          cargo test -p cursor-server --no-run
+          if ($LASTEXITCODE) { exit 1 }
+          $env:HTTP_PROXY = "http://127.0.0.1:9"
+          $env:HTTPS_PROXY = "http://127.0.0.1:9"
+          $env:NO_PROXY = "127.0.0.1,localhost"
+          cargo test -p cursor-server --no-fail-fast
+          if ($LASTEXITCODE) { exit 1 }
+
       - name: Build the engine from cursor-byok/
         if: steps.reuse.outputs.hit != 'true'
         shell: pwsh
@@ -121,3 +137,24 @@ jobs:
           $assets = @("$out/manifest.json", "$out/flash.zip", "bridge/install.ps1")
           if ($engineFile) { Copy-Item $engineFile "$out/cursor-byok-desktop.exe"; $assets += "$out/cursor-byok-desktop.exe" }
           gh release create $tag @assets --repo $repo --target $env:GITHUB_SHA --title "Flash $version" --notes-file "$out/notes.md" --latest
+          if ($LASTEXITCODE) { exit 1 }
+
+      # Runs 89 to 128 all failed (2026-12-19 to 22) and nothing said so: users
+      # stayed on the old version. One open issue while releases are failing.
+      - name: Report whether releases work
+        if: always()
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $repo = "${{ github.repository }}"
+          $run = "https://github.com/$repo/actions/runs/${{ github.run_id }}"
+          $title = "Flash releases are failing"
+          $open = gh issue list --repo $repo --state open --search "$title in:title" --json number --jq ".[0].number"
+          if ("${{ job.status }}" -eq "success") {
+            if ($open) { gh issue close $open --repo $repo --comment "Fixed by $run" }
+          } elseif ($open) {
+            gh issue comment $open --repo $repo --body "Still failing: $run"
+          } else {
+            gh issue create --repo $repo --title $title --body "No update reaches users until a release run succeeds. First failure: $run"
+          }

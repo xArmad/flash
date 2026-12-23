@@ -654,7 +654,7 @@ function apiSpendHtml(account) {
  * why (when that is not the account they picked), and what to press when it is
  * not running. Before §89 the page opened on a title and one button.
  *
- * `engine` = { state: "ready"|"busy"|"error"|"manual"|"off"|"unknown", reason }
+ * `engine` = { state: "ready"|"busy"|"error"|"off"|"unknown", reason }
  * from the extension (the last start's outcome, read from flash.ps1).
  */
 function statusCardHtml({ on, control, error, engine, accounts, goAccounts, active, pick }) {
@@ -673,7 +673,7 @@ function statusCardHtml({ on, control, error, engine, accounts, goAccounts, acti
     tone = "wait";
     headline = "Flash is starting…";
     lines.push("This page updates by itself when it is ready.");
-  } else if (state === "error" || state === "manual") {
+  } else if (state === "error") {
     tone = "bad";
     headline = "Flash is on but not running.";
     lines.push(reason ? escapeHtml(reason) : "The engine did not become ready.");
@@ -705,7 +705,11 @@ function statusCardHtml({ on, control, error, engine, accounts, goAccounts, acti
       lines.push("No Claude account yet. Sign in below to add one.");
     }
     const go = goAccounts.find((a) => a.selected) || null;
-    if (go) lines.push(`DeepSeek answers from <strong>${escapeHtml(go.label)}</strong>.`);
+    if (go) {
+      lines.push(Number(go.used) >= 100
+        ? `Your OpenCode pick, <strong>${escapeHtml(go.label)}</strong>, is at its limit. DeepSeek goes back to it when that ends.`
+        : `DeepSeek answers from <strong>${escapeHtml(go.label)}</strong>.`);
+    }
   }
   return `<section id="status" class="status ${tone}" data-engine="${escapeHtml(state)}">
     <div class="status-text">
@@ -1475,7 +1479,6 @@ async function applyMessage(message, deps) {
 function ensureOutcome(code, result) {
   const state = String(result?.state || "");
   if (code === 75 || state === "busy") return "busy";
-  if (code === 76 || state === "deadHold") return "manual";
   if (state === "off") return "off";
   if (code === 0 && (state === "healthy" || state === "started")) return "ready";
   return "error";

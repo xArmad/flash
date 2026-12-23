@@ -1,4 +1,6 @@
 /**
+ * @proof-kind offline
+ *
  * §66f proof — warmDesktop/warmDesktopUsage must survive Claude Desktop being
  * closed. Repro: on a fresh boot, loadLiveDesktopSession() throws synchronously
  * ("No claude.exe process found"). The old shape — a setImmediate callback

@@ -27,6 +27,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { renameWithRetry } from "./atomic-json.mjs";
+import judges from "./flash-switch/judge.js";
 import { usableEffort } from "./goal.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -82,16 +84,8 @@ async function engineExternalApi() {
   }
 }
 
-const DEFAULTS = {
-  claude: { model: "claude-haiku-5-5", effort: "" },
-  // high, not max: it maps to the same level as medium/xhigh, max is the only
-  // level above it, and max on a small budget can spend the whole completion on
-  // reasoning and return empty content (documented DeepSeek behaviour).
-  deepseek: { model: "deepseek-v4.1-flash", effort: "high" },
-  // The local Qwen4 row publishes low/high/xhigh with xhigh as its default
-  // (reasoning_levels_json), so xhigh is the honest default for this judge.
-  qwen: { model: "qwen4-35b-a3b-uncensored", effort: "xhigh" },
-};
+/** Each judge's own model and effort, from the picker's table. */
+const DEFAULTS = judges.JUDGES;
 
 /** The effort levels a judge accepts: DeepSeek and Qwen4 have different scales. */
 function validEfforts(judge) {
@@ -110,7 +104,7 @@ function current() {
   const cfg = readJson(CONFIG);
   const corrupted = fs.existsSync(CONFIG) && cfg === null;
   const value = cfg || {};
-  const judge = value.judge === "deepseek" ? "deepseek" : value.judge === "qwen" ? "qwen" : "claude";
+  const judge = Object.hasOwn(JUDGES, String(value.judge)) ? value.judge : judges.defaultConfig().judge;
   const d = DEFAULTS[judge];
   // A value written by hand (or by an older version) has reached the request
   // body before: "medium" is refused by DeepSeek's validator mid-call. Unknown
@@ -148,7 +142,9 @@ function save(next) {
   // antivirus scanner). That used to throw with the change lost and the temp
   // file left behind; retry briefly, and never leave the temp behind.
   try {
-    renameWithRetry(tmp, CONFIG);
+    // 8 s: a virus scanner once held the file for 3 s, and 5 s lost one change
+    // in four. 20 s kept callers waiting on a lock that never cleared.
+    renameWithRetry(tmp, CONFIG, 8000);
   } catch (error) {
     try { fs.rmSync(tmp, { force: true }); } catch { /* already gone */ }
     // A read-only or policy-locked config must read as a refusal, not as an
@@ -163,77 +159,14 @@ function save(next) {
   return value;
 }
 
-/**
- * renameSync, retried over a short window for Windows sharing violations.
- *
- * On Windows a rename must take DELETE access on the target, so a reader that
- * opened the file without FILE_SHARE_DELETE (Node's own readFileSync does this)
- * blocks it with EPERM/EBUSY. The hook reads this file on every judged turn and
- * an antivirus scanner may hold it, so the wait is a TIME budget, not a fixed
- * attempt count: attempts of 40 ms x n exhausted after 3.1 s and lost a change
- * while a slow scanner still held the file (measured 1 failure in 3 runs with a
- * reader looping at 1 ms). The deadline is longer than any scanner hold we have
- * seen and still short enough that a genuinely read-only file is refused fast.
- */
-function renameWithRetry(from, to, budgetMs = 8000) {
-  const deadline = Date.now() + budgetMs;
-  for (let attempt = 1; ; attempt += 1) {
-    try {
-      fs.renameSync(from, to);
-      return;
-    } catch (error) {
-      const transient = ["EPERM", "EACCES", "EBUSY", "EEXIST"].includes(error?.code);
-      if (!transient || Date.now() >= deadline) throw error;
-      // A jittered backoff so two writers retrying at once do not collide in
-      // lockstep forever, capped so the last tries still land inside the budget.
-      //
-      // 8 s, not 5 s and emphatically not 20 s. Measured on this machine: a save is
-      // normally ~65 ms, but an antivirus scanner holding the target open pushed one
-      // attempt to 3,043 ms, and a 5 s budget was exhausted about 1 run in 4 - a real
-      // lost config change. Defender real-time protection is on and the owner's
-      // config sits on a scanned path, so this is not a test-only hazard. 20 s was
-      // tried and rejected: a genuinely stuck lock then blocked a caller for 20 s,
-      // which is worse than a fast, clearly-worded refusal.
-      const wait = Math.min(20 + attempt * 20 + Math.floor(Math.random() * 20), Math.max(1, deadline - Date.now()));
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, wait);
-    }
-  }
-}
-
+/** One real call. It passes only on an answer the hook can use, read by the hook's own parser. */
 async function probe(cfg) {
-  // A probe proves the judge can produce a VERDICT, not merely that a model
-  // answered. `ok` used to be res.ok, so any sentence counted as a pass even
-  // though the hook then fails on "answer is not a verdict". The same parser the
-  // hook uses decides here, so a green probe cannot lie.
   const { parseVerdict } = await import("./goal.mjs");
-  if (ENGINE_JUDGES.includes(cfg.judge)) {
-    const ext = await engineExternalApi();
-    if (!ext.enabled || !ext.hasKey) {
-      return { ...cfg, ok: false, why: `engine external API is off (enabled=${ext.enabled}, key=${ext.hasKey}); turn it on in Flash's settings, then re-run --probe` };
-    }
-    const { probeJudge } = await import("./goal-ask.mjs");
-    const res = await probeJudge({ judge: cfg.judge, model: cfg.model, effort: cfg.effort });
-    const verdict = res.ok ? parseVerdict(res.answer) : null;
-    return {
-      ...cfg,
-      ok: Boolean(verdict),
-      answer: res.answer?.slice(0, 80),
-      url: res.url,
-      row: res.row,
-      usedEffort: res.effort,
-      why: res.ok ? (verdict ? "" : `the judge answered but not with a verdict: ${JSON.stringify(String(res.answer || "").slice(0, 120))}`) : res.error,
-    };
-  }
   const { probeJudge } = await import("./goal-ask.mjs");
-  const res = await probeJudge({ judge: "claude", model: cfg.model });
-  const verdict = res.ok ? parseVerdict(res.answer) : null;
-  return {
-    ...cfg,
-    ok: Boolean(verdict),
-    answer: res.answer?.slice(0, 80),
-    url: res.url,
-    why: res.ok ? (verdict ? "" : `the judge answered but not with a verdict: ${JSON.stringify(String(res.answer || "").slice(0, 120))}`) : res.error,
-  };
+  const res = await probeJudge(cfg);
+  const ok = Boolean(res.ok && parseVerdict(res.answer));
+  const why = res.ok ? `the judge answered but not with a verdict: ${JSON.stringify(String(res.answer || "").slice(0, 120))}` : res.error;
+  return { ...cfg, ok, answer: res.answer?.slice(0, 80), url: res.url, row: res.row, usedEffort: res.effort, why: ok ? "" : why };
 }
 
 const arg = process.argv[2] || "";
@@ -287,11 +220,12 @@ if (!arg || arg === "show") {
 } else if (JUDGES[arg]) {
   // Switching providers resets the effort: a Claude row admitted "medium" must
   // not carry that invalid level to DeepSeek.
-  const cfg = commit({ judge: arg, ...DEFAULTS[arg] });
+  const cfg = commit({ judge: arg, model: DEFAULTS[arg].model, effort: DEFAULTS[arg].effort });
   if (cfg) {
     console.log(`judge -> ${arg} (${cfg.model}${cfg.effort ? `, effort ${cfg.effort}` : ""})`);
     const ext = await engineExternalApi();
-    if (ENGINE_JUDGES.includes(arg) && (!ext.enabled || !ext.hasKey)) {
+    // An API that was never set up is switched on by the first check.
+    if (ENGINE_JUDGES.includes(arg) && !ext.enabled && (ext.hasKey || ext.why)) {
       console.log(`engine external API: enabled=${ext.enabled}, key=${ext.hasKey} — ${arg === "qwen" ? "Qwen4" : "DeepSeek"} cannot answer until that is on (Flash settings).`);
     }
     console.log("Restart Cursor (or log out and back in) for new chats to use it.");

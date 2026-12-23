@@ -8,10 +8,10 @@
  *
  * The `runOnce` guard order is the contract:
  *   1. no goal / not active / not ours / another project -> silent
- *   2. an unfinished turn (aborted, error) -> silent
- *   3. the owner's stop -> the goal is paused, not judged
+ *   2. the owner's stop -> the goal is paused, not judged
+ *   3. an aborted turn -> silent; one that ended in an error -> the next turn, unjudged
  *   4. a turn that handed work to something in flight -> silent
- *   5. the client's loop ceiling -> silent
+ *   5. the client's loop counter -> ignored
  * Verified here through `runOnce`, driven by a fake judge, so a future edit that
  * re-orders them fails rather than silently changing which one wins.
  *
@@ -57,13 +57,15 @@ check("O1 a stop recorded in the transcript pauses the goal and never judges it"
   assert.equal(goal.turnsEvaluated, 0, "a stopped turn was judged");
 });
 
-check("O2 an unfinished turn wins over everything after it", () => {
-  const chat = "order-error";
-  g.startGoal(chat, "objective", { global: true, bound: chat });
-  const out = h.runOnce({ conversationId: chat, payload: { status: "error", transcript: "boom", loop_count: 0, generation_id: "g1", workspace_roots: ws }, judgeCmd: notMet });
-  assert.equal(out.followup_message, "");
-  assert.equal(g.readGoal(chat).status, "active", "an errored turn should skip, not pause");
-  assert.equal(g.readGoal(chat).turnsEvaluated, 0);
+check("O2 an unfinished turn is never judged: an aborted one is left alone, a failed one goes on", () => {
+  for (const [status, answer] of [["aborted", /^$/], ["error", /ended with an error/]]) {
+    const chat = `order-${status}`;
+    g.startGoal(chat, "objective", { global: true, bound: chat });
+    const out = h.runOnce({ conversationId: chat, payload: { status, transcript: "boom", loop_count: 0, generation_id: "g1", workspace_roots: ws }, judgeCmd: notMet });
+    assert.match(out.followup_message, answer, status);
+    assert.equal(g.readGoal(chat).status, "active", status);
+    assert.equal(g.readGoal(chat).turnsEvaluated, 0, status);
+  }
 });
 
 check("O3 another project wins over a ready turn", () => {

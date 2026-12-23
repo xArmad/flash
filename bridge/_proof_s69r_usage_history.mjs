@@ -1,4 +1,6 @@
 /**
+ * @proof-kind offline
+ *
  * §69r 2026-11-06 — proof for server-side usage-history persistence +
  * webview seeding.
  *

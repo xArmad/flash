@@ -117,3 +117,81 @@ export async function deadTransports(health, probe = probeTransportHealth) {
   }
   return dead;
 }
+
+/**
+ * Decides when the supervisor restarts the provider host.
+ *
+ * - A host that has not answered yet is still starting. It gets `startupMs`
+ *   before failures count: on 2026-12-22 seven hosts were killed about 30 s
+ *   after they started, none of which had opened its port yet, and Claude and
+ *   Gemini stayed down for minutes.
+ * - Three failed checks and one longer confirmation separate slow from wedged
+ *   (2026-10-27 07:41: a busy host missed three probes while serving).
+ * - When the host answers but a transport is down, a restart would also cut the
+ *   chats on the other transports. It waits until none of those is mid-turn; a
+ *   turn on the dead transport itself is already lost and does not block it.
+ */
+export function createHostGuard({
+  restart,
+  read = readSlotHealth,
+  findDead = deadTransports,
+  log = () => {},
+  now = Date.now,
+  startupMs = 120_000,
+  probeMs = 1800,
+  confirmMs = 6000,
+}) {
+  let startedAt = now();
+  let served = false;
+  let failures = 0;
+  let checking = false;
+
+  async function look(timeoutMs) {
+    const health = await read(timeoutMs);
+    return { health, dead: health ? await findDead(health) : [] };
+  }
+
+  async function run() {
+    let { health, dead } = await look(probeMs);
+    if (health) served = true;
+    else if (!served && now() - startedAt < startupMs) return;
+    if (health && !dead.length) {
+      if (failures) log(`provider host healthy again after ${failures} failed checks`);
+      failures = 0;
+      return;
+    }
+    failures += 1;
+    const down = () => (health ? `down: ${dead.map((row) => `${row.kind}@${row.port}(${row.reason})`).join(", ")}` : "no answer");
+    log(`provider host check failed (${failures}), ${down()}`);
+    if (failures < 3) return;
+    ({ health, dead } = await look(confirmMs));
+    if (health && !dead.length) {
+      log("provider host answered the longer confirmation; not restarting");
+      failures = 0;
+      return;
+    }
+    const broken = new Set(dead.map((row) => row.provider));
+    const others = (health?.busy || []).filter((turn) => !broken.has(turn.provider));
+    if (others.length) {
+      log(`not restarting the provider host yet: ${others.length} chat(s) on a working provider are mid-turn`);
+      return;
+    }
+    failures = 0;
+    log(`restarting the provider host, ${down()}`);
+    restart();
+  }
+
+  return {
+    /** A host was spawned, or (`serving`) one that already answers was adopted. */
+    started({ serving = false } = {}) {
+      startedAt = now();
+      served = serving;
+      failures = 0;
+    },
+    async check() {
+      if (checking) return;
+      checking = true;
+      try { await run(); } catch (error) { log(`provider host check error: ${error?.message || error}`); } finally { checking = false; }
+    },
+  };
+}

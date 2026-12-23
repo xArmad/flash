@@ -52,8 +52,10 @@ const QUICK = ARGV.includes("--quick");
 const TURNS = Number((ARGV.find((a) => a.startsWith("--turns=")) || "").split("=")[1] || (QUICK ? 120 : 500));
 
 const box = fs.mkdtempSync(path.join(os.tmpdir(), "goal-chaos-"));
-const WS = "C:\\Users\\armad\\Documents\\chaos-project";
-const WS_MOVED = "C:\\Users\\armad\\Documents\\chaos-project-renamed";
+// A real folder: the command runs in it, and a goal is adopted only by its own project.
+const WS = path.join(box, "chaos-project");
+fs.mkdirSync(WS);
+const WS_MOVED = path.join(box, "chaos-project-renamed");
 const WS_OTHER = "C:\\Users\\armad\\Documents\\chaos-other-project";
 const STARTED = Date.now();
 
@@ -86,7 +88,7 @@ const CHAT_B = chatId("b", "2222");
 const LIFE_COND = "the parser round-trips every sample file and the suite is green";
 
 await cell("L1 `set-any pending` starts one unbound goal and spends no judge call", async () => {
-  const out = startViaCommand(life, LIFE_COND);
+  const out = startViaCommand(life, LIFE_COND, { cwd: WS });
   assert.equal(out.code, 0, out.stdout + out.stderr);
   assert.match(out.stdout, /Goal active/, out.stdout);
   assert.deepEqual(goalFiles(life), ["pending.json"]);
@@ -316,8 +318,9 @@ await cell("X6 a judge answering garbage pauses after three tries and never cras
   assert.equal(goal.status, "paused", `status=${goal.status}`);
   assert.equal(goal.consecutiveFailures, 3, `failures=${goal.consecutiveFailures}`);
   assert.match(goal.lastReason, /evaluation failed/, goal.lastReason);
-  assert.equal(messages.length, 1, `${messages.length} messages for three garbage verdicts`);
-  assert.match(messages[0], /Goal paused:/, messages[0]);
+  assert.equal(messages.length, 3, "a turn was left without an answer, which ends the run");
+  for (const message of messages.slice(0, 2)) assert.match(message, /The judge could not check the last turn/);
+  assert.match(messages[2], /Goal paused:/, messages[2]);
   const silent = await deliver(stopPayload({ chat, generation: "gen-x6-4", roots: [WS], transcript: tx.file }), { env: sb.env, judge });
   assert.equal(silent.json?.followup_message, "", "a paused goal spoke again");
 });
@@ -444,7 +447,7 @@ await cell("M3 ten pending goals, ten chats stopping at once: no goal adopted tw
   const judge = fixedJudge(sb, { met: false, reason: "still working" });
   const chats = Array.from({ length: 10 }, (_, i) => chatId("4", `${i + 1}333`.slice(0, 4)));
   for (let i = 0; i < chats.length; i += 1) {
-    const out = startViaCommand(sb, `pending objective number ${i + 1}`);
+    const out = startViaCommand(sb, `pending objective number ${i + 1}`, { cwd: WS });
     assert.equal(out.code, 0, `set-any ${i + 1}: ${out.stdout}${out.stderr}`);
   }
   assert.equal(goalFiles(sb).length, 10, `pending goals=${JSON.stringify(goalFiles(sb))}`);
@@ -500,18 +503,12 @@ await cell(`S1 a ${TURNS}-turn soak: bounded, valid, terminal exactly once`, asy
   const judgeCmd = [process.execPath, judge];
   // The same stubborn answer, for the one deliberate stall.
   const stallJudge = fixedJudge(sb, { met: false, reason: "no new evidence: the same failing check" });
-  const ledger = path.join(sb.goals, ".hook", "injected.log");
   let injected = 0;
   let paused = 0;
   let pauses = 0;
 
   const before = storeBytes(sb);
   const beforeEvents = bytesIn(sb.goals);
-  // The per-hour cap is real and only binds at high turn rates; whether a soak
-  // reaches it is a timing fact, not a behaviour under test (S2 proves the cap).
-  // So when it interrupts the soak, count the skip honestly and compress the
-  // rolling hour - exactly as an hour of wall clock would - before going on.
-  let capSkips = 0;
   try {
     for (const [n, step] of plan.entries()) {
       if (step.kind === "waiting") {
@@ -555,15 +552,9 @@ await cell(`S1 a ${TURNS}-turn soak: bounded, valid, terminal exactly once`, asy
       // the soak measures the lifecycle rather than stopping at one stall. The
       // only message a paused goal may emit is the one that reports the pause.
       if (g.readGoal(SOAK_CHAT).status === "paused") {
-        assert.match(message, /^Goal paused:|^$/, `a paused goal emitted a prompt: ${message.slice(0, 80)}`);
+        assert.match(message, /^Goal paused:/, `a paused goal emitted a prompt: ${message.slice(0, 80)}`);
         paused += 1;
         assert.ok(g.resumeGoal(SOAK_CHAT), "a stalled goal could not be resumed");
-      }
-      // The hourly cap: count the skip and compress the rolling hour, so the soak
-      // continues as it would after an hour of real work.
-      if (!message && /prompts in the last hour/.test(String(g.readGoal(SOAK_CHAT).skipReason || ""))) {
-        capSkips += 1;
-        try { fs.rmSync(ledger, { force: true }); } catch { /* absent */ }
       }
     }
   } finally {
@@ -571,10 +562,11 @@ await cell(`S1 a ${TURNS}-turn soak: bounded, valid, terminal exactly once`, asy
   }
 
   const goal = g.readGoal(SOAK_CHAT);
-  // + two of the three deliberate-stall checks (the third pauses the goal).
-  const checked = judged.length + 2 - capSkips;
-  assert.ok(goal.turnsEvaluated <= judged.length + 2, `turnsEvaluated=${goal.turnsEvaluated} exceeds every judged turn`);
-  assert.ok(goal.turnsEvaluated >= judged.length + 2 - capSkips - 20, `turnsEvaluated=${goal.turnsEvaluated} lost judged turns (cap-skips=${capSkips})`);
+  const stalls = paused - pauses;
+  assert.equal(goal.turnsEvaluated, judged.length, "a turn was not judged exactly once");
+  // Every verdict sends the next turn, except the stall that pauses and the last one.
+  assert.equal(injected, goal.turnsEvaluated - stalls - 1, `injected=${injected} judged=${goal.turnsEvaluated} stalls=${stalls}`);
+
   assert.equal(goal.checks.length, 50, `checks array=${goal.checks.length}`);
   // `amend` runs only on a judged turn, so a turn that is also waiting or a stop
   // doesn't get one.
@@ -584,19 +576,16 @@ await cell(`S1 a ${TURNS}-turn soak: bounded, valid, terminal exactly once`, asy
   assert.ok(goal.completedReason.includes("107 passed"), goal.completedReason);
   const finished = events(sb).filter((e) => String(e.type).startsWith("finished:"));
   assert.equal(finished.filter((e) => e.type === "finished:completed").length, 1, `completion events=${finished.filter((e) => e.type === "finished:completed").length}`);
-  assert.ok(injected + capSkips >= goal.turnsEvaluated, `injected=${injected} cap-skips=${capSkips} judged=${goal.turnsEvaluated}`);
-  assert.ok(injected + capSkips <= goal.turnsEvaluated + 3, `injected=${injected} cap-skips=${capSkips} judged=${goal.turnsEvaluated}`);
   assert.equal(pauses, plan.filter((p) => p.kind === "stop").length);
   const stallEvents = events(sb).filter((e) => e.type === "stall");
-  assert.ok(paused - pauses >= 1, `the deliberate stall never paused the goal (pauses=${paused - pauses})`);
+  assert.equal(stalls, 1, "the one deliberate stall must pause the goal once");
   assert.ok(stallEvents.length >= 1, "a pause that paused for no progress was not logged as a stall");
-  timing.soakLifecycle = { turns: TURNS, judged: goal.turnsEvaluated, injected, capSkips, stallsResumed: paused - pauses };
-  console.log(`      S1 lifecycle: ${goal.turnsEvaluated} judged, ${injected} prompted, ${capSkips} cap skip(s), ${pauses} stop(s) resumed, ${paused - pauses} stall pause(s) resumed`);
+  timing.soakLifecycle = { turns: TURNS, judged: goal.turnsEvaluated, injected, stallsResumed: stalls };
+  console.log(`      S1 lifecycle: ${goal.turnsEvaluated} judged, ${injected} prompted, ${pauses} stop(s) resumed, ${stalls} stall pause(s) resumed`);
 
   for (const name of goalFiles(sb)) {
     const parsed = JSON.parse(fs.readFileSync(path.join(sb.goals, name), "utf8"));
     assert.equal(parsed.status, "completed", `${name} ended as ${parsed.status}`);
-    assert.ok(g.STATUSES.includes(parsed.status), `${name} has status ${parsed.status}`);
   }
   const checkCount = fs.readdirSync(path.join(sb.checks, SOAK_CHAT)).length;
   assert.equal(checkCount, goal.turnsEvaluated, `check history=${checkCount} judged=${goal.turnsEvaluated}`);
@@ -625,7 +614,7 @@ await cell("S2 the hourly cap bounds a run that never completes", async () => {
   // not `cap`: every judgement spawns the judge, so a real run gets through a few
   // dozen turns in an hour. Pre-fill the rolling hour to the cap, as a run that
   // had really reached it would look, and prove the next turn is refused and says
-  // why - then that dropping below the cap lets the same goal prompt again.
+  // why - then that a resume lets the same goal prompt again.
   fs.mkdirSync(path.dirname(ledger), { recursive: true });
   const now = Date.now();
   const rows = Array.from({ length: cap }, () => `${now - 60_000}\t${chat}`);
@@ -637,16 +626,16 @@ await cell("S2 the hourly cap bounds a run that never completes", async () => {
     payload: { status: "success", transcript: "one turn too many", loop_count: 0, generation_id: "gen-cap-refused" },
     judgeCmd: [process.execPath, judge],
   });
-  assert.equal(refused.followup_message, "", "the cap did not stop an injection");
-  assert.match(g.readGoal(chat).skipReason, /prompts in the last hour/, g.readGoal(chat).skipReason);
+  assert.match(refused.followup_message, /^Goal paused:[\s\S]*prompts in the last hour/);
+  assert.equal(g.readGoal(chat).status, "paused");
   assert.equal(g.readGoal(chat).turnsEvaluated, 0, "a capped turn still spent a judge call");
-  fs.writeFileSync(ledger, `${now - 60_000}\t${chat}\n`, "utf8");
+  g.resumeGoal(chat);
   const allowed = h.runOnce({
     conversationId: chat,
     payload: { status: "success", transcript: "a normal turn below the cap", loop_count: 0, generation_id: "gen-cap-allowed" },
     judgeCmd: [process.execPath, judge],
   });
-  assert.match(allowed.followup_message || "", /active thread goal/, "a goal below the cap lost its prompt");
+  assert.match(allowed.followup_message || "", /active thread goal/, "a resumed goal lost its prompt");
   timing.cap = cap;
 });
 

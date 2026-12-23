@@ -42,7 +42,9 @@ export function nextAttempt(previous, uptimeMs) {
 /**
  * How long a reserved engine restart waits for the swap to name its engine.
  * The swap starts it ~200 ms after the stop; past this the supervisor
- * respawns as it always did.
+ * respawns as it always did. A swap that shrinks the database keeps the engine
+ * stopped for about a minute, so it names its own limit (`waitMs`) and itself
+ * (`by`): once that process is gone, nobody is left to wait for.
  */
 export const HANDOFF_WAIT_MS = 5000;
 
@@ -63,7 +65,8 @@ export const HANDOFF_WAIT_MS = 5000;
  */
 export function engineRestartDecision({ handoff, pidAlive, waitedMs = 0 }) {
   if (handoff?.pid && pidAlive(handoff.pid)) return { action: "adopt", pid: handoff.pid };
-  if (handoff?.reserved && waitedMs < HANDOFF_WAIT_MS) return { action: "wait" };
+  const swapGone = Boolean(handoff?.by) && !pidAlive(handoff.by);
+  if (handoff?.reserved && !swapGone && waitedMs < (handoff.waitMs || HANDOFF_WAIT_MS)) return { action: "wait" };
   return { action: "spawn", gaveUpOnReservation: Boolean(handoff?.reserved) };
 }
 

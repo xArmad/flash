@@ -162,9 +162,8 @@ let host;
 let hostPort = 0;
 let claudePort = 0;
 try {
-  host = startProviderHost({ hostPort: 0, claudePort: 0, revision: "proof-revision", background: false });
-  servers.add(host.host);
-  servers.add(host.transport);
+  host = startProviderHost({ hostPort: 0, claudePort: 0, googlePort: 0, revision: "proof-revision", background: false });
+  for (const server of [host.host, ...host.transports]) servers.add(server);
   hostPort = await listeningPort(host.host);
   claudePort = await listeningPort(host.transport);
   console.log(`host on 127.0.0.1:${hostPort}, transport on 127.0.0.1:${claudePort}`);
@@ -191,6 +190,15 @@ try {
       if (row.listening === true) check(row.port > 0, `${row.kind} is listening without a port`);
       check(typeof row.answering === "boolean", `${row.kind} answering must be a boolean`);
     }
+  });
+
+  // Nothing called listen() for Gemini, so it stayed down after every start
+  // until the host's 10 s watchdog noticed (12.1 s measured 2026-12-22).
+  await step("T7 every transport is listening as soon as the host is", async () => {
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const { body } = await get(`http://127.0.0.1:${hostPort}/health`);
+    const down = body.transports.filter((row) => !row.listening || !row.answering).map((row) => row.kind);
+    check(down.length === 0, `still down after the start: ${down.join(", ")}`);
   });
 
   await step("T4 the transport probe reads a real socket, both ways", async () => {

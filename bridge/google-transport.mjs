@@ -97,8 +97,6 @@ export function pickAccounts({ prefer = "" } = {}) {
   return [accounts[first], ...accounts.filter((_, index) => index !== first)];
 }
 
-// (the old thinkingLevel helper is gone: gatewayTarget owns the mapping now)
-
 /**
  * Families whose only ids are effort-named (`gemini-4-neon-high`): the level is
  * part of the id, and a bare id answers 404. Measured against the gateway
@@ -155,11 +153,6 @@ export function gatewayTarget(model, effort = "") {
   return { model: base, level: chosen.toUpperCase() };
 }
 
-/** Convenience: just the id, for callers that only need one. */
-export function gatewayModel(model, effort = "") {
-  return gatewayTarget(model, effort).model;
-}
-
 /** OpenAI `tools` -> Gemini `tools.functionDeclarations`. */
 export function geminiTools(tools) {
   if (!Array.isArray(tools) || !tools.length) return undefined;
@@ -180,6 +173,7 @@ export function geminiTools(tools) {
 export function geminiContents(messages) {
   const contents = [];
   const systemParts = [];
+  const toolNames = new Map();
   for (const message of messages || []) {
     const role = message?.role;
     if (role === "system" || role === "developer") {
@@ -188,17 +182,18 @@ export function geminiContents(messages) {
       continue;
     }
     if (role === "tool") {
-      contents.push({
-        role: "user",
-        parts: [
-          {
-            functionResponse: {
-              name: message.name || message.tool_call_id || "tool",
-              response: { result: textOf(message.content) },
-            },
-          },
-        ],
-      });
+      // Gemini matches a result to its call by the tool's name, and the engine
+      // sends only the call's id. The answers to one message's calls belong
+      // together in the next message.
+      const part = {
+        functionResponse: {
+          name: toolNames.get(message.tool_call_id) || message.name || "tool",
+          response: { result: textOf(message.content) },
+        },
+      };
+      const last = contents.at(-1);
+      if (last?.parts[0].functionResponse) last.parts.push(part);
+      else contents.push({ role: "user", parts: [part] });
       continue;
     }
     if (role === "assistant") {
@@ -206,6 +201,7 @@ export function geminiContents(messages) {
       const text = textOf(message.content);
       if (text) parts.push({ text });
       for (const call of message.tool_calls || []) {
+        if (call?.id) toolNames.set(call.id, call.function?.name);
         let args = {};
         try {
           args = JSON.parse(call?.function?.arguments || "{}");
@@ -326,6 +322,43 @@ export function chunkToDelta(raw) {
   return { text, toolCalls, finish: candidate?.finishReason ? String(candidate.finishReason).toLowerCase() : "", usage };
 }
 
+/**
+ * Why a payload means the reply failed, or "". Only STOP and MAX_TOKENS end a
+ * reply normally: SAFETY, MALFORMED_FUNCTION_CALL and the others used to look
+ * like a finished, empty answer.
+ */
+function failureIn(raw) {
+  const payload = unwrapGateway(raw);
+  const error = raw?.error || payload?.error;
+  // "upstream request failed" is what the engine reads as the provider's fault.
+  if (error) return redactSecrets(`upstream request failed: ${error.code || ""} ${error.message || error.status || "no reason given"}`);
+  const blocked = payload?.promptFeedback?.blockReason;
+  if (blocked) return `Google blocked this prompt (${blocked})`;
+  const reason = payload?.candidates?.[0]?.finishReason;
+  return reason && reason !== "STOP" && reason !== "MAX_TOKENS" ? `Gemini stopped without finishing its reply (${reason})` : "";
+}
+
+/** The JSON payload of every SSE frame. The gateway ends frames with CRLF pairs. */
+async function* gatewayFrames(body) {
+  const decoder = new TextDecoder();
+  let buffer = "";
+  const read = (frame) => {
+    const line = frame.split(/\r?\n/).find((text) => text.startsWith("data:"));
+    try { return JSON.parse(line.slice(5)); } catch { return null; }
+  };
+  for await (const bytes of body) {
+    buffer += decoder.decode(bytes, { stream: true });
+    const frames = buffer.split(/\r?\n\r?\n/);
+    buffer = frames.pop();
+    for (const frame of frames) {
+      const payload = read(frame);
+      if (payload) yield payload;
+    }
+  }
+  const last = read(buffer);
+  if (last) yield last;
+}
+
 function sse(res, value) {
   if (!res || res.writableEnded || res.destroyed) return;
   try {
@@ -390,6 +423,8 @@ export function startGoogleTransport(port = DEFAULT_GOOGLE_PORT, deps = {}) {
   }
 
   const server = http.createServer(async (req, res) => {
+    const gone = new AbortController();
+    res.on("close", () => gone.abort());
     try {
       if (req.method === "GET" && req.url === "/health") {
         res.writeHead(200, { "content-type": "application/json" });
@@ -425,6 +460,7 @@ export function startGoogleTransport(port = DEFAULT_GOOGLE_PORT, deps = {}) {
       let lastStatus = 0;
       let lastText = "";
       for (const account of pool) {
+        if (gone.signal.aborted) return;
         let accessToken;
         let project;
         try {
@@ -458,9 +494,10 @@ export function startGoogleTransport(port = DEFAULT_GOOGLE_PORT, deps = {}) {
             method: "POST",
             headers: gatewayHeaders(accessToken),
             body: JSON.stringify(envelope),
-            signal: AbortSignal.timeout(stream ? 900_000 : 300_000),
+            signal: AbortSignal.any([gone.signal, AbortSignal.timeout(stream ? 900_000 : 300_000)]),
           });
         } catch (error) {
+          if (gone.signal.aborted) return;
           lastStatus = 502;
           lastText = redactSecrets(String(error?.message || error));
           log(`account ${account.email || account.id}: request failed: ${lastText}`);
@@ -481,7 +518,13 @@ export function startGoogleTransport(port = DEFAULT_GOOGLE_PORT, deps = {}) {
         }
         if (!stream) {
           const payload = await response.json().catch(() => ({}));
-          const { text, toolCalls } = chunkToDelta(payload);
+          const failure = failureIn(payload);
+          if (failure) {
+            res.writeHead(502, { "content-type": "application/json" });
+            res.end(JSON.stringify({ error: { message: failure } }));
+            return;
+          }
+          const { text, toolCalls, finish } = chunkToDelta(payload);
           res.writeHead(200, { "content-type": "application/json" });
           res.end(
             JSON.stringify({
@@ -497,7 +540,7 @@ export function startGoogleTransport(port = DEFAULT_GOOGLE_PORT, deps = {}) {
                     content: text || null,
                     ...(toolCalls.length ? { tool_calls: toolCalls } : {}),
                   },
-                  finish_reason: toolCalls.length ? "tool_calls" : "stop",
+                  finish_reason: finish === "max_tokens" ? "length" : toolCalls.length ? "tool_calls" : "stop",
                 },
               ],
             }),
@@ -510,79 +553,59 @@ export function startGoogleTransport(port = DEFAULT_GOOGLE_PORT, deps = {}) {
           connection: "keep-alive",
         });
         const id = `chatcmpl-${randomUUID()}`;
-        let finishSeen = "";
-        let usage = null;
-        let buffer = "";
-        const decoder = new TextDecoder();
-        for await (const bytes of response.body) {
-          buffer += decoder.decode(bytes, { stream: true });
-          // The gateway separates frames with CRLF pairs; accept both forms.
-          buffer = buffer.replace(/\r\n/g, "\n");
-          let boundary = buffer.indexOf("\n\n");
-          while (boundary >= 0) {
-            const frame = buffer.slice(0, boundary);
-            buffer = buffer.slice(boundary + 2);
-            // A chunk often begins with the leftover blank line of the frame before it.
-            buffer = buffer.replace(/^\n+/, "");
-            const dataLine = frame.split("\n").find((line) => line.trim().startsWith("data:"));
-            const raw = dataLine ? dataLine.slice(5).trim() : "";
-            if (raw && raw !== "[DONE]") {
-              let payload;
-              try {
-                payload = JSON.parse(raw);
-              } catch {
-                payload = null;
-              }
-            if (payload) {
-                const { text, toolCalls, finish, usage: chunkUsage } = chunkToDelta(payload);
-                if (chunkUsage) usage = chunkUsage;
-                if (finish) finishSeen = finish;
-                if (text || toolCalls.length) {
-                  sse(res, {
-                    id,
-                    object: "chat.completion.chunk",
-                    created: Math.floor(Date.now() / 1000),
-                    model: body.model,
-                    choices: [
-                      {
-                        index: 0,
-                        delta: {
-                          ...(text ? { content: text } : {}),
-                          ...(toolCalls.length
-                            ? { tool_calls: toolCalls.map((call, index) => ({ index, ...call })) }
-                            : {}),
-                        },
-                        finish_reason: null,
-                      },
-                    ],
-                  });
-                }
-              }
-            }
-            boundary = buffer.indexOf("\n\n");
-          }
-        }
-        sse(res, {
+        const send = (delta, finishReason = null, more = {}) => sse(res, {
           id,
           object: "chat.completion.chunk",
           created: Math.floor(Date.now() / 1000),
           model: body.model,
-          choices: [{ index: 0, delta: {}, finish_reason: finishSeen === "max_tokens" ? "length" : "stop" }],
-          ...(usage ? { usage } : {}),
-        });        sse(res, "[DONE]");
+          choices: [{ index: 0, delta, finish_reason: finishReason }],
+          ...more,
+        });
+        let finish = "";
+        let failure = "";
+        let usage = null;
+        // Counted over the whole reply: the engine joins the arguments of calls
+        // that share an index, and each frame carries its own calls.
+        let calls = 0;
+        for await (const payload of gatewayFrames(response.body)) {
+          failure = failureIn(payload);
+          if (failure) break;
+          const chunk = chunkToDelta(payload);
+          if (chunk.usage) usage = chunk.usage;
+          if (chunk.finish) finish = chunk.finish;
+          if (!chunk.text && !chunk.toolCalls.length) continue;
+          send({
+            ...(chunk.text ? { content: chunk.text } : {}),
+            ...(chunk.toolCalls.length ? { tool_calls: chunk.toolCalls.map((call) => ({ index: calls++, ...call })) } : {}),
+          });
+        }
+        // "connection closed" is what the engine reads as a cut connection.
+        if (!failure && !finish) failure = "connection closed before Gemini finished its reply";
+        if (failure) {
+          log(`account ${account.email || account.id}: ${failure}`);
+          sse(res, { error: { message: failure } });
+        } else {
+          send({}, finish === "max_tokens" ? "length" : calls ? "tool_calls" : "stop", usage ? { usage } : {});
+        }
+        sse(res, "[DONE]");
         res.end();
         return;
       }
       res.writeHead(lastStatus || 502, { "content-type": "application/json" });
       res.end(JSON.stringify({ error: { message: `Every Google account failed. Last: ${lastText}` } }));
     } catch (error) {
-      log(`unexpected: ${redactSecrets(String(error?.message || error))}`);
-      try {
-        if (!res.headersSent) res.writeHead(500, { "content-type": "application/json" });
-        res.end(JSON.stringify({ error: { message: redactSecrets(String(error?.message || error)) } }));
-      } catch {
-        /* nothing else to try */
+      if (gone.signal.aborted) return;
+      const message = redactSecrets(String(error?.message || error));
+      log(`unexpected: ${message}`);
+      if (res.headersSent) {
+        const cut = error?.name === "TimeoutError" ? "provider request timed out after 15 minutes" : `connection closed by Google: ${message}`;
+        sse(res, { error: { message: cut } });
+        sse(res, "[DONE]");
+      } else {
+        res.writeHead(500, { "content-type": "application/json" });
+        res.write(JSON.stringify({ error: { message } }));
       }
+      res.end();
     }
   });
   return server;

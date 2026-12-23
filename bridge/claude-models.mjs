@@ -53,23 +53,52 @@ export const FAMILY_FACTS = [
   // are 2x base ($16/MTok). Source: platform.claude.com prompt-caching table.
   { test: /^claude-fable-5-2/, contextWindow: 1_000_000, maxTokens: 128_000, cost: { input: 8, output: 40, cacheRead: 0.2, cacheWrite: 10, cacheWrite1h: 16 }, thinking: "adaptive-always" },
   { test: /^claude-fable-5-1/, contextWindow: 1_000_000, maxTokens: 128_000, cost: { input: 10, output: 50, cacheRead: 0.25, cacheWrite: 12.5 }, thinking: "adaptive-always" },
-  { test: /^claude-fable-5(?!-)/, contextWindow: 1_000_000, maxTokens: 128_000, cost: { input: 10, output: 50, cacheRead: 0.25, cacheWrite: 12.5 }, thinking: "adaptive-always" },
-  { test: /^claude-opus-5-5/, contextWindow: 1_000_000, maxTokens: 128_000, cost: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 }, thinking: "adaptive-always" },
+  { test: /^claude-fable-5(?!-)/, contextWindow: 1_000_000, maxTokens: 128_000, cost: { input: 10, output: 50, cacheRead: 1, cacheWrite: 12.5 }, thinking: "adaptive-always" },
+  { test: /^claude-opus-5-[56]/, contextWindow: 1_000_000, maxTokens: 128_000, cost: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 }, thinking: "adaptive-always" },
   { test: /^claude-opus-5(?!-)/, contextWindow: 1_000_000, maxTokens: 128_000, cost: { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 }, thinking: "adaptive" },
   { test: /^claude-opus-4-[78]/, contextWindow: 1_000_000, maxTokens: 128_000, cost: { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 }, thinking: "adaptive", effort: "xhigh" },
   { test: /^claude-opus-4-6/, contextWindow: 1_000_000, maxTokens: 128_000, cost: { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 }, thinking: "adaptive", effort: "high" },
   { test: /^claude-opus-4-5/, contextWindow: 200_000, maxTokens: 64_000, cost: { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 }, thinking: "enabled", effort: "high" },
-  { test: /^claude-sonnet-5-5/, contextWindow: 1_000_000, maxTokens: 128_000, cost: { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 }, thinking: "adaptive" },
-  { test: /^claude-sonnet-5(?!-)/, contextWindow: 1_000_000, maxTokens: 128_000, cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 }, thinking: "adaptive" },
+  { test: /^claude-sonnet-5-[56]/, contextWindow: 1_000_000, maxTokens: 128_000, cost: { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 }, thinking: "adaptive" },
+  { test: /^claude-sonnet-5(?!-)/, contextWindow: 1_000_000, maxTokens: 128_000, cost: { input: 2, output: 10, cacheRead: 0.2, cacheWrite: 2.5 }, thinking: "adaptive" },
   { test: /^claude-sonnet-4-6/, contextWindow: 1_000_000, maxTokens: 128_000, cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 }, thinking: "adaptive", effort: "high" },
   { test: /^claude-haiku-5-5/, contextWindow: 1_000_000, maxTokens: 128_000, cost: { input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite: 0.125 }, thinking: "adaptive" },
-  { test: /^claude-haiku-4-5/, contextWindow: 200_000, maxTokens: 64_000, cost: { input: 1, output: 5, cacheRead: 0.1, cacheWrite: 1.25 }, thinking: "enabled", effort: "high" },
+  { test: /^claude-haiku-4-5/, contextWindow: 200_000, maxTokens: 64_000, cost: { input: 1, output: 5, cacheRead: 0.1, cacheWrite: 1.25 }, thinking: "enabled", effort: null },
 ];
 
+export const SNAPSHOT_FILE = process.env.FLASH_CLAUDE_MODELS_SNAPSHOT
+  || path.join(process.env.FLASH_CLAUDE_ACCOUNTS || path.join(import.meta.dirname, "claude-accounts"), "claude-models.json");
+let listed = { mtimeMs: -1, models: new Map() };
+
+/** What Anthropic published for a model, from the last synced list. */
+function publishedModel(id) {
+  try {
+    const { mtimeMs } = fs.statSync(SNAPSHOT_FILE);
+    if (mtimeMs !== listed.mtimeMs) {
+      listed = { mtimeMs, models: new Map(readSnapshot(SNAPSHOT_FILE).models.map((m) => [m.id, m])) };
+    }
+  } catch { return null; }
+  return listed.models.get(id) || null;
+}
+
+/**
+ * A model's size comes from Anthropic's list when it is there. A model newer
+ * than the table above used to be treated as a 200K one: Opus 5.6 lost old tool
+ * output at a fifth of its real window.
+ */
 export function factsFor(modelId) {
   const id = String(modelId || "");
-  const hit = FAMILY_FACTS.find((f) => f.test.test(id));
-  return hit ? { contextWindow: hit.contextWindow, maxTokens: hit.maxTokens, cost: hit.cost, thinking: hit.thinking, effort: hit.effort || "xhigh" } : { contextWindow: 200_000, maxTokens: 64_000, cost: null, thinking: "adaptive", effort: "xhigh" };
+  const family = FAMILY_FACTS.find((f) => f.test.test(id));
+  const published = publishedModel(id);
+  const noXhigh = Array.isArray(published?.levels) && !published.levels.includes("xhigh");
+  return {
+    contextWindow: published?.contextWindow || family?.contextWindow || 200_000,
+    maxTokens: published?.maxTokens || family?.maxTokens || 64_000,
+    cost: family?.cost || null,
+    thinking: family?.thinking || "adaptive",
+    // The highest level it takes below max; null when it takes none.
+    effort: family?.effort === null ? null : family?.effort || (noXhigh ? "high" : "xhigh"),
+  };
 }
 
 /** "Claude Fable 5.2" -> "Fable 5.2" (the picker label the other rows use). */

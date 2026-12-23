@@ -194,6 +194,8 @@ pub(crate) struct RouteHealth {
     /// `model_configs.display_name` by the turn that resolves a chain and is
     /// kept here only so the read-only route-health endpoint can show it.
     labels: Mutex<HashMap<String, String>>,
+    /// The saved table is read once: later it is older than this one.
+    restored: std::sync::atomic::AtomicBool,
 }
 
 impl RouteHealth {
@@ -205,7 +207,7 @@ impl RouteHealth {
     /// chain, so a fresh process (an engine swap, a restart) starts knowing
     /// which accounts are dry instead of spending a 402 to find out again.
     pub(crate) fn restore(&self, stored: &std::collections::BTreeMap<String, crate::store::PersistedCooldown>, now_ms: u64) {
-        if stored.is_empty() {
+        if self.restored.swap(true, std::sync::atomic::Ordering::AcqRel) || stored.is_empty() {
             return;
         }
         let mut routes = self
@@ -667,29 +669,6 @@ pub(crate) fn named_reset(message: &str) -> Option<Duration> {
     counted.then_some(total).filter(|total| !total.is_zero())
 }
 
-/// A standalone 3-digit status code, so `[400002]` and a body's `402` are not
-/// read as the response's status.
-pub(crate) fn status_token(head: &str, code: &str) -> bool {
-    let bytes = head.as_bytes();
-    let mut from = 0;
-    while let Some(offset) = head[from..].find(code) {
-        let start = from + offset;
-        let end = start + code.len();
-        let before_ok = start == 0 || !bytes[start - 1].is_ascii_digit();
-        let after_ok = end >= bytes.len() || !bytes[end].is_ascii_digit();
-        if before_ok && after_ok {
-            // Only a status-shaped occurrence: the code followed by a space and
-            // a capitalised reason, or the end of the head.
-            let rest = &head[end..];
-            if rest.is_empty() || rest.starts_with(' ') {
-                return true;
-            }
-        }
-        from = end;
-    }
-    false
-}
-
 fn shorten(message: &str) -> String {
     message.trim().chars().take(200).collect()
 }
@@ -839,9 +818,6 @@ mod tests {
             None,
             "a body's 402 is not this response's status"
         );
-        assert!(status_token("openai chat 402 payment required", "402"));
-        assert!(!status_token("openai chat [400002] invalid", "402"));
-        assert!(!status_token("openai chat 4020 invalid", "402"));
     }
 
     /// Measured 2026-11-18: 45 refusals named `trace_id` — a value this engine

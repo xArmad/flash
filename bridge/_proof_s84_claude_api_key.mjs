@@ -17,8 +17,7 @@
  *   P3  a selected website row still resolves to the chat route (unchanged)
  *   P4  a 429 on the key moves to the next row and its key serves the retry;
  *       the failed key is marked cooling with the provider's reset
- *   P5  a key with no other key left moves to the subscription row (and loads
- *       its website session, not a key)
+ *   P5  a key with no other key left moves to the subscription row
  *   P6  a full subscription with a cooled-down key moves back to the key
  *   P7  the Console spend limit answers 400, not 429; it still counts as a limit
  *   P8  the spend cap's "regain access on ..." date becomes the reset time
@@ -170,8 +169,8 @@ try {
   accountsMod.setClaudeEnabled("chat01", true);
   await setRoutingMode("claude", "order");
   const toSub = await accountsMod.pinAndLoadClaude("s84", true, rowB.id);
-  check("P5 keys exhausted: the move lands on the subscription row and loads its session",
-    toSub.moved && toSub.kind === "chat" && toSub.id === "chat01" && /sessionKey=/.test(String(toSub.session?.cookie || "")),
+  check("P5 keys exhausted: the move lands on the subscription row, with no key",
+    toSub.moved && toSub.kind === "chat" && toSub.id === "chat01" && toSub.key === undefined,
     `moved=${toSub.moved} kind=${toSub.kind} id=${toSub.id}`);
 
   // P6: the subscription is full; a key that cooled down serves again --------

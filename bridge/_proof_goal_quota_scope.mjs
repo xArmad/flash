@@ -64,7 +64,7 @@ check("Q4 a non-quota failure is never a quota pause", () => {
   // No structured verdict and a message that is not quota-shaped.
   const judge = failingJudge({ message: "ENOENT: judge script missing" });
   const out = h.runOnce({ conversationId: chat, payload: { status: "success", transcript: "work", generation_id: "g1", workspace_roots: [WS] }, judgeCmd: judge });
-  assert.equal(String(out?.followup_message || ""), "", "it spoke instead of recording a failure");
+  assert.match(out.followup_message, /The judge could not check the last turn/);
   assert.notEqual(g.readGoal(chat).status, "paused", "a missing judge paused the goal as quota");
   assert.notEqual(g.readGoal(chat).pausedReason, "judge-quota", "a missing judge was called quota exhaustion");
 });

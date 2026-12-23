@@ -1,4 +1,6 @@
 /**
+ * @proof-kind offline
+ *
  * The Flash switch, run against a fake extension host.
  *
  * What this proves, in the order the owner meets it:
@@ -55,8 +57,20 @@ const setOn = (on) => {
 // --- fake spawn -----------------------------------------------------------
 const spawned = [];
 const actions = () => spawned.map((child) => child.action);
+const DOCTOR = join(bridgeDir, "flash-doctor.mjs");
+writeFileSync(DOCTOR, "// stub; never started by this file\n");
+let doctorRuns = 0;
 function fakeSpawn(command, args) {
   const child = new EventEmitter();
+  if (args.includes(DOCTOR)) {
+    doctorRuns += 1;
+    child.stdout = new EventEmitter();
+    setImmediate(() => {
+      child.stdout.emit("data", JSON.stringify({ findings: [{ ok: false, says: "The provider host is not answering", fix: "Press Start again" }] }));
+      child.emit("exit", 0);
+    });
+    return child;
+  }
   child.command = command;
   child.action = args[args.length - 1];
   child.killed = false;
@@ -330,6 +344,8 @@ results.lastClickWins = actions().slice(-2).join(",");
 
 // 4. a script that never exits still answers ------------------------------
 setOn(false);
+const checksBefore = doctorRuns;
+const warningsBefore = warnings.length;
 const hung = command("flash.toggle")();
 await tick(40);
 const hungRun = spawned.at(-1);
@@ -343,7 +359,9 @@ assert.equal(hungCode, 1);
 // The extension asks the script what is up (`status`), keeps the owner's
 // switch, and says what is not running, on the pill and in a warning.
 assert.equal(actions().at(-1), "status", "after a failed start the script is asked for the state");
-assert.ok(warnings.some((w) => w.startsWith("Flash is on but not running.")), `the owner is told it is not running and why: ${JSON.stringify(warnings.slice(-2))}`);
+await tick();
+assert.equal(doctorRuns - checksBefore, 1, "a failed start runs Flash's own checks");
+assert.deepEqual(warnings.slice(warningsBefore), ["Flash is not ready: The provider host is not answering. Press Start again"], "the owner is told it is not running and why");
 assert.ok(!warnings.includes("Flash did not switch."), "the old reason-less toast is gone");
 assert.equal(existsSync(flag), true, "a failed start leaves the switch where the owner put it");
 assert.match(statusItem.text, /Flash not running/, "the pill says Flash is not running");

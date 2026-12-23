@@ -10,8 +10,23 @@
  * therefore prove the judge's side of that contract: what it sends, how it
  * reads every answer shape, how it bounds time, and that no key leaks.
  */
+import fs from "node:fs";
 import http from "node:http";
+import os from "node:os";
+import path from "node:path";
 import { spawn } from "node:child_process";
+
+/**
+ * A Claude model list for FLASH_CLAUDE_MODELS_SNAPSHOT. A Claude judge refuses
+ * to run without a published output limit, and the real list exists only on a
+ * machine that has synced it: release runs 89 to 128 failed on GitHub for that
+ * reason while the same proofs passed here.
+ */
+export function fakeClaudeModels(models = [{ id: "claude-haiku-5-5", maxTokens: 64000 }]) {
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "flash-proof-models-")), "claude-models.json");
+  fs.writeFileSync(file, JSON.stringify({ models }));
+  return file;
+}
 
 /**
  * Run a node script asynchronously. A proof that hosts the fake engine in its
@@ -40,6 +55,7 @@ export function fakeEngine(handler, { external = { enabled: true, api_key: ENGIN
     req.on("data", (c) => { raw += c; });
     req.on("end", () => {
       if (req.url.startsWith("/__byok-api__/api/settings/external-api")) {
+        if (req.method === "PUT") Object.assign(external, JSON.parse(raw));
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify(external));
         return;

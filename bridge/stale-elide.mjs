@@ -52,6 +52,8 @@
 // 100k token-bearing chars is about the same real tail as the old 140k
 // (which was ~23% thinking chars), so recent context kept verbatim is
 // unchanged; only older, already-acted-on output is trimmed further.
+import { contextChars, imageExcess } from "./output-room.mjs";
+
 export const KEEP_TAIL_CHARS = 100_000; // ~28k tokens of recent history, untouched
 export const JUMP_CHARS = 120_000; // ~33k tokens of stale tool output per jump
 export const MIN_RESULT_CHARS = 800;
@@ -94,7 +96,7 @@ export function shouldElideForWindow({
   const floor = Math.floor(window * fraction);
   let chars = Number(extraChars) || 0;
   try {
-    chars += JSON.stringify(messages || []).length;
+    chars += contextChars(messages);
   } catch {
     return { should: true, estimate: Infinity, floor, window, fraction };
   }
@@ -182,7 +184,7 @@ const sizeReplacer = (key, value) => {
   return value;
 };
 function messageChars(msg) {
-  try { return JSON.stringify(msg, sizeReplacer)?.length || 0; } catch { return 0; }
+  try { return (JSON.stringify(msg, sizeReplacer)?.length || 0) - imageExcess([msg]); } catch { return 0; }
 }
 export { messageChars as tokenBearingChars };
 
@@ -222,16 +224,14 @@ export function elisionBoundary(messages, opts = {}) {
       pending = 0;
     }
   }
-  // Never cut between an assistant tool_use and its tool_result reply: move
-  // the boundary to a user message that does not start with tool results.
-  while (b > 0 && b < n) {
-    const m = messages[b];
-    const startsWithResult = m?.role === "user" && Array.isArray(m.content) && m.content[0]?.type === "tool_result";
-    if (m?.role === "user" && !startsWithResult) break;
-    b -= 1;
-  }
+  // Never cut between a tool_use and its result. The boundary may fall inside a
+  // task: moving it back to the last request meant one long task (900 calls
+  // after a single message) was never trimmed at all.
+  while (b > 0 && startsWithResult(messages[b])) b -= 1;
   return b;
 }
+
+const startsWithResult = (message) => message?.role === "user" && message.content?.[0]?.type === "tool_result";
 
 function elideBlock(block, toolNames, stats, p) {
   if (!block || typeof block !== "object") return block;
@@ -299,13 +299,17 @@ export function elideStale(messages, opts = {}) {
       for (const b of m.content) if (b?.type === "tool_use" && b.id) toolNames.set(b.id, String(b.name || ""));
     }
   }
+  // The API wants the thinking of the task it is still working on, so thinking
+  // is dropped only up to the last request before the boundary.
+  let task = boundary;
+  while (task > 0 && (messages[task]?.role !== "user" || startsWithResult(messages[task]))) task -= 1;
   const out = messages.slice();
   for (let i = 0; i < boundary; i += 1) {
     const m = out[i];
     if (!Array.isArray(m?.content)) continue;
     let content = [];
     for (const blk of m.content) {
-      if (m.role === "assistant" && (blk?.type === "thinking" || blk?.type === "redacted_thinking")) {
+      if (i < task && m.role === "assistant" && (blk?.type === "thinking" || blk?.type === "redacted_thinking")) {
         stats.thinking += 1;
         stats.saved += thinkingSavings(blk);
         continue;

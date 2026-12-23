@@ -61,15 +61,6 @@ impl FailureKind {
         self.cooldown_class().is_some()
     }
 
-    /// Whether another row of the chain could serve this answer. A rate limit
-    /// is deliberately excluded: it belongs to the load on one row right now
-    /// and clears on that row, so hopping only spreads the same 429.
-    pub(crate) fn advances_chain(self) -> bool {
-        matches!(
-            self,
-            Self::Quota | Self::Balance | Self::Auth | Self::Region | Self::Upstream
-        )
-    }
 }
 
 /// One provider answer, in the shape both the route policy and the owner text
@@ -218,9 +209,13 @@ pub(crate) fn classify_failure(
         // `trace_id`, a value this engine never sends, and the same stored
         // body answered 200 on the next route). No cooldown, still a hop.
         FailureKind::Upstream
+    } else if status == Some(402) {
+        // Before the request check: both providers' real 402 bodies also say
+        // `invalid_request_error`.
+        FailureKind::Balance
     } else if is_request_fault(&lower) {
         FailureKind::Request
-    } else if is_balance(&lower, status) {
+    } else if is_balance(&lower) {
         FailureKind::Balance
     } else if is_quota(&lower) {
         FailureKind::Quota
@@ -240,34 +235,6 @@ pub(crate) fn classify_failure(
         retry_after_ms,
         message: message.chars().take(400).collect(),
     }
-}
-
-/// The route-owned question: should the health table park this row? It is the
-/// inverse of "this answer is the request's own fault"; a region block and an
-/// exhausted account are route facts, a gateway upstream fault is not. Kept
-/// public for the routing tests, which ask it directly.
-#[cfg(test)]
-pub(crate) fn is_route_refusal(error: &crate::Error, status: Option<u16>) -> bool {
-    classify_failure(error, status, None, "").kind.cools_route()
-}
-
-/// Kept for the pre-existing tests; it calls the one classifier. A plain 429
-/// is **not** a quota refusal: it is a rate limit on this row (see
-/// `FailureKind::advances_chain`).
-pub(crate) fn is_quota_refusal(error: &crate::Error) -> bool {
-    matches!(
-        classify_failure(error, None, None, "").kind,
-        FailureKind::Balance | FailureKind::Quota
-    )
-}
-
-/// Kept for the pre-existing tests; it calls the one classifier.
-pub(crate) fn should_hand_over(error: &crate::Error, on_fallback: bool) -> bool {
-    let failure = classify_failure(error, None, None, "");
-    failure.kind.advances_chain()
-        || (on_fallback
-            && failure.kind == FailureKind::Request
-            && is_rejected_request(&failure.message))
 }
 
 /// The single decision. `retry_same_group` is the loop's "stay on this row";
@@ -297,6 +264,12 @@ pub(crate) fn decide(failure: &Failure, context: &DecisionContext<'_>) -> Decisi
                     hold_until_ms: None,
                     wait_ms: None,
                 };
+            }
+            // The row itself is live, so waiting for another row's cooldown would
+            // resend this request at once, for as long as that cooldown lasts
+            // (22,281 times in one turn, 2026-12-16).
+            if failure.kind == FailureKind::Upstream {
+                return Decision::outcome(DecisionOutcome::Terminal);
             }
             exhausted_decision(context)
         }
@@ -526,11 +499,11 @@ pub(crate) fn log_terminal(reason: &str, call_id: &str, error: &crate::Error) {
     );
 }
 
-fn status_in_head(head: &str) -> Option<u16> {
-    ["402", "429", "401", "403", "400", "500", "502", "503"]
-        .into_iter()
-        .find(|code| crate::provider::route_health::status_token(head, code))
-        .and_then(|code| code.parse().ok())
+/// The HTTP status in an adapter's label ("openai chat 402 payment required").
+pub(crate) fn status_in_head(head: &str) -> Option<u16> {
+    head.split(' ')
+        .filter_map(|word| word.parse().ok())
+        .find(|code| (400..600).contains(code))
 }
 
 fn gateway_code(lower: &str) -> Option<String> {
@@ -573,9 +546,8 @@ fn is_upstream(lower: &str) -> bool {
     crate::provider::is_upstream_fault(lower)
 }
 
-fn is_balance(lower: &str, status: Option<u16>) -> bool {
-    status == Some(402)
-        || [
+fn is_balance(lower: &str) -> bool {
+    [
             "insufficient balance",
             "insufficient_quota",
             "insufficient credit",
@@ -712,12 +684,6 @@ mod tests {
             (DEFAULT_RATE_LIMIT_WAIT_MS..DEFAULT_RATE_LIMIT_WAIT_MS + 250).contains(&wait),
             "default a few seconds with jitter: {wait}"
         );
-        assert!(!should_hand_over(
-            &crate::Error::Provider(
-                "OpenAI Chat 429 Too Many Requests: rate limit exceeded".into()
-            ),
-            true
-        ));
     }
 
     /// F16(b): the runtime path handed `route_health::refused` a

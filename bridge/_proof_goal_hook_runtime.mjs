@@ -8,7 +8,7 @@
  *   A1  one stop handed to two hook processes answers ONCE, not twice
  *   A2  a chat whose payload has only session_id is judged on every turn
  *   A3  statuses Cursor spells differently (aborted_by_user, error_partial) are
- *       not "ok": no prompt into a stopped or broken turn
+ *       not "ok": no prompt into a stopped turn, no verdict on a broken one
  *   A4  one continuous run is bounded, whatever loop_count the client sends
  *   A5  the judge sees the assistant's words for content-as-object rows, and a
  *       tool_result that is a list of blocks is text, not JSON
@@ -31,6 +31,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { answered, fakeEngine, runNode } from "./_fake_engine.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const box = fs.mkdtempSync(path.join(os.tmpdir(), "goal-hook-runtime-"));
@@ -103,14 +104,14 @@ await check("A2 session_id alone does not silence later turns", async () => {
   assert.equal(injected, 3, `only ${injected}/3 turns were answered (session_id is not a turn id)`);
 });
 
-await check("A3 an unfamiliar aborted/error status is never followed up", async () => {
+await check("A3 an unfamiliar aborted or error status is never judged", async () => {
   const chat = "cccc1111-2222-3333-4444-555555555555";
   g.startGoal(chat, "a third objective", { global: true, bound: chat });
   const j = judge(notMet);
-  for (const status of ["aborted_by_user", "error_partial", "user_cancelled", "generation_failed", "TIMEOUT"]) {
-    const out = h.runOnce({ conversationId: chat, payload: { status, transcript: "cut off mid sentence" }, judgeCmd: j });
-    assert.equal(out.followup_message, "", `it injected after a "${status}" turn`);
-  }
+  const after = (status) => h.runOnce({ conversationId: chat, payload: { status, transcript: "cut off mid sentence" }, judgeCmd: j }).followup_message;
+  for (const status of ["aborted_by_user", "user_cancelled"]) assert.equal(after(status), "", `it injected after a "${status}" turn`);
+  for (const status of ["error_partial", "generation_failed", "TIMEOUT"]) assert.match(after(status), /ended with an error/, status);
+  assert.equal(g.readGoal(chat).turnsEvaluated, 0, "a turn that did not finish was judged");
   assert.equal(h.turnStateOf({ status: "error_partial" }), "error");
   assert.equal(h.turnStateOf({ status: "aborted_by_user" }), "aborted");
   // The good spellings still pass, so nothing is over-blocked.
@@ -133,8 +134,8 @@ await check("A4 a run cannot inject without end", async () => {
   assert.equal(h.injectionsLastHour(chat), h.MAX_FOLLOWUPS_PER_HOUR, "the hour window miscounts");
   // A brand-new turn at the cap is refused, and says why.
   const out = h.runOnce({ conversationId: chat, payload: { status: "success", transcript: "one more turn", loop_count: 0, generation_id: "gen-cap-final" }, judgeCmd: j });
-  assert.equal(out.followup_message, "", "the cap did not stop an injection");
-  assert.match(g.readGoal(chat).skipReason, /prompts in the last hour/, `cap reason not recorded: "${g.readGoal(chat).skipReason}"`);
+  assert.match(out.followup_message, /^Goal paused:[\s\S]*prompts in the last hour/);
+  assert.equal(g.readGoal(chat).status, "paused", "the cap did not stop the run");
   // Below the cap, the same turn is answered (the cap does not block a real goal).
   fs.writeFileSync(ledger, `${now - 60_000}\t${chat}\n`, "utf8");
   g.clearGoal(chat);
@@ -160,22 +161,22 @@ await check("A6 BOM, CRLF and a marker far back in the file", async () => {
   assert.match(h.turnTextFrom({ transcript_path: f }), /BOM-CRLF-WORK/);
   // The newest marker 60 rows back is still the turn's status.
   const deep = path.join(box, "deep.jsonl");
-  const rows = [{ type: "turn_ended", status: "error" }];
+  const rows = [{ type: "turn_ended", status: "error", error: "User aborted request" }];
   for (let i = 0; i < 60; i += 1) rows.push({ role: "assistant", message: { content: [{ type: "text", text: `row ${i}` }] } });
   fs.writeFileSync(deep, rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
-  assert.equal(h.transcriptTurnStatus({ transcript_path: deep }), "error");
+  assert.ok(h.detectUserStop({ transcript_path: deep }), "a stop 60 rows back was missed");
 });
 
 await check("A7 a multi-chat transcript folder resolves to this chat", async () => {
   const conv = "eeee1111-2222-3333-4444-555555555555";
   const dir = path.join(box, "multi");
   fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(path.join(dir, "aaaa0000-0000-0000-0000-000000000000.jsonl"), `${JSON.stringify({ type: "turn_ended", status: "error" })}\n`);
+  fs.writeFileSync(path.join(dir, "aaaa0000-0000-0000-0000-000000000000.jsonl"), `${JSON.stringify({ type: "turn_ended", status: "error", error: "User aborted request" })}\n`);
   fs.writeFileSync(path.join(dir, `${conv}.jsonl`), `${JSON.stringify({ role: "assistant", message: { content: [{ type: "text", text: "MY CHAT WORK" }] } })}\n${JSON.stringify({ type: "turn_ended", status: "success" })}\n`);
   // The id may arrive as any of its shapes; all must find this chat, not "aaaa…".
   for (const idKey of ["conversation_id", "conversationId", "conversation"]) {
     const payload = { transcript_path: dir, [idKey]: idKey === "conversation" ? { id: conv } : conv };
-    assert.equal(h.transcriptTurnStatus(payload), "success", `${idKey} read the wrong file`);
+    assert.equal(h.detectUserStop(payload), "", `${idKey} read the wrong file`);
     assert.match(h.turnTextFrom(payload), /MY CHAT WORK/, `${idKey} read the wrong file`);
   }
 });
@@ -240,16 +241,20 @@ await check("A11 the shim never hangs and prints one object", async () => {
   assert.deepEqual(Object.keys(parsed), ["followup_message"]);
 });
 
-await check("A12 the judge choice is read inside the sandbox", async () => {
-  // A judge config inside the sandbox saying "deepseek" must be the one read; if
-  // the live file were read instead, this chat would be answered by whatever the
-  // owner has chosen outside.
-  const cfgFile = path.join(path.dirname(process.env.FLASH_GOAL_DIR), "goal-judge.json");
-  fs.mkdirSync(path.dirname(cfgFile), { recursive: true });
-  fs.writeFileSync(cfgFile, JSON.stringify({ judge: "deepseek", model: "deepseek-v4.1-flash", effort: "high" }), "utf8");
-  const source = fs.readFileSync(path.join(HERE, "goal-hook.mjs"), "utf8");
-  assert.ok(/path\.join\(path\.dirname\(goal\.goalDir\(\)\), "goal-judge\.json"\)/.test(source), "the judge config is not resolved beside the goals");
-  assert.ok(!/path\.join\(HERE, "state", "goal-judge\.json"\)/.test(source), "the hook still reads the live state folder");
+await check("A12 the judge chosen beside the goals is the one that is asked", async () => {
+  const chat = "abcd1111-2222-3333-4444-555555555555";
+  g.startGoal(chat, "an objective", { global: true, bound: chat });
+  fs.writeFileSync(path.join(box, "goal-judge.json"), JSON.stringify({ judge: "deepseek", model: "proof-model", effort: "low" }));
+  const engine = await fakeEngine(({ res }) => answered(res, notMet));
+  try {
+    await runNode(["--no-warnings", path.join(HERE, "goal-hook-entry.mjs")], {
+      env: { ...engine.env, FLASH_GOAL_JUDGE: "", USERPROFILE: box, HOME: box },
+      input: JSON.stringify({ conversation_id: chat, status: "success", generation_id: "gen-a12", transcript: "work" }),
+    });
+    assert.deepEqual([engine.asks[0]?.body.model, engine.asks[0]?.body.effort], ["proof-model", "low"]);
+  } finally {
+    await engine.close();
+  }
 });
 
 fs.rmSync(box, { recursive: true, force: true });

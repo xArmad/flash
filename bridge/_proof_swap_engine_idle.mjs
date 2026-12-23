@@ -244,6 +244,29 @@ await check("S18 when the supervisor starts the engine, it is let go only after 
   assert.deepEqual(m.events, ["reserve", "stop 100", "shrink", "clear", "drop original"]);
 });
 
+// 2026-12-23: the first shrink failed but its engine was installed, so asking
+// again ended at "nothing to swap" and the database would have stayed at 87 GB.
+await check("S19 a shrink still runs when the engine is already the newest build", async () => {
+  const same = (options) => { const m = machine(options); m.files.set("built", "MZ old"); return m; };
+  const plain = same();
+  assert.equal(await plain.swap(), 0);
+  untouched(plain);
+  const m = same({ shrink: () => "" });
+  assert.equal(await m.swap(), 0);
+  assert.deepEqual(m.events, ["reserve", "stop 100", "shrink", "start 200", "handoff 200", "drop original"]);
+  assert.deepEqual([...m.files.keys()].sort(), ["built", "live"], "leftover copies");
+});
+
+await check("S20 a restart that fails after a shrink does not mark the running build as broken", async () => {
+  const m = machine({ shrink: () => "" });
+  m.files.set("built", "MZ old");
+  m.startable = false;
+  assert.equal(await m.swap(), 3);
+  assert.equal(m.events.includes("undo shrink"), true);
+  assert.equal(m.files.get("live"), "MZ old");
+  assert.equal(m.files.has("live.failed"), false);
+});
+
 await check("S11 the command refuses to run without --approved, and an agent shell cannot run it", () => {
   const run = spawnSync(process.execPath, [path.join(HERE, "_swap_engine_idle.mjs")], { windowsHide: true, encoding: "utf8" });
   assert.equal(run.status, 64);

@@ -47,7 +47,8 @@ keeps the newest 200 calls (`detailed_logging_keeps_only_the_newest_calls`). `_s
 the file while the engine is stopped, checks the copy and undoes it on failure (`shrink-db.mjs`, D1-D6). **Not yet done on
 the owner's file:** the run of 16:21Z installed the engine (`048858A5`) but left the 87 GB file as it was, because another
 program kept the database open for the 10 s it waited; which one is not known. It now waits 45 s, and no longer gives up
-on the "disk I/O error" Windows gives for a moment after a program is stopped (D6).
+on the "disk I/O error" Windows gives for a moment after a program is stopped (D6). `--shrink-db` also runs when the engine
+is already the newest build; it used to end at "nothing to swap" (S19, S20).
 
 **Proofs.** Ten proofs were skipped by every default run on a guess from their text; two of them asserted behaviour that
 was changed on purpose, one had been red on committed code. All ten run now. Offline proofs get their own account,

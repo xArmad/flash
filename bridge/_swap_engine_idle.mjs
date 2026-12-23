@@ -101,7 +101,8 @@ export async function runSwap(deps) {
   const stagedHash = fs.hash(paths.built);
   const liveHash = fs.exists(paths.vendor) ? fs.hash(paths.vendor) : "";
   log(`built sha256=${stagedHash} live sha256=${liveHash || "(none)"}`);
-  if (stagedHash === liveHash) {
+  const sameBuild = stagedHash === liveHash;
+  if (sameBuild && !config.whileStopped) {
     log("built binary is already the live binary — nothing to swap");
     return 0;
   }
@@ -266,6 +267,8 @@ export async function runSwap(deps) {
   try {
     fs.rename(paths.vendor, paths.failed);
     fs.rename(paths.previous, paths.vendor);
+    // The same build served until now, so the build is not what failed.
+    if (sameBuild) fs.remove(paths.failed);
   } catch (error) {
     alert(`could not put the previous engine back (${why(error)}); it is kept at ${paths.previous}`);
     return 3;

@@ -53,6 +53,8 @@ on the "disk I/O error" Windows gives for a moment after a program is stopped (D
 was changed on purpose, one had been red on committed code. All ten run now. Offline proofs get their own account,
 routing and database paths (`proof-sandbox.mjs`). The release runs the offline proofs and the engine's tests, with outside
 requests refused: 41 usage checks with made-up keys and 6 calls to api2.cursor.sh came from one engine test run.
+The clean-install run failed on every release for want of a Cursor app on the runner; it now ignores the patch check
+there, as it did the extension check.
 **156/156 offline proofs, 657 engine tests, 0 undefined names**, from a clean copy of what is committed.
 
 **The whole map.**

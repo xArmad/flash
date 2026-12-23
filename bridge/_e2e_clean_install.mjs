@@ -115,8 +115,9 @@ await check("E7", "the doctor reports every check ok", async () => {
   const out = spawnSync(process.execPath, ["--no-warnings", path.join(bridge, "flash-doctor.mjs"), "--json"], { encoding: "utf8", timeout: 120_000 });
   const report = JSON.parse(out.stdout.trim().split(/\r?\n/).pop());
   fs.writeFileSync(path.join(os.tmpdir(), "flash-clean-doctor.json"), JSON.stringify(report, null, 2));
-  // A runner has no Cursor app, so the extension cannot be installed there.
-  const real = report.findings.filter((f) => !f.ok && f.id !== "extension");
+  // A runner has no Cursor app: no extension to install and no files to patch.
+  const needCursor = report.cursor.version ? [] : ["extension", "cursor-patches"];
+  const real = report.findings.filter((f) => !f.ok && !needCursor.includes(f.id));
   assert(real.length === 0, real.map((f) => `${f.id}: ${f.says}`).join("; "));
   return "ok";
 });

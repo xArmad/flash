@@ -1367,7 +1367,8 @@ export function followupFor(goal) {
         `${goal.lastReason || ""}\n` +
         `Nothing is wrong with the work or with you: the judge that verifies this goal is on a quota that is spent. ` +
         `Stop working on this goal for now. It goes on by itself after a turn in this chat once the judge answers again. ` +
-        `The owner can also switch the judge (node bridge/goal-judge.mjs claude|deepseek|qwen) or use /goal resume. ` +
+        `The owner can also give this chat another judge (node bridge/goal-judge.mjs chat claude|deepseek|qwen), change the ` +
+        `global one for every chat without its own (the same command without "chat"), or use /goal resume. ` +
         `Do not retry the judge and do not change the goal.`
       ).trim();
     }

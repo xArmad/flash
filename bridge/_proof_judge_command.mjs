@@ -354,5 +354,21 @@ await checkAsync("C16 the active judge row names the model actually judging (not
   assert.match(deepseekRow.label, /DeepSeek V4\.1 Flash 1214/, `deepseek row: ${deepseekRow.label}`);
 });
 
+// Since a chat can have its own judge (260), "Goal judge" alone reads as this chat's.
+await checkAsync("C17 the picker says it sets the global judge, and what that leaves alone", async () => {
+  const seen = [];
+  await judge.pickJudge({ readConfig: () => ({ judge: "claude", model: "claude-haiku-5-5", effort: "" }), writeConfig: (c) => c }, { showQuickPick: async (items, options) => { seen.push(options.title); return undefined; } });
+  const said = [];
+  await judge.judgeCommand({
+    readConfig: () => ({ judge: "claude", model: "claude-haiku-5-5", effort: "" }),
+    writeConfig: (c) => c,
+    showQuickPick: async (items) => items.find((i) => i.action === "judge" && i.value === "deepseek"),
+    showInformationMessage: async (t) => said.push(t),
+    showWarningMessage: async (t) => said.push(t),
+  });
+  assert.match(seen[0], /global/i);
+  assert.match(said.join(" "), /global/i);
+  assert.match(said.join(" "), /chats? (without|with) (its|their) own/i);
+});
 console.log(`judge command: ${pass}/${pass + fail} passed`);
 process.exitCode = fail ? 1 : 0;

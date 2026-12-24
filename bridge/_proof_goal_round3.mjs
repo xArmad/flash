@@ -167,6 +167,7 @@ await check("Q4 the follow-up clears the agent, names the way out, and never say
   assert.match(msg, /not a problem with the work|Nothing is wrong with the work/i, `the agent is not cleared: ${msg}`);
   assert.match(msg, /\/goal resume/, "the agent is not told how the work resumes");
   assert.match(msg, /goal-judge\.mjs/, "the agent is not told the owner can switch the judge");
+  assert.match(msg, /goal-judge\.mjs chat /, "a chat with its own judge is only told how to change the global one");
   assert.doesNotMatch(msg, /impossible/i, "the follow-up claims the goal is impossible");
   assert.doesNotMatch(msg, /your (fault|problem)/i, "the follow-up blames the agent");
 });

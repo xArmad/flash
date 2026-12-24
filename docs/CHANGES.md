@@ -1,5 +1,15 @@
 # Changes
 
+## 2026-12-24 - 267 (fix): a chat with its own judge is told how to change that one
+
+**Why.** Since 260 a chat can have its own judge, but two texts still spoke of one judge. When a judge ran out of quota, the paused
+goal named only the command for the global judge, which changes nothing in a chat that has its own. The picker said "Goal judge",
+although it sets the global one. DeepSeek found both while trying /self-review on its original version of 260.
+
+**What changed.** `goal.mjs` names the chat command first, then the global one. The picker in `flash-switch/judge.js` says "Global goal
+judge" and that chats with their own judge keep it (needs a window reload).
+
+**Proof.** `_proof_goal_round3` Q4 and `_proof_judge_command` C17, both red on the old texts. Offline 159/159.
 ## 2026-12-24 - 266 (trial, nothing shipped): making DeepSeek work better by instruction alone
 
 **Why.** Owner: "I want to make deepseek do the right thing already, think like you, work like you, write code like you."

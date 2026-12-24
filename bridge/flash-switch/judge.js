@@ -229,7 +229,7 @@ async function pickJudge(values = {}, options = {}) {
   ];
 
   const picked = await showQuickPick(items, {
-    title: "Flash: Goal judge",
+    title: "Flash: Global goal judge",
     placeHolder: `Current: ${summarize(cfg, labels)}`,
   });
   if (!picked || picked.action === "separator") return { action: null, config: cfg };
@@ -316,7 +316,7 @@ async function pickModel(current, { showQuickPick, readLabels } = {}) {
     value: c.id,
   }));
   const picked = await showQuickPick(items, {
-    title: "Flash: Goal judge model",
+    title: "Flash: Global goal judge model",
     placeHolder: "Pick the model that judges goals (type to filter by name or id)",
     matchOnDescription: true,
   });
@@ -358,22 +358,22 @@ async function judgeCommand(ui = {}, options = {}) {
   }
   if (!choice || !choice.action) return { ok: true, changed: false };
 
-  if (choice.action === "show") { await showInformationMessage(`Goal judge: ${choice.says}`); return { ok: true, changed: false }; }
+  if (choice.action === "show") { await showInformationMessage(`Global goal judge: ${choice.says}`); return { ok: true, changed: false }; }
   if (choice.action === "model") {
     const id = await pickModel(choice.config.model, { showQuickPick: ui.showQuickPick, readLabels: ui.readLabels });
     if (!id) return { ok: true, changed: false };
     const write = ui.writeConfig || writeConfig;
     const next = write({ ...choice.config, ...configForModel(choice.config, id) });
-    await showInformationMessage(`Goal judge: ${summarize(next)}. Takes effect on the next turn.`);
+    await showInformationMessage(`Global goal judge: ${summarize(next)}. Takes effect on the next turn of every chat without its own judge.`);
     return { ok: true, changed: true, config: next };
   }
   if (choice.action === "probe") {
     const result = await probe({ ...options, config: choice.config });
-    if (result.ok) await showInformationMessage(`The goal judge works: ${summarize(choice.config)}`);
-    else await showWarningMessage(`The goal judge does not work: ${result.why}`);
+    if (result.ok) await showInformationMessage(`The global goal judge works: ${summarize(choice.config)}`);
+    else await showWarningMessage(`The global goal judge does not work: ${result.why}`);
     return { ok: result.ok, probe: result };
   }
-  await showInformationMessage(`Goal judge: ${choice.says}. Takes effect on the next turn.`);
+  await showInformationMessage(`Global goal judge: ${choice.says}. Takes effect on the next turn of every chat without its own judge.`);
   return { ok: true, changed: true, config: choice.config };
 }
 

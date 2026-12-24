@@ -14,6 +14,8 @@
  *   S4  a genuine error is not a stop: the goal stays active
  *   S5  a clean turn is judged and followed up
  *   S6  a paused goal records WHY it stayed quiet, instead of returning in silence
+ *   S7  the owner's own message ended the turn: quiet, whichever status Cursor
+ *       names, and the goal goes on after the turn that answers it
  *
  * Usage: node bridge/_proof_goal_stop_vs_interrupt.mjs
  */
@@ -100,6 +102,17 @@ check("S6 a paused goal records why it stayed quiet, and stays quiet", () => {
   const why = String(g.readGoal("s6").skipReason);
   assert.match(why, /paused/i, `the paused goal recorded no reason: ${why}`);
   assert.match(why, /resume/i, `the reason does not say how to continue: ${why}`);
+});
+
+check("S7 a turn ended by the owner's own message sends no goal prompt beside it", () => {
+  for (const status of ["aborted", "error"]) {
+    const chat = `s7${status}`;
+    const { out, goal } = turn(chat, { payload: { status }, txStatus: "error", txReason: "new_message_submitted" });
+    assert.equal(out.followup_message, "", `${status}: a goal prompt went out beside the owner's message`);
+    assert.equal(goal.status, "active", `${status}: the owner's message paused the goal`);
+    const next = turn(chat, { payload: { status: "success", generation_id: `g7${status}` }, txStatus: "success", bind: false });
+    assert.match(next.out.followup_message, /Continue working/, `${status}: the goal did not go on afterwards`);
+  }
 });
 
 fs.rmSync(box, { recursive: true, force: true });

@@ -685,6 +685,9 @@ function runOnceCore({ conversationId, payload, judgeCmd } = {}) {
   }
   const ended = turnStateOf(payload);
   if (ended === "aborted") return skip("turn aborted");
+  // Cursor calls this "aborted" nearly always, but once it said "error". The
+  // turn that answers the owner's message drives the goal on.
+  if (ended === "error" && newestEndReason(payload) === "new_message_submitted") return skip("the owner sent a message");
 
   // `generation_id` names the turn. `session_id` names the chat and repeats on
   // every turn: used to tell turns apart, it silenced a goal after one answer.
@@ -892,9 +895,14 @@ export function isOwnerStopText(text) {
  * turn is at work, an older stop is not about this turn.
  */
 export function transcriptSaysStopped(payload) {
+  return isOwnerStopText(newestEndReason(payload));
+}
+
+/** Why the newest turn ended, as the transcript has it; "" while it is still at work. */
+function newestEndReason(payload) {
   const file = transcriptOf(payload);
   const turn = file ? turnsIn(file, 200000).filter((t) => t.status !== "open" || hasWork(t)).at(-1) : null;
-  return Boolean(turn) && turn.status !== "open" && isOwnerStopText(turn.reason);
+  return turn && turn.status !== "open" ? turn.reason : "";
 }
 
 /** The project this stop belongs to, from the payload Cursor sends. */

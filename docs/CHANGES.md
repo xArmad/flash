@@ -1,5 +1,19 @@
 # Changes
 
+## 2026-12-23 - 263 (fix): a message sent while a goal is running never gets a goal prompt beside it
+
+**Why.** Sending a message ends the running turn. The transcript records that as `error: new_message_submitted`, and since 259
+the stop hook answers an error with "pick the work up where it stopped".
+
+**Measured.** 102 turns on this machine ended this way, and the owner's own message came next every time. Cursor told the hook
+"aborted" for nearly all of them, which was already quiet; one stop of 2026-12-20 was logged as "error" and may have been the
+same case. With "error", a goal prompt went out beside the owner's message.
+
+**Change.** `goal-hook.mjs`: an "error" whose newest turn ended with `new_message_submitted` is skipped. The goal stays active,
+and the turn that answers the owner drives it on.
+
+**Proof.** `_proof_goal_stop_vs_interrupt.mjs` S7 (red before for "error"), 7/7. Offline proofs 158/158.
+
 ## 2026-12-23 - 262 (fix): a goal named as a file is that file, however it is written; offline proofs ignore leftover settings
 
 **Ask (owner).** "What can you do so that whatever model works on flash doesn't degrade it", then "make deepseek do the

@@ -1,5 +1,25 @@
 # Changes
 
+## 2026-12-24 - 266 (trial, nothing shipped): making DeepSeek work better by instruction alone
+
+**Why.** Owner: "I want to make deepseek do the right thing already, think like you, work like you, write code like you."
+
+**What was tried.** DeepSeek V4.1 Flash at max effort built four past requests again from the old code, two runs per variant. Checks
+used the result the way the owner would, and were written before the runs they judged.
+
+- **A working method in the task text** (list what must be true, use it by hand, fix what you notice): 10 and 11 of 13, against 10 and
+  10 without it. By the end of a long task it was no longer followed.
+- **One review message after "finished"**, which hints at nothing: judge per chat 10 to 13 and 11 to 12; long goals 12 to 12, then 13
+  and 13 once the message said the owner's words outrank an old test.
+- **The same message on goals that run for weeks**: 6 to 12 and 9 to 10 of 13, while the protections checked beside it (a waiting chat
+  is left alone, runaway and stuck goals stop) fell from 2 and 1 of 4 to 0 and 0. A rule to restore weakened protections brought
+  back some of them.
+- **Its last version as the only review, on model names that update**: both runs already had 12 of 12. Protections went from 5 to 6 of
+  8 in one run; the other gained one and lost one.
+
+**Decision.** The review is not sent automatically. The condition set beforehand was a gain without a new loss in both runs, and
+the last trial did not meet it. What a review finds is real (262 and 265 came out of this trial), but its diff needs checking for
+limits it removed.
 ## 2026-12-24 - 265 (fix): a bad answer from a provider no longer empties the picker
 
 **Why.** Found by running the provider host against a fake OpenCode and Anthropic on a fast clock. Nobody had reported it.

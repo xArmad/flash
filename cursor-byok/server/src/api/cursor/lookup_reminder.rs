@@ -6,7 +6,7 @@
 //! A reminder's place depends only on the messages before it, so it stays put
 //! while the chat grows and the provider's cached prefix survives.
 
-use crate::model::{ContentPart, ProjectedContent, ProjectedMessage, Role};
+use crate::model::{ContentPart, ProjectedContent, ProjectedMessage, Role, ToolCallContent};
 
 const FIRST_AFTER_ROUNDS: usize = 20;
 const REPEAT_EVERY_ROUNDS: usize = 5;
@@ -27,8 +27,9 @@ const LOOKUPS: &[&str] = &[
     "FetchMcpResource",
 ];
 
-/// Tools that move the task forward. Anything in neither list (Shell, MCP
-/// calls) can be either, so it does not count and does not reset the count.
+/// Tools that move the task forward. Anything in neither list (MCP calls, a
+/// command that does not only read) can be either, so it does not count and does
+/// not reset the count.
 const PROGRESS: &[&str] = &[
     "StrReplace",
     "Write",
@@ -42,6 +43,72 @@ const PROGRESS: &[&str] = &[
     "SwitchMode",
 ];
 
+const READING_COMMANDS: &[&str] = &[
+    "get-content",
+    "gc",
+    "cat",
+    "type",
+    "head",
+    "tail",
+    "sed",
+    "wc",
+    "rg",
+    "grep",
+    "findstr",
+    "select-string",
+    "get-childitem",
+    "gci",
+    "ls",
+    "dir",
+    "find",
+    "test-path",
+    "get-item",
+];
+
+const READING_GIT: &[&str] = &[
+    "log", "show", "diff", "status", "blame", "grep", "ls-files", "branch",
+];
+
+/// Whether a command's first step only reads; a `cd` before it does not count.
+/// The first step is enough: over 1,443 DeepSeek chats this made a reminder due
+/// after 0.5% of replies, and a wrong guess costs one reminder.
+fn only_reads(command: &str) -> bool {
+    for step in command.replace("&&", ";").split([';', '\n']) {
+        let step = match step.trim().split_once('=') {
+            Some((name, value)) if is_variable(name) => value,
+            _ => step,
+        };
+        let mut words = step
+            .trim_start_matches(|c: char| c.is_whitespace() || "(@&".contains(c))
+            .split_whitespace();
+        let first = words.next().unwrap_or_default().to_ascii_lowercase();
+        match first.as_str() {
+            "" | "cd" | "set-location" | "push-location" => {}
+            "git" => {
+                let verb = match words.next() {
+                    Some("-C") => words.nth(1),
+                    verb => verb,
+                };
+                return verb.is_some_and(|verb| READING_GIT.contains(&verb));
+            }
+            _ => return READING_COMMANDS.contains(&first.as_str()),
+        }
+    }
+    false
+}
+
+fn is_variable(name: &str) -> bool {
+    name.trim_end().strip_prefix('$').is_some_and(|name| {
+        name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == ':')
+    })
+}
+
+fn is_lookup(call: &ToolCallContent) -> bool {
+    LOOKUPS.contains(&call.name.as_str())
+        || call.name == "Shell"
+            && call.arguments["command"].as_str().is_some_and(only_reads)
+}
+
 /// Ids of the messages a reminder follows. Taken from the whole history, before
 /// any trim, so a moved cut does not move the reminders.
 pub(super) fn due_after(history: &[ProjectedMessage]) -> Vec<String> {
@@ -52,12 +119,11 @@ pub(super) fn due_after(history: &[ProjectedMessage]) -> Vec<String> {
         match &message.content {
             ProjectedContent::Parts(_) => rounds = 0,
             ProjectedContent::Assistant { text, calls, .. } => {
-                let used =
-                    |names: &[&str]| calls.iter().any(|call| names.contains(&call.name.as_str()));
+                let progressed = calls.iter().any(|call| PROGRESS.contains(&call.name.as_str()));
                 looked_up = false;
-                if !text.trim().is_empty() || used(PROGRESS) {
+                if !text.trim().is_empty() || progressed {
                     rounds = 0;
-                } else if used(LOOKUPS) {
+                } else if calls.iter().any(is_lookup) {
                     looked_up = true;
                     rounds += 1;
                 }
@@ -98,7 +164,7 @@ pub(super) fn insert(history: &mut Vec<ProjectedMessage>, due: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{ToolCallContent, ToolResultContent};
+    use crate::model::ToolResultContent;
 
     fn request() -> ProjectedMessage {
         ProjectedMessage {
@@ -178,8 +244,50 @@ mod tests {
         }
     }
 
+    fn shell(id: usize, command: &str) -> Vec<ProjectedMessage> {
+        let mut messages = round(id, "", &["Shell"]);
+        if let ProjectedContent::Assistant { calls, .. } = &mut messages[0].content {
+            calls[0].arguments = serde_json::json!({ "command": command });
+        }
+        messages
+    }
+
+    /// The runs of 2026-12-23 read files through the shell: their first edits came
+    /// at replies 50 and 52, and no reminder was ever due.
     #[test]
-    fn commands_neither_count_nor_reset() {
+    fn a_command_that_only_reads_is_a_lookup() {
+        for command in [
+            "Get-Content bridge\\goal.mjs -TotalCount 260",
+            "$lines = Get-Content docs\\CHANGES.md; $lines[180..485] -join \"\\n\"",
+            "(Get-Content src/a.ts).Count",
+            "cd C:\\repo; rg -n \"goal|judge\" src",
+            "cd /repo && git -C . log --oneline -5",
+            "git diff HEAD~1",
+        ] {
+            let mut history = lookups(19);
+            history.extend(shell(100, command));
+            assert_eq!(due_after(&history), ["result-100-0"], "{command}");
+        }
+    }
+
+    #[test]
+    fn a_command_that_does_something_is_not() {
+        for command in [
+            "cargo test",
+            "node bridge/_run_proofs.mjs --offline",
+            "cd C:\\repo; npm run build | Select-Object -Last 5",
+            "git commit -F message.txt",
+            "$t = [IO.File]::ReadAllText('a'); [IO.File]::WriteAllText('a', $t)",
+            "",
+        ] {
+            let mut history = lookups(19);
+            history.extend(shell(100, command));
+            assert!(due_after(&history).is_empty(), "{command}");
+        }
+    }
+
+    #[test]
+    fn other_commands_neither_count_nor_reset() {
         let mut history = lookups(19);
         history.extend((100..130).flat_map(|id| round(id, "", &["Shell"])));
         assert!(due_after(&history).is_empty());

@@ -1,5 +1,20 @@
 # Changes
 
+## 2026-12-24 - 264 (fix, engine): the "decide and make the first edit" reminder also counts files read through the shell
+
+**Why.** The reminder of 259 comes after 20 replies that only look things up, but it counted Read, Grep and the like, never
+Shell. Two DeepSeek runs of 2026-12-23 read files with `Get-Content` and `rg`; their first edits came at replies 50 and 52,
+and no reminder was ever due.
+
+**Change.** `lookup_reminder.rs`: a Shell call counts as a lookup when its first command only reads (`Get-Content`, `rg`,
+`git log` ...), after any `cd` or `$name =`. A command that does something still neither counts nor resets.
+
+**Measured by replay.** Those two runs would have been reminded at replies 20 and 21. Over 1,443 DeepSeek chats a reminder
+is due after 0.5% of replies, up from 0.3%; over 59 Claude chats, 19 times in 22,843. Visible text still resets the count, so a
+run that keeps writing short notes is not caught.
+
+**Proof.** `a_command_that_only_reads_is_a_lookup` (red before) and `a_command_that_does_something_is_not`; 659 engine tests.
+Live on the owner's machine since 03:04Z (`D3F4557B`) with no engine warning or error at the check that followed.
 ## 2026-12-23 - 263 (fix): a message sent while a goal is running never gets a goal prompt beside it
 
 **Why.** Sending a message ends the running turn. The transcript records that as `error: new_message_submitted`, and since 259

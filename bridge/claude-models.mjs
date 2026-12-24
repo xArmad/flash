@@ -157,6 +157,8 @@ export async function fetchClaudeModels(auth, { fetchImpl = fetch, timeoutMs = 1
         maxTokens: Number(m.max_tokens) || null,
         levels: claudeLevels(m.capabilities),
       }));
+    // Believed, an empty list would hide every Claude row.
+    if (!models.length) return { ok: false, models: [], status: res.status, error: "Anthropic's model list was empty" };
     return { ok: true, models, status: res.status, error: "" };
   } catch (error) {
     return { ok: false, models: [], status: 0, error: String(error?.message || error) };

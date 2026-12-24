@@ -241,6 +241,14 @@ await check("M7 an Anthropic rename reaches the existing row in place; the hash 
   assert.deepEqual(syncByokRows(db, blank, { now: 14 }).renamed, [], "no display name from Anthropic: keep the label");
 });
 
+await check("M8 an empty list from Anthropic is a failed read, so no Claude model leaves the picker", async () => {
+  for (const body of [{ data: [] }, {}, null]) {
+    const r = await fetchClaudeModels({ apiKey: "k" }, { fetchImpl: async () => ({ ok: true, status: 200, json: async () => body }) });
+    assert.equal(r.ok, false, JSON.stringify(body));
+    assert.ok(r.error);
+  }
+});
+
 await new Promise((r) => setTimeout(r, 50));
 db.close();
 server.close();

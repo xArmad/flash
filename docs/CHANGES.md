@@ -1,5 +1,20 @@
 # Changes
 
+## 2026-12-24 - 265 (fix): a bad answer from a provider no longer empties the picker
+
+**Why.** Found by running the provider host against a fake OpenCode and Anthropic on a fast clock. Nobody had reported it.
+
+- A provider answering 200 with no models hid all of that provider's rows, Claude's and OpenCode's alike.
+- An OpenCode answer that left a name out replaced the provider's name with one guessed from the model id.
+- `goCatalog` kept one list in memory, but the row sync reads two (Go and the main catalogue), so each pushed the other out and
+  both were fetched every minute instead of every 15; during an outage the last good list was lost the same way.
+- A list asked for before there was a key stayed "failed" for 15 minutes after the first key was added.
+
+**Change.** An empty list is a failed read, for both providers. A row keeps its words when the answer has no name. `goCatalog`
+remembers each list by its address, waits as long after a failed read as after a good one, and remembers nothing without a key.
+
+**Proof.** `_proof_go_naming.mjs` C11-C14 and `_proof_s86_claude_models.mjs` M8 (red before). In the simulation the host went from
+66 OpenCode reads an hour, and 107 in an outage, to under 20 in both. Offline proofs 158/158.
 ## 2026-12-24 - 264 (fix, engine): the "decide and make the first edit" reminder also counts files read through the shell
 
 **Why.** The reminder of 259 comes after 20 replies that only look things up, but it counted Read, Grep and the like, never

@@ -107,27 +107,35 @@ export async function fetchGoCatalog({ base = GO_BASE_URL, key = "", timeoutMs =
         go: m?.go || null,
       });
     }
-    return { ok: true, at: new Date().toISOString(), models, why: models.size ? "" : "catalogue was empty" };
+    // A provider with no models at all is a bad answer; believed, it would
+    // hide every row.
+    if (!models.size) return { ...empty, why: "catalogue was empty" };
+    return { ok: true, at: new Date().toISOString(), models, why: "" };
   } catch (error) {
     return { ...empty, why: `catalogue unreachable: ${String(error?.message || error).slice(0, 120)}` };
   }
 }
 
-let cached = null;
+/** base -> the last read. The row sync reads two bases every minute; one shared
+ * slot made each evict the other, so both were fetched every minute. */
+const cache = new Map();
 /**
  * The catalogue for `base`, remembered for `CATALOG_TTL_MS`. A caller passes
  * the key it already has; a read that fails leaves the last good catalogue in
- * place rather than falling back to a guess.
+ * place rather than falling back to a guess, and waits as long as a good one.
  */
 export async function goCatalog({ base = GO_BASE_URL, key = "", maxAgeMs = CATALOG_TTL_MS, force = false } = {}) {
   const now = Date.now();
-  if (!force && cached && cached.base === base && now - cached.atMs < maxAgeMs) return cached.value;
-  const value = await fetchGoCatalog({ base, key });
-  if (value.ok || !cached || cached.base !== base) cached = { base, atMs: now, value };
-  return cached.value;
+  const held = cache.get(base);
+  if (!force && held && now - held.atMs < maxAgeMs) return held.value;
+  const read = await fetchGoCatalog({ base, key });
+  const value = read.ok || !held ? read : held.value;
+  // Without a key nothing was asked, so the first key may ask at once.
+  if (key) cache.set(base, { atMs: now, value });
+  return value;
 }
 
-export function forgetGoCatalog() { cached = null; }
+export function forgetGoCatalog() { cache.clear(); }
 
 /**
  * What the picker calls `id`: the provider's name when the catalogue has one,

@@ -223,6 +223,7 @@ export function desiredGoRows(keys, { catalog = null, zen = null, models = GO_MO
       rows.push({
         hash: goRowHash(k.key, label, model.id),
         displayName: label,
+        named: Boolean(entry?.name),
         key: k.key,
         modelId: model.id,
         // The first account's row is the model the owner picks; the rest are
@@ -262,6 +263,7 @@ export function freeRowsForKeys(keys, { catalog = null, zen = null } = {}) {
     return {
       ...row,
       display,
+      named: Boolean(entry?.name),
       contextTokens: Number(entry?.context) || null,
       levels: goLevels(row.modelId, catalog, zen),
       tooltip: `${display} on OpenCode Go · ${row.tooltipSuffix}`,
@@ -343,6 +345,8 @@ export function reconcileGoRows(db, keys, { now = Date.now(), catalog = null, ze
   // flip an existing catalogue name back to that guess: the next good read
   // would flip it forward again, and the row would churn.
   const mayRename = Boolean(catalog?.ok);
+  /** An answer that leaves a model's name out is not a rename: the row keeps its words. */
+  const words = (row, have, label) => (row.named ? { label, tooltip: row.tooltip } : { label: have.display_name, tooltip: have.tooltip_data });
   for (const row of want) {
     const have = claim(row.modelId, row.key);
     const wantHidden = row.hidden === true;
@@ -353,9 +357,10 @@ export function reconcileGoRows(db, keys, { now = Date.now(), catalog = null, ze
       continue;
     }
     kept.add(have.model_hash);
+    const { label, tooltip } = words(row, have, row.displayName);
     const stale = mayRename && (
-      have.display_name !== row.displayName
-      || have.tooltip_data !== row.tooltip
+      have.display_name !== label
+      || have.tooltip_data !== tooltip
       || (have.context_window_tokens ?? null) !== row.context
       || Number(have.max_completion_tokens) !== row.output
       || have.group_name !== row.group
@@ -364,9 +369,9 @@ export function reconcileGoRows(db, keys, { now = Date.now(), catalog = null, ze
       || (have.reasoning_levels_json ?? null) !== row.levels
     );
     if (stale) {
-      settle.run(wantHidden ? 1 : 0, row.order, row.displayName, row.tooltip, row.context, row.output, row.group, row.levels, now, have.model_hash);
+      settle.run(wantHidden ? 1 : 0, row.order, label, tooltip, row.context, row.output, row.group, row.levels, now, have.model_hash);
       if (Boolean(have.hidden) !== wantHidden) (wantHidden ? out.hidden : out.shown).push(have.model_hash);
-      if (have.display_name !== row.displayName) out.renamed.push(have.model_hash);
+      if (have.display_name !== label) out.renamed.push(have.model_hash);
     } else {
       out.kept.push(have.model_hash);
     }
@@ -376,9 +381,10 @@ export function reconcileGoRows(db, keys, { now = Date.now(), catalog = null, ze
     if (have) {
       // Same rule as the paid rows: a free row's name is refreshed only from a
       // catalogue that answered. A free row is always visible.
+      const { label, tooltip } = words(row, have, row.display);
       const stale = mayRename && (
-        have.display_name !== row.display
-        || have.tooltip_data !== row.tooltip
+        have.display_name !== label
+        || have.tooltip_data !== tooltip
         || (have.context_window_tokens ?? null) !== row.contextTokens
         || (have.max_completion_tokens ?? null) !== row.outputTokens
         || have.group_name !== GO_GROUP
@@ -387,8 +393,8 @@ export function reconcileGoRows(db, keys, { now = Date.now(), catalog = null, ze
         || (have.reasoning_levels_json ?? null) !== row.levels
       );
       if (stale) {
-        settle.run(0, row.order, row.display, row.tooltip, row.contextTokens, row.outputTokens, GO_GROUP, row.levels, now, have.model_hash);
-        if (have.display_name !== row.display) out.renamed.push(have.model_hash);
+        settle.run(0, row.order, label, tooltip, row.contextTokens, row.outputTokens, GO_GROUP, row.levels, now, have.model_hash);
+        if (have.display_name !== label) out.renamed.push(have.model_hash);
         if (have.hidden) out.shown.push(have.model_hash);
       } else {
         out.kept.push(have.model_hash);

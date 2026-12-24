@@ -288,5 +288,68 @@ await check("C10 the free model follows the first account back to one it was on 
   assert.deepEqual(free.map((row) => row.api_key), [a.key]);
 });
 
+/** A provider's `/models` on loopback: `answer()` gives [status, data]; `asked` counts the reads. */
+async function modelsServer(answer) {
+  const http = await import("node:http");
+  const seen = { asked: 0 };
+  const server = http.createServer((req, res) => {
+    seen.asked += 1;
+    const [status, data] = answer();
+    res.writeHead(status, { "content-type": "application/json", connection: "close" });
+    res.end(JSON.stringify({ object: "list", data }));
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  return Object.assign(seen, { base: `http://127.0.0.1:${server.address().port}/v1`, close: () => server.close() });
+}
+const FLASH = { id: "deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash 1214", limit: { context: 1_000_000 } };
+
+await check("C11 two lists read in turn are each remembered, not asked again every minute", async () => {
+  const go = await modelsServer(() => [200, [FLASH]]);
+  const zen = await modelsServer(() => [200, [FLASH]]);
+  try {
+    for (let i = 0; i < 5; i += 1) for (const s of [go, zen]) assert.equal((await catalogMod.goCatalog({ base: s.base, key: "fake-key" })).ok, true);
+    assert.deepEqual([go.asked, zen.asked], [1, 1]);
+  } finally { go.close(); zen.close(); }
+});
+
+await check("C12 an outage keeps the last good list and is not asked again until the next read is due", async () => {
+  let status = 200;
+  const go = await modelsServer(() => [status, [FLASH]]);
+  const read = () => catalogMod.goCatalog({ base: go.base, key: "fake-key", maxAgeMs: 400 });
+  try {
+    await read();
+    status = 503;
+    await new Promise((r) => setTimeout(r, 450));
+    for (let i = 0; i < 5; i += 1) assert.equal((await read()).models.get(FLASH.id).name, FLASH.name);
+    assert.equal(go.asked, 2);
+  } finally { go.close(); }
+});
+
+await check("C13 a list asked for without a key is asked for again as soon as there is one", async () => {
+  const go = await modelsServer(() => [200, [FLASH]]);
+  try {
+    assert.equal((await catalogMod.goCatalog({ base: go.base })).ok, false);
+    assert.equal((await catalogMod.goCatalog({ base: go.base, key: "fake-key" })).ok, true);
+  } finally { go.close(); }
+});
+
+await check("C14 an empty list, or one without names, takes no model and no name out of the picker", async () => {
+  let data = [FLASH, { id: rows.FREE_ROWS[0].modelId, name: "SubQ Savant 1.4 Free 1210" }];
+  const go = await modelsServer(() => [200, data]);
+  const db = engineDb();
+  const sync = async () => rows.reconcileGoRows(db, keys(2), { catalog: await catalogMod.fetchGoCatalog({ base: go.base, key: "fake-key" }) });
+  const picker = () => db.prepare("select model_id, display_name, tooltip_data from model_configs where hidden = 0 order by model_id").all().map((r) => ({ ...r }));
+  try {
+    await sync();
+    const before = picker();
+    assert.deepEqual(before.map((r) => r.display_name), ["DeepSeek V4.1 Flash 1214", "SubQ Savant 1.4 Free 1210"]);
+    for (const answer of [[], data.map(({ name, ...rest }) => rest)]) {
+      data = answer;
+      await sync();
+      assert.deepEqual(picker(), before);
+    }
+  } finally { go.close(); }
+});
+
 console.log(`naming: ${passed}/${passed + failed} passed`);
 process.exitCode = failed ? 1 : 0;

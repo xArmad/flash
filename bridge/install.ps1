@@ -178,9 +178,10 @@ function Install-Flash {
     # judges each turn (~/.cursor/hooks.json). Nothing installed either on a new
     # machine, so /goal was missing and a goal never got judged there. Both
     # scripts merge, never overwrite, and are safe to run on every install.
-    Say "Installing /goal and /judge"
+    Say "Installing /goal, /judge and /self-review"
     & node --no-warnings (Join-Path $bridge "_install_goal_command.mjs") | Out-Null
     & node --no-warnings (Join-Path $bridge "_install_judge_command.mjs") | Out-Null
+    & node --no-warnings (Join-Path $bridge "_install_self_review_command.mjs") | Out-Null
     & node --no-warnings (Join-Path $bridge "_install_goal_user_hooks.mjs") | Out-Null
     Say "Starting Flash"
     & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $bridge "flash.ps1") on | Out-Null

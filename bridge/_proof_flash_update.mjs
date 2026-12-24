@@ -300,16 +300,18 @@ await check("U14 both reloads start when both parts changed, and one that never 
   assert.deepEqual(scripts(), []);
 });
 
-await check("U16 an update refreshes /goal and /judge, and one that cannot be written never fails it", async () => {
+await check("U16 an update refreshes /goal, /judge and /self-review, and one that cannot be written never fails it", async () => {
   const judge = 'import fs from "node:fs"; export function installJudgeCommand({ root }) { fs.writeFileSync(root + "/judge.txt", "new text"); }';
   const goal = 'export function installGoalCommand() { throw new Error("no write access"); }';
-  const next = { "bridge/a.mjs": "new", "bridge/_install_judge_command.mjs": judge, "bridge/_install_goal_command.mjs": goal };
+  const review = 'import fs from "node:fs"; export function installSelfReviewCommand({ root }) { fs.writeFileSync(root + "/review.txt", "new text"); }';
+  const next = { "bridge/a.mjs": "new", "bridge/_install_judge_command.mjs": judge, "bridge/_install_goal_command.mjs": goal, "bridge/_install_self_review_command.mjs": review };
   const root = install({ "bridge/a.mjs": "old" });
   const gh = fakeGithub(release("1.0.2", next), next);
   await runUpdate({ root, ...opts(gh) });
   assert.equal(fs.existsSync(path.join(root, "judge.txt")), false, "a check alone wrote a command");
   assert.equal((await runUpdate({ root, apply: true, ...opts(gh) })).applied, true);
   assert.equal(read(root, "judge.txt"), "new text");
+  assert.equal(read(root, "review.txt"), "new text");
   fs.rmSync(path.join(root, "judge.txt"));
   assert.equal((await runUpdate({ root, apply: true, ...opts(gh) })).upToDate, true);
   assert.equal(read(root, "judge.txt"), "new text", "an install the old updater brought up to date never gets the text");

@@ -241,11 +241,11 @@ function changeFiles(root, saved, staged, removed) {
 }
 
 /**
- * Write the current /goal and /judge texts, with the installers now on disk.
+ * Write the current /goal, /judge and /self-review texts, with the installers now on disk.
  * Only install.ps1 did this, so an updated copy kept the texts it was born with.
  */
 async function refreshCommands(root) {
-  for (const [file, name] of [["_install_goal_command.mjs", "installGoalCommand"], ["_install_judge_command.mjs", "installJudgeCommand"]]) {
+  for (const [file, name] of [["_install_goal_command.mjs", "installGoalCommand"], ["_install_judge_command.mjs", "installJudgeCommand"], ["_install_self_review_command.mjs", "installSelfReviewCommand"]]) {
     try { (await import(pathToFileURL(path.join(root, "bridge", file)).href))[name]({ root }); } catch { /* the update itself is fine */ }
   }
 }

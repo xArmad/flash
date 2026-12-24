@@ -12,10 +12,9 @@
  *
  * Idempotent: an identical file is left untouched and reported as unchanged.
  */
-import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { installCommand, removeUserCommand } from "./cursor-command.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, "..");
@@ -98,31 +97,12 @@ Never paste the whole config file back to the user.
 $ARGUMENTS
 `;
 
-export function installJudgeCommand({ root = ROOT, home = os.homedir(), user = true } = {}) {
-  const out = { written: [], unchanged: [], skipped: [] };
-  const targets = [];
-  if (user) targets.push(path.join(home, ".cursor", "commands", "judge.md"));
-  targets.push(path.join(root, ".cursor", "commands", "judge.md"));
-  for (const file of targets) {
-    try {
-      if (fs.existsSync(file) && fs.readFileSync(file, "utf8") === CONTENT) { out.unchanged.push(file); continue; }
-      fs.mkdirSync(path.dirname(file), { recursive: true });
-      // Write beside the target, then rename: a failed write can never leave a
-      // half-written command that Cursor loads.
-      const tmp = `${file}.${process.pid}.new`;
-      fs.writeFileSync(tmp, CONTENT, "utf8");
-      fs.renameSync(tmp, file);
-      out.written.push(file);
-    } catch (e) {
-      out.skipped.push(`${file}: ${e.message}`);
-    }
-  }
-  return out;
+export function installJudgeCommand(options = {}) {
+  return installCommand("judge", CONTENT, { root: ROOT, ...options });
 }
 
-export function removeUserJudgeCommand({ home = os.homedir() } = {}) {
-  const file = path.join(home, ".cursor", "commands", "judge.md");
-  try { fs.rmSync(file, { force: true }); return { removed: file }; } catch (e) { return { error: `${file}: ${e.message}` }; }
+export function removeUserJudgeCommand(options = {}) {
+  return removeUserCommand("judge", options);
 }
 
 if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {

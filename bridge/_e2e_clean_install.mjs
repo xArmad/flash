@@ -130,6 +130,7 @@ await check("E8", "/goal and /judge find this install, and a chat can have its o
     assert(text.includes("%LOCALAPPDATA%\\Flash"), `/${name} never looks in %LOCALAPPDATA%\\Flash`);
     assert(fs.existsSync(path.join(bridge, script)), `${script} is not installed`);
   }
+  assert(fs.existsSync(path.join(os.homedir(), ".cursor", "commands", "self-review.md")), "/self-review is not installed");
   const judge = (...args) => spawnSync(process.execPath, ["--no-warnings", path.join(bridge, "goal-judge.mjs"), ...args], { encoding: "utf8", timeout: 60_000 });
   const set = judge("chat", "claude", "--chat", "e2e-chat");
   assert(set.status === 0, `setting a chat judge failed: ${set.stdout}${set.stderr}`);

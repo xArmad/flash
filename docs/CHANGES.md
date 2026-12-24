@@ -1,5 +1,23 @@
 # Changes
 
+## 2026-12-24 - 268 (feature): /self-review, a review of finished work that the user sends
+
+**Why.** The trial of 266 ended with: no automatic review, but a command the owner sends after a bigger change. Owner: "Yes".
+
+**What it is.** `/self-review` in the chat that made the change (or with what to review typed after it). The agent uses the result the
+way a person would, fixes what it finds, and answers in this order: limits removed or weakened, fixed, tests changed, left. It is
+text only, works in any project, and is not named `/review` because Cursor ships a `review` skill. New installs and updates write
+it like /goal and /judge; the three installers share `cursor-command.mjs`.
+
+**Tried for real.** DeepSeek at max effort, in a fresh chat, on its own first version of 260 (9 of 13 checks). First wording: 9, it
+answered the owner's example with a note to do it in two steps. Reworded (faults seen during the review count, the shortest way is
+the one tried, a note is not a fix): 10, the example works in one command and nothing that passed before broke. It still missed
+three faults and did not name them, so the answer is a help, not a guarantee.
+
+**Also.** Cursor does not fill in `$ARGUMENTS` in a command file (literal in all 717 messages that had it); the typed text arrives
+as the message itself. The command does not use it.
+
+**Proof.** `_proof_self_review_command` 10/10, `_proof_flash_update` U16 and the clean-install check E8 cover it. Offline 159/159.
 ## 2026-12-24 - 267 (fix): a chat with its own judge is told how to change that one
 
 **Why.** Since 260 a chat can have its own judge, but two texts still spoke of one judge. When a judge ran out of quota, the paused

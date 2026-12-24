@@ -74,7 +74,7 @@ check("P5 the panel's status check reads the same build as the patchers", () => 
 
 check("P6 no patcher or status check names a fixed Cursor folder any more", () => {
   const here = path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1"));
-  for (const f of ["patch-child-effort.mjs", "patch-chat-usage-strip.mjs", "patch-context-usage.mjs", "patch-skill-desc-cap.mjs", "flash-switch/control.js", "flash.ps1"]) {
+  for (const f of ["patch-child-effort.mjs", "patch-long-turns.mjs", "patch-chat-usage-strip.mjs", "patch-context-usage.mjs", "patch-skill-desc-cap.mjs", "flash-switch/control.js", "flash.ps1"]) {
     const src = fs.readFileSync(path.join(here, f), "utf8");
     assert.ok(!/"Programs",\s*"Cursor",\s*"resources"/.test(src) && !/Programs\\Cursor\\resources/.test(src), `${f} still hardcodes Programs\\Cursor\\resources`);
   }

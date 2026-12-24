@@ -1,5 +1,36 @@
 # Changes
 
+## 2026-12-24 - 269 (fix): a turn may run for days, and a long chat that fails stays in the list
+
+**Why.** Owner: "I HAD A CURSOR CHAT THAT WAS RUNNING FOR A LONG TIME AND THEN IT THREW AN ERROR AND THEN THE CHAT DISAPPEARED", then
+"Remove that limit bruh. I expect my chats to go on for days or weeks." The websiteincremental chat acf81882 was in its first turn for
+6 h 38 min and had made exactly 512 steps.
+
+**Cause, two faults in Cursor 3.33.23.**
+
+- Cursor's agent loop stops a turn at 512 steps ("Reached maximum number of steps before turn ended (possible looping?)"). There is no
+  setting for it. The loop runs from a signed download (`%APPDATA%\Cursor\agent-harness\versions`), not from the install folder, so
+  patching the installed copy would do nothing. It does raise its cap when the turn's options carry a higher `max_steps`; the window
+  has that field and never fills it.
+- After an error Cursor keeps a chat the AI already answered. It looks for the message among the loaded bubbles, which are only the
+  tail of a long chat; not found was read as "no answer", so it deleted the message, archived the chat and put the prompt in a new
+  one. Any error in a long first turn did this, not only the step limit. The stored chat had 1,525 answers and no message.
+
+**What changed.** `bridge/patch-long-turns.mjs` edits both windows: the turn carries `max_steps` 2147483647, and the search covers the
+whole loaded tail. The extension re-applies it after a Cursor update, each site on its own, and the panel says which one is off.
+The limit is sent only for turns on the local loop: Cursor's backend client refuses a turn that carries one, and turns with the
+person's own API key go there. Live from the next window reload; a turn already running keeps the old cap.
+
+**The whole path.** 1 order sent again, 2 second cook, 4 tool handed off twice, 5 reply in the wrong chat, 6 account switch, 7 the
+switch: Left, because this adds one number to the turn's options and changes one condition after an error; it sends, repeats and routes
+nothing. 3 worker dies or compacts: Closed for the step cap and for the lost chat; the engine has no cap on a turn (its 60 minute timer
+only drops a session Cursor stopped reading). Left: an account Cursor refuses on the local loop falls back to the backend, and would now
+see "Step limit not supported"; 0 of 1,141 logged turns took that path.
+
+**Not tried.** A real turn past 512 steps in a reloaded window.
+
+**Proof.** `_proof_s269_long_turns` 18/18: both faults shown on Cursor's own text, then gone; it also runs the installed bundles' code and
+the cap rule of both downloaded agent loops. Offline 160/160.
 ## 2026-12-24 - 268 (feature): /self-review, a review of finished work that the user sends
 
 **Why.** The trial of 266 ended with: no automatic review, but a command the owner sends after a bigger change. Owner: "Yes".

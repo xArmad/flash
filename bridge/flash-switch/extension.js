@@ -665,6 +665,9 @@ const WORKBENCH_PATCHERS = Object.freeze([
   // §250: a subagent's tab takes the effort its model slug names.
   { script: "patch-child-effort.mjs", args: [] },
   { script: "patch-child-effort.mjs", args: ["--glass"] },
+  // §269: no 512-step limit on a turn; a long chat that fails stays in the list.
+  { script: "patch-long-turns.mjs", args: [] },
+  { script: "patch-long-turns.mjs", args: ["--glass"] },
 ]);
 
 function runWorkbenchPatchers(patchers = WORKBENCH_PATCHERS) {

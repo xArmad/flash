@@ -39,7 +39,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { answered, fakeClaudeModels, fakeEngine } from "./_fake_engine.mjs";
+import { PICKER_LEVELS, answered, fakeClaudeModels, fakeEngine } from "./_fake_engine.mjs";
 import { installJudgeCommand } from "./_install_judge_command.mjs";
 import { releaseFiles } from "./release-files.mjs";
 
@@ -51,6 +51,8 @@ const goalsDir = path.join(box, "goals");
 const cfgFile = path.join(box, "goal-judge.json");
 const chatDir = path.join(box, "goal-judge-chats");
 const WS = "C:\\proj\\judge-chat";
+const LEVELS = Object.assign({}, PICKER_LEVELS, ...["global-model", "chat-b-model", "chat-probe-model"].map((id) => ({ [id]: PICKER_LEVELS.m })));
+const MODEL_LIST = fakeClaudeModels(undefined, LEVELS);
 
 for (const [key, value] of Object.entries({
   FLASH_GOAL_DIR: goalsDir,
@@ -61,6 +63,7 @@ for (const [key, value] of Object.entries({
   FLASH_GOAL_DS_PORT: "1",
   FLASH_GO_ROOT: path.join(box, "no-go-accounts"),
   FLASH_CLAUDE_ACCOUNTS: path.join(box, "no-claude-accounts"),
+  FLASH_CLAUDE_MODELS_SNAPSHOT: MODEL_LIST,
   CURSOR_CONVERSATION_ID: "",
   USERPROFILE: box,
   HOME: box,
@@ -84,6 +87,7 @@ function baseEnv(extra = {}) {
     FLASH_GOAL_DS_PORT: "1",
     FLASH_GO_ROOT: path.join(box, "no-go-accounts"),
     FLASH_CLAUDE_ACCOUNTS: path.join(box, "no-claude-accounts"),
+    FLASH_CLAUDE_MODELS_SNAPSHOT: MODEL_LIST,
     CURSOR_CONVERSATION_ID: "",
     USERPROFILE: box,
     HOME: box,
@@ -176,7 +180,7 @@ await check("C2 chat effort validation matches the chosen judge's scale", async 
   const before = fs.readFileSync(chatFile("chat-two"), "utf8");
   let r = await cli(["chat", "effort", "max"], { CURSOR_CONVERSATION_ID: "chat-two" });
   assert.equal(r.status, 64, `qwen accepted 'max': ${r.stdout}`);
-  assert.match(r.stdout, /effort must be one of: low, high, xhigh/);
+  assert.match(r.stdout, /effort must be one of: none, low, high, xhigh/);
   assert.equal(fs.readFileSync(chatFile("chat-two"), "utf8"), before, "a refused effort changed the file");
   r = await cli(["chat", "effort", "high"], { CURSOR_CONVERSATION_ID: "chat-two" });
   assert.equal(r.status, 0, r.stderr);
@@ -294,7 +298,7 @@ await check("C5 the hook routes each chat to its own judge end to end", async ()
   const modelsFile = fakeClaudeModels([
     { id: "claude-opus-5-5", maxTokens: 32000 },
     { id: "claude-haiku-5-5", maxTokens: 64000 },
-  ]);
+  ], LEVELS);
   const engine = await fakeEngine(({ res }) => answered(res, JSON.stringify({ met: false, impossible: false, reason: "engine says not yet" })));
   const hookEnv = baseEnv({
     ...engine.env,
@@ -436,7 +440,7 @@ await check("C9 a model is chosen by name or id, and its judge comes with it", a
     "claude-opus-5-5": "Opus 5.5",
     "deepseek-v4.1-flash": "DeepSeek V4.1 Flash 1214",
     "qwen4-35b-a3b-uncensored": "Qwen4 35B A3B Uncensored",
-  } }));
+  }, levels: LEVELS }));
   const names = { FLASH_CLAUDE_MODELS_SNAPSHOT: snapshot };
   const scopes = [
     { prefix: ["chat"], env: { ...names, CURSOR_CONVERSATION_ID: "chat-names" }, file: chatFile("chat-names") },
@@ -481,6 +485,7 @@ fs.writeFileSync(CLAUDE_LEVELS, JSON.stringify({
     { id: "claude-opus-4-5", maxTokens: 32000, levels: ["low", "medium", "high"] },
     { id: "claude-haiku-4-5", maxTokens: 32000 },
   ],
+  levels: LEVELS,
 }));
 
 await check("C11 a Claude judge takes the levels its model publishes, in one go or two", async () => {

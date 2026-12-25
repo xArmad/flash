@@ -257,7 +257,9 @@ export function desiredGoRows(keys, { catalog = null, zen = null, models = GO_MO
 export function freeRowsForKeys(keys, { catalog = null, zen = null } = {}) {
   const live = (keys || []).filter(usable);
   if (!live.length) return [];
-  return FREE_ROWS.map((row) => {
+  // A retired free model answers 410 Gone. Only two lists that were both read can say so.
+  const retired = (id) => Boolean(catalog?.ok && zen?.ok) && !catalog.models.has(id) && !zen.models.has(id);
+  return FREE_ROWS.filter((row) => !retired(row.modelId)).map((row) => {
     const display = goLabel(row.modelId, catalog);
     const entry = catalog?.models?.get?.(row.modelId) || null;
     return {

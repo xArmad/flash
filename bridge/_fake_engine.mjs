@@ -17,15 +17,24 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { DEFAULT_PORTS } from "./engine-port.mjs";
 
+/** Levels as the picker's rows publish them (2026-12-25); "m" stands for any model. */
+export const PICKER_LEVELS = {
+  "deepseek-v4.1-flash": ["off", "low", "high", "max"],
+  "gemini-4-carbon": ["low", "medium", "high"],
+  "qwen4-35b-a3b-uncensored": ["none", "low", "high", "xhigh"],
+  "museglimmer-30b-uncensored": ["none", "low", "medium", "high", "xhigh"],
+  m: ["low", "high", "max"],
+};
+
 /**
- * A Claude model list for FLASH_CLAUDE_MODELS_SNAPSHOT. A Claude judge refuses
+ * A model list for FLASH_CLAUDE_MODELS_SNAPSHOT. A Claude judge refuses
  * to run without a published output limit, and the real list exists only on a
  * machine that has synced it: release runs 89 to 128 failed on GitHub for that
  * reason while the same proofs passed here.
  */
-export function fakeClaudeModels(models = [{ id: "claude-haiku-5-5", maxTokens: 64000 }]) {
+export function fakeClaudeModels(models = [{ id: "claude-haiku-5-5", maxTokens: 64000 }], levels = PICKER_LEVELS) {
   const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "flash-proof-models-")), "claude-models.json");
-  fs.writeFileSync(file, JSON.stringify({ models }));
+  fs.writeFileSync(file, JSON.stringify({ models, levels }));
   return file;
 }
 

@@ -22,6 +22,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { nameFromId } from "./go-catalog.mjs";
+import { writeJsonFile } from "./atomic-json.mjs";
 
 // The one transport for Claude rows. New rows are not allowed to inherit a
 // loopback URL or session header: the native engine must own the shared
@@ -294,8 +295,22 @@ export function parseModelId(id) {
   return { family: m[1], major: Number(m[2]), minor: Number(m[3] || 0), dated: Boolean(m[4]) };
 }
 
-/** The snapshot the panel reads. */
-export function writeSnapshot(file, { models, source, status, error, synced, rows = null, labels = null }) {
+function publishedLevels(json) {
+  try {
+    const { levels } = JSON.parse(json);
+    return Array.isArray(levels) ? levels : [];
+  } catch { return []; }
+}
+
+/** The visible picker rows by model id: row hash, display name and the levels the provider publishes. */
+export function visibleRowMaps(db) {
+  const visible = db.prepare("select model_id, model_hash, display_name, reasoning_levels_json from model_configs where hidden = 0 order by sort_order desc").all();
+  const by = (value) => Object.fromEntries(visible.map((row) => [row.model_id, value(row)]));
+  return { rows: by((r) => r.model_hash), labels: by((r) => r.display_name), levels: by((r) => publishedLevels(r.reasoning_levels_json)) };
+}
+
+/** The snapshot the panel, the goal judge and the Task menu read. */
+export function writeSnapshot(file, { models, source, status, error, synced, rows = null, labels = null, levels = null }) {
   // ?91: `rows` (model id -> picker row name) is kept from the last snapshot
   // when this write has none (a dry run, a store that was not there)
   const kept = rows && Object.keys(rows).length ? rows : (readSnapshot(file)?.rows || {});
@@ -303,12 +318,13 @@ export function writeSnapshot(file, { models, source, status, error, synced, row
   // the Task menu uses, so a model never reads an id the owner's UI shows
   // under another name.
   const keptLabels = labels && Object.keys(labels).length ? labels : (readSnapshot(file)?.labels || {});
+  const keptLevels = levels && Object.keys(levels).length ? levels : (readSnapshot(file)?.levels || {});
   // Anthropic's own numbers (window, output, levels) win over the family
   // table, which only fills in what the list does not carry (price, thinking shape).
   const published = (m) => Object.fromEntries(Object.entries(m).filter(([, v]) => v !== null && v !== undefined));
-  const doc = { at: new Date().toISOString(), source, status, error: error || "", models: sortForPicker(models).map((m) => ({ ...factsFor(m.id), ...published(m) })), synced, rows: kept, labels: keptLabels };
+  const doc = { at: new Date().toISOString(), source, status, error: error || "", models: sortForPicker(models).map((m) => ({ ...factsFor(m.id), ...published(m) })), synced, rows: kept, labels: keptLabels, levels: keptLevels };
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`);
+  writeJsonFile(file, doc); // renamed into place: a judge may read it at any moment
   return doc;
 }
 export function readSnapshot(file) {

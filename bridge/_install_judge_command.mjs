@@ -64,11 +64,9 @@ Do exactly one of these:
 - **\`qwen\`** - run \`node "<flash>/bridge/goal-judge.mjs" qwen\` (global). The local Qwen4
   35B A3B Uncensored row (Basalt on 127.0.0.1:8081, engine routed-ask).
 - **\`claude\`** - run \`node "<flash>/bridge/goal-judge.mjs" claude\` (global).
-- **\`effort low\` | \`effort medium\` | \`effort high\` | \`effort xhigh\` | \`effort max\`** - run
-  \`node "<flash>/bridge/goal-judge.mjs" effort <level>\` (global). DeepSeek's levels are low, high,
-  and max; Qwen's are low, high, and xhigh (its default). A Claude judge takes the
-  levels Anthropic publishes for that model; \`effortChoices\` in \`show\` lists them.
-  If the command refuses a level, tell the user which ones it named.
+- **\`effort <level>\`** (for example \`effort xhigh\`) - run
+  \`node "<flash>/bridge/goal-judge.mjs" effort <level>\` (global). Every model takes only the
+  levels its provider publishes; \`effortChoices\` in \`show\` lists them.
 - **\`model <name or id>\`** - run \`node "<flash>/bridge/goal-judge.mjs" model <name or id>\` (global).
 - **\`test\`** - run \`node "<flash>/bridge/goal-judge.mjs" --probe\` (global) and report
   which row answered, or the exact reason it did not.

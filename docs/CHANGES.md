@@ -1,5 +1,21 @@
 # Changes
 
+## 2026-12-25 - 272 (fix): every goal judge takes the levels its model publishes, and a retired free model leaves the picker
+
+**Why.** 271 fixed this for Claude only. Owner: "DONT LEAVE ANYTHING". Compared over all 31 picker rows, the judge still used typed
+lists: DeepSeek had no Off, Muse-Glimmer no Medium, and Gemini was given DeepSeek's low/high/max.
+
+**What changed.**
+- The model sync saves each visible row's published levels (`levels` in `claude-models.json`), every minute and without a Claude login.
+  `judge.js` `effortLevels(model)` is the only lookup; the command, the picker, the hook and the request use it. The typed lists are gone.
+- A level the new model lacks is not carried over when the judge's model changes.
+- A Gemini judge is no longer described as DeepSeek on OpenCode, nor Muse-Glimmer as Qwen4.
+- A free OpenCode model that neither of the two lists offers any more is hidden, once both lists were read. SubQ Savant 1.4 Free
+  answered 410 Gone and was still in the picker.
+
+**Proof.** `_proof_s247_real_context_and_efforts` R6 (no typed list in the judge) and R8 (levels come from the rows, an unreadable list is
+left alone), `_proof_judge_command` C11c, `_proof_s232_subq_free_row` S8b, each red first. Real calls: DeepSeek off and Qwen4 none answered
+with 0 thinking tokens. Not tried live: Muse-Glimmer (its server was off, no free VRAM) and the Abliterated row (cooling).
 ## 2026-12-25 - 271 (fix): a Claude judge takes the effort levels its model publishes
 
 **Why.** The owner asked for Opus 5.6 xhigh as one chat's judge and got Opus 5.6 without it: "the judge tool only takes an effort level

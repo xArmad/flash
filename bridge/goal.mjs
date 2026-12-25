@@ -125,11 +125,11 @@ export const STALL_LIMIT = Number(process.env.FLASH_GOAL_STALL_LIMIT ?? 3);
  * hook) imports it: importing goal-judge also ran its CLI body, which printed the
  * whole judge-config JSON to stdout BEFORE the hook's one `{"followup_message"}`
  * line - so Cursor could not parse the hook's answer and the goal silently never
- * continued. A level this judge and model do not take means the provider default.
+ * continued. A level the model does not take means the provider default.
  */
-export function usableEffort(value, judge, model = "") {
+export function usableEffort(value, model) {
   const level = String(value ?? "").trim().toLowerCase();
-  return level && judges.effortLevels(judge, model).includes(level) ? level : "";
+  return level && judges.effortLevels(model).includes(level) ? level : "";
 }
 
 /** Every goal currently active, oldest first (for `list`, `status`, and warnings). */

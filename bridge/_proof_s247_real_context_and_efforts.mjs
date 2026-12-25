@@ -17,7 +17,7 @@
  * the Oathbreaker row stored a typed 524,288.
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -176,6 +176,7 @@ await check("R6 no bridge row writer types a context size or an effort list", ()
     "go-model-rows.mjs": strip(readFileSync(path.join(here, "go-model-rows.mjs"), "utf8")),
     "oathbreaker-rows.mjs": strip(readFileSync(path.join(here, "oathbreaker-rows.mjs"), "utf8")),
     "gemini-levels.mjs": strip(readFileSync(path.join(here, "gemini-levels.mjs"), "utf8")),
+    ...Object.fromEntries(["flash-switch/judge.js", "goal-ask.mjs", "goal-judge.mjs"].map((f) => [f, strip(readFileSync(path.join(here, f), "utf8"))])),
     "_route_claude_native.mjs": strip(readFileSync(path.join(here, "_route_claude_native.mjs"), "utf8")),
   };
   for (const [name, code] of Object.entries(sources)) {
@@ -184,6 +185,33 @@ await check("R6 no bridge row writer types a context size or an effort list", ()
     const efforts = code.match(/\[\s*"(?:off|none|low|medium|high|xhigh|max)"\s*,\s*"(?:low|medium|high|xhigh|max)"[^\]]*\]/g) || [];
     assert.deepEqual(efforts, [], `${name} types an effort list: ${efforts}`);
     assert.ok(!/factsFor\(/.test(code), `${name} reads the typed family table for a row`);
+  }
+});
+
+await check("R8 the goal judge takes each visible row's stored levels, with no Claude login", async () => {
+  const { db, done } = freshDb();
+  const store = db.prepare("pragma database_list").get().file;
+  const list = path.join(path.dirname(store), "models.json");
+  const names = ["FLASH_BYOK_DB", "FLASH_CLAUDE_MODELS_SNAPSHOT"];
+  const before = names.map((n) => process.env[n]);
+  Object.assign(process.env, { FLASH_BYOK_DB: store, FLASH_CLAUDE_MODELS_SNAPSHOT: list });
+  try {
+    const { refreshPickerRows } = await import("./_sync_claude_models.mjs");
+    const { default: judge } = await import("./flash-switch/judge.js");
+    goRows.reconcileGoRows(db, KEYS, { catalog: GO, zen: ZEN });
+    assert.equal(refreshPickerRows(), true);
+    assert.deepEqual(judge.effortLevels("deepseek-v4.1-flash"), ["off", "low", "high", "max"]);
+    assert.deepEqual(judge.effortLevels("subq-savant-1.4-free"), ["low", "high", "max"]);
+    assert.equal(refreshPickerRows(), false, "an unchanged list was written again");
+    writeFileSync(list, JSON.stringify({ models: [{ id: "claude-zeta-9", levels: ["low"] }] }));
+    assert.equal(refreshPickerRows(), true);
+    assert.deepEqual(judge.effortLevels("claude-zeta-9"), ["low"], "the Claude list was lost");
+    writeFileSync(list, "{ half a file");
+    assert.equal(refreshPickerRows(), false);
+    assert.equal(readFileSync(list, "utf8"), "{ half a file", "an unreadable list was overwritten");
+  } finally {
+    names.forEach((n, i) => { if (before[i] === undefined) delete process.env[n]; else process.env[n] = before[i]; });
+    done();
   }
 });
 

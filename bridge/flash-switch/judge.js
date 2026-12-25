@@ -48,26 +48,14 @@ function judgeLabel(judge, modelId, deps) {
   const j = JUDGES[judge] || JUDGES.claude;
   return modelLabel(modelId || j.model, deps) || j.label;
 }
-const EFFORTS = {
-  low: "Fastest and cheapest; fine for clear-cut conditions.",
-  high: "Provider default. Best balance for judging; recommended.",
-  max: "Deepest reasoning; can spend the whole budget and return empty text.",
-  xhigh: "Qwen4's default: deepest thinking the local row offers (its top level; no 'max').",
-};
-const EFFORT_ORDER = ["low", "high", "max"];
-const EFFORT_ORDER_QWEN = ["low", "high", "xhigh"];
-
 /**
- * The levels a judge accepts. Claude's differ per model, so they are the ones
- * Anthropic publishes for it, from the synced model list; a model that
- * publishes none, or is not listed, takes none.
+ * The levels a model takes: the ones its provider publishes, from the synced
+ * model list. A model that publishes none, or is not listed, takes none.
  */
-function effortLevels(judge, modelId, deps) {
-  if (judge === "qwen") return EFFORT_ORDER_QWEN;
-  if (judge === "deepseek") return EFFORT_ORDER;
-  const { models } = modelSnapshot(deps);
-  const levels = (Array.isArray(models) ? models : []).find((m) => m?.id === modelId)?.levels;
-  return Array.isArray(levels) ? levels : [];
+function effortLevels(modelId, deps) {
+  const { models, levels } = modelSnapshot(deps);
+  const listed = (Array.isArray(models) ? models : []).find((m) => m?.id === modelId)?.levels || levels?.[modelId];
+  return Array.isArray(listed) ? listed : [];
 }
 
 function flashRoot() {
@@ -190,7 +178,7 @@ async function pickJudge(values = {}, options = {}) {
   // Injected by a proof; production reads the picker's own snapshot.
   const labels = values.readLabels ? { readFile: values.readLabels } : undefined;
 
-  const levels = effortLevels(cfg.judge, cfg.model, labels);
+  const levels = effortLevels(cfg.model, labels);
   const rowModel = (judge) => (cfg.judge === judge ? cfg.model : JUDGES[judge].model);
   const items = [
     {
@@ -198,14 +186,14 @@ async function pickJudge(values = {}, options = {}) {
       value: "deepseek",
       label: `$(zap) ${judgeLabel("deepseek", rowModel("deepseek"), labels)}`,
       description: cfg.judge === "deepseek" ? "active" : "OpenCode accounts, rotates on its own",
-      detail: "Routed exactly like a chat: same OpenCode accounts, cooldowns and hand-over. No Claude usage. Recommended.",
+      detail: "Routed exactly like a chat: same accounts, cooldowns and hand-over. No Claude usage. Recommended.",
     },
     {
       action: "judge",
       value: "qwen",
       label: `$(chip) ${judgeLabel("qwen", rowModel("qwen"), labels)}`,
       description: cfg.judge === "qwen" ? "active" : "local Basalt server, free and private",
-      detail: "The local Qwen4 35B A3B Uncensored row through the engine's routed-ask (127.0.0.1:8081): no account, no usage; the model must be loaded or loadable.",
+      detail: "A local model through the engine: no account and no usage; its own server must be running.",
     },
     {
       action: "judge",
@@ -221,7 +209,6 @@ async function pickJudge(values = {}, options = {}) {
           value: level,
           label: `${cfg.effort === level ? "$(check)" : "$(circle-outline)"} effort ${level}`,
           description: cfg.effort === level ? "active" : "",
-          detail: cfg.judge === "claude" ? "" : EFFORTS[level],
         }))
       : [{ action: "separator", label: `$(circle-slash) ${cfg.model} publishes no effort levels`, description: "", kind: -1 }]),
     { action: "separator", label: "$(symbol-color) More", kind: -1 },
@@ -298,9 +285,10 @@ function judgeFamily(modelId) {
   return "deepseek";
 }
 
-/** The effort a judge should carry: the stored one when this judge and model take it, else the judge's default. */
+/** The effort a judge should carry: the stored one, else the judge's preset, when the model takes it. */
 function effortFor(judge, current, modelId, deps) {
-  return effortLevels(judge, modelId, deps).includes(String(current || "")) ? String(current) : JUDGES[judge].effort;
+  const levels = effortLevels(modelId, deps);
+  return [current, JUDGES[judge].effort].find((level) => levels.includes(level)) || "";
 }
 
 /**
@@ -353,17 +341,17 @@ function modelRequest(cfg, text, deps) {
   }
   const model = listed ? listed.id : wanted;
   const judge = listed || /^(claude-|qwen4|museglimmer)/i.test(model) ? judgeFamily(model) : cfg.judge;
-  const refused = level ? effortRefusal(judge, model, level, deps) : "";
+  const refused = level ? effortRefusal(model, level, deps) : "";
   const change = judge === cfg.judge ? { judge, model } : { judge, model, effort: effortFor(judge, "", model, deps) };
   if (level) change.effort = level;
-  // Claude's levels differ per model: one the new model lacks must not stay stored.
-  else if (judge === "claude" && judge === cfg.judge && cfg.effort) change.effort = effortFor(judge, cfg.effort, model, deps);
+  // Levels differ per model: one the new model lacks must not stay stored.
+  else if (listed && judge === cfg.judge && cfg.effort) change.effort = effortFor(judge, cfg.effort, model, deps);
   return { change, listed: Boolean(listed), refused };
 }
 
-/** Why this judge and model cannot take `level`, or "" when they can. */
-function effortRefusal(judge, modelId, level, deps) {
-  const levels = effortLevels(judge, modelId, deps);
+/** Why this model cannot take `level`, or "" when it can. */
+function effortRefusal(modelId, level, deps) {
+  const levels = effortLevels(modelId, deps);
   if (levels.includes(level)) return "";
   return levels.length
     ? `effort must be one of: ${levels.join(", ")} (or empty for the provider default)`
@@ -404,7 +392,6 @@ async function judgeCommand(ui = {}, options = {}) {
 
 module.exports = {
   JUDGES,
-  EFFORTS,
   flashRoot,
   configFile,
   defaultConfig,

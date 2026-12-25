@@ -23,10 +23,37 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
-import { fetchClaudeModels, GO_DISPLAY_NAME, GO_TASK_MODEL, syncByokRows, writeSnapshot } from "./claude-models.mjs";
+import { writeJsonFile } from "./atomic-json.mjs";
+import { fetchClaudeModels, GO_DISPLAY_NAME, GO_TASK_MODEL, readSnapshot, syncByokRows, visibleRowMaps, writeSnapshot } from "./claude-models.mjs";
 import { AUTH_PATH as DEFAULT_OAUTH_AUTH } from "./claude-oauth-cache.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
+const storeFile = () => process.env.FLASH_BYOK_DB || path.join(os.homedir(), ".cursor-byok-v3", "cursor-byok.db");
+const snapshotFile = () => process.env.FLASH_CLAUDE_MODELS_SNAPSHOT || path.join(process.env.FLASH_CLAUDE_ACCOUNTS || path.join(here, "claude-accounts"), "claude-models.json");
+
+/**
+ * Bring the picker's names and published levels into the saved list, for the
+ * goal judge and the Task menu. Needs no Claude login. True when it changed.
+ */
+export function refreshPickerRows() {
+  const file = snapshotFile();
+  if (!fs.existsSync(storeFile())) return false;
+  const have = fs.existsSync(file) ? readSnapshot(file) : { models: [] };
+  if (!have) return false; // unreadable right now: writing would lose the Claude list
+  const db = new DatabaseSync(storeFile(), { readOnly: true });
+  let maps;
+  try {
+    db.exec("PRAGMA busy_timeout = 5000");
+    maps = visibleRowMaps(db);
+  } finally {
+    db.close();
+  }
+  const next = { ...have, ...maps };
+  if (!Object.keys(maps.rows).length || JSON.stringify(next) === JSON.stringify(have)) return false;
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  writeJsonFile(file, next);
+  return true;
+}
 
 async function credential(oauthAuth) {
   try {
@@ -47,8 +74,8 @@ async function credential(oauthAuth) {
  * credential or Anthropic did not answer, in which case nothing is written.
  */
 export async function syncClaudeModels({ dry = false } = {}) {
-  const byokDb = process.env.FLASH_BYOK_DB || path.join(os.homedir(), ".cursor-byok-v3", "cursor-byok.db");
-  const snapshot = process.env.FLASH_CLAUDE_MODELS_SNAPSHOT || path.join(process.env.FLASH_CLAUDE_ACCOUNTS || path.join(here, "claude-accounts"), "claude-models.json");
+  const byokDb = storeFile();
+  const snapshot = snapshotFile();
   // §152: the the engine agent's auth.json is gone; read the token Flash actually holds.
   const oauthAuth = process.env.FLASH_OAUTH_AUTH || DEFAULT_OAUTH_AUTH;
   const cred = await credential(oauthAuth);
@@ -67,6 +94,7 @@ export async function syncClaudeModels({ dry = false } = {}) {
   // visible row, so the Go row's catalogue name (go-model-rows.mjs) reaches
   // the Task menu on this same refresh.
   let labels = null;
+  let levels = null;
   if (fs.existsSync(byokDb)) {
     const db = new DatabaseSync(byokDb, { readOnly: dry });
     try {
@@ -83,9 +111,7 @@ export async function syncClaudeModels({ dry = false } = {}) {
             .run(GO_DISPLAY_NAME, Date.now(), GO_TASK_MODEL);
         } catch { /* an older store without the column */ }
       }
-      const visible = db.prepare("select model_id, model_hash, display_name from model_configs where hidden = 0 order by sort_order desc").all();
-      rows = Object.fromEntries(visible.map((r) => [r.model_id, r.model_hash]));
-      labels = Object.fromEntries(visible.map((r) => [r.model_id, r.display_name]));
+      ({ rows, labels, levels } = visibleRowMaps(db));
     } finally {
       db.close();
     }
@@ -93,7 +119,7 @@ export async function syncClaudeModels({ dry = false } = {}) {
     result.byok = { error: `no byok store at ${byokDb}` };
   }
   if (!dry) {
-    writeSnapshot(snapshot, { models: listed.models, source: cred.source, status: listed.status, error: "", synced: { byok: result.byok }, rows, labels });
+    writeSnapshot(snapshot, { models: listed.models, source: cred.source, status: listed.status, error: "", synced: { byok: result.byok }, rows, labels, levels });
   }
   return result;
 }

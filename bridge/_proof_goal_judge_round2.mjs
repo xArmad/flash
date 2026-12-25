@@ -234,9 +234,11 @@ await check("R4 a hanging first Claude target does not starve the transport", as
 await check("R5 an invalid stored effort is not sent by the hook", async () => {
   const { usableEffort } = await import("./goal.mjs");
   for (const [stored, expected] of [["medium", ""], [" HIGH ", "high"], ["low", "low"], ["max", "max"], ["", ""], [5, ""], [null, ""]]) {
-    assert.equal(usableEffort(stored, "deepseek"), expected, `effort ${JSON.stringify(stored)} -> ${usableEffort(stored, "deepseek")}`);
+    assert.equal(usableEffort(stored, "deepseek-v4.1-flash"), expected, `effort ${JSON.stringify(stored)}`);
   }
-  assert.equal(usableEffort("max", "claude"), "", "a Claude judge sent a level its model is not known to publish");
+  assert.equal(usableEffort("max", "claude-haiku-5-5"), "", "a level was sent that the model is not known to publish");
+  assert.equal(usableEffort("max", "gemini-4-carbon"), "", "Gemini was sent a level it does not have");
+  assert.equal(usableEffort("medium", "gemini-4-carbon"), "medium");
   // And driven through the hook: a "medium" file must not make the judge refuse.
   const box = fs.mkdtempSync(path.join(os.tmpdir(), "judge-r2-effort-"));
   const goals = path.join(box, "state", "goals");

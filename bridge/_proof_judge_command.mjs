@@ -32,6 +32,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import { PICKER_LEVELS } from "./_fake_engine.mjs";
 
 const require = createRequire(import.meta.url);
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -54,7 +55,7 @@ let pickerNames = {
   "museglimmer-30b-uncensored": "Muse-Glimmer 1.5 30B Uncensored",
   "claude-fable-5-2": "Fable 5.2",
 };
-const readLabels = () => JSON.stringify({ labels: pickerNames });
+const readLabels = () => JSON.stringify({ labels: pickerNames, levels: PICKER_LEVELS });
 
 /** A recorder standing in for the settings file. */
 function store(initial = { judge: "deepseek", model: "deepseek-v4.1-flash", effort: "high" }) {
@@ -218,12 +219,27 @@ await checkAsync("C10 a Claude judge is offered the levels its model publishes, 
   assert.equal(args[args.indexOf("--effort") + 1], "xhigh", args.join(" "));
 });
 
-await checkAsync("C11 a DeepSeek judge is offered all three efforts", async () => {
+await checkAsync("C11 a DeepSeek judge is offered every level its row publishes", async () => {
   let seen = null;
   const s = store();
   await judge.pickJudge(s, { showQuickPick: async (items) => { seen = items; return null; } });
   const levels = seen.filter((i) => i.action === "effort").map((i) => i.value);
-  assert.deepEqual(levels, ["low", "high", "max"]);
+  assert.deepEqual(levels, ["off", "low", "high", "max"]);
+});
+
+await checkAsync("C11c every model is offered its own levels, and none survives a model that lacks it", async () => {
+  const offered = async (cfg) => {
+    let seen = null;
+    await judge.pickJudge(store(cfg), { showQuickPick: async (items) => { seen = items; return null; } });
+    return seen.filter((i) => i.action === "effort").map((i) => i.value);
+  };
+  assert.deepEqual(await offered({ judge: "deepseek", model: "gemini-4-carbon", effort: "high" }), ["low", "medium", "high"]);
+  assert.deepEqual(await offered({ judge: "qwen", model: "museglimmer-30b-uncensored", effort: "xhigh" }), ["none", "low", "medium", "high", "xhigh"]);
+  const deps = { readFile: () => JSON.stringify({ labels: { "gemini-4-carbon": "Gemini 4 Carbon" }, levels: PICKER_LEVELS }) };
+  const from = { judge: "deepseek", model: "deepseek-v4.1-flash", effort: "max" };
+  assert.equal(judge.modelRequest(from, "Gemini 4 Carbon", deps).change.effort, "high", "DeepSeek's max stayed on a Gemini judge");
+  assert.equal(judge.modelRequest(from, "Gemini 4 Carbon medium", deps).change.effort, "medium");
+  assert.match(judge.modelRequest(from, "Gemini 4 Carbon max", deps).refused, /low, medium, high/);
 });
 
 await checkAsync("C11b a Qwen judge is in the picker, writes its own row and effort scale", async () => {
@@ -235,7 +251,7 @@ await checkAsync("C11b a Qwen judge is in the picker, writes its own row and eff
   assert.match(row.label, /Qwen4 35B A3B Uncensored/, `qwen row label: ${row.label}`);
   assert.equal(row.description, "active");
   const levels = seen.filter((i) => i.action === "effort").map((i) => i.value);
-  assert.deepEqual(levels, ["low", "high", "xhigh"], "qwen's own effort scale must be offered");
+  assert.deepEqual(levels, ["none", "low", "high", "xhigh"], "qwen's own effort scale must be offered");
   // choosing Qwen writes the row, default model and default effort
   const pick = await judge.pickJudge(s, { showQuickPick: async (items) => items.find((i) => i.value === "qwen") });
   assert.equal(pick.action, "judge");

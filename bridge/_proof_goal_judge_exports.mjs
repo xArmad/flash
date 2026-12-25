@@ -19,7 +19,7 @@
  *   A  the owner's live judge config and goals are hashed, and must be identical
  *      at the end (no proof may read-modify-write the live state)
  *   B  export parity: all 15 exports exist and are callable
- *   C  EFFORTS / judgeEffort        (mutant: drop "max" from EFFORTS)
+ *   C  judgeEffort                  (mutant: a level list typed in the code)
  *   D  judgeBudgetMs                (mutant: return the raw fractional budget)
  *   E  safeError, end to end        (mutant: delete the loose-redaction pass)
  *   G  answerFromResponse / usageFromResponse / messageText (mutant: ignore deltas)
@@ -268,17 +268,17 @@ fs.readFileSync(${JSON.stringify(watched)}, "utf8");`;
   assert.equal(liveMark, "", "the self-test wrote the live marker");
 });
 
-await check("B all 13 goal-ask exports exist and are callable, and the routing copies are gone", async () => {
+await check("B all 12 goal-ask exports exist and are callable, and the routing copies are gone", async () => {
   const mod = await freshAsk();
   const expected = {
-    EFFORTS: "object", judgeEffort: "function", judgeBudgetMs: "function", safeError: "function",
+    judgeEffort: "function", judgeBudgetMs: "function", safeError: "function",
     messageText: "function", candidates: "function", askDeepSeek: "function", engineBase: "function",
     engineExternalKey: "function", ask: "function",
     probeJudge: "function", answerFromResponse: "function", usageFromResponse: "function",
   };
   const missing = Object.keys(expected).filter((k) => typeof mod[k] !== expected[k]);
   assert.deepEqual(missing, [], `missing or wrong: ${missing.join(", ")}`);
-  assert.equal(Object.keys(mod).filter((k) => k in expected).length, 13);
+  assert.equal(Object.keys(mod).filter((k) => k in expected).length, 12);
   for (const gone of ["rowUrl", "openCodeRows", "healthyRows", "loadRecentQuotaFailures", "noteQuotaFailure"]) {
     assert.equal(mod[gone], undefined, `${gone} is a second copy of the engine's routing and must not come back`);
   }
@@ -286,15 +286,20 @@ await check("B all 13 goal-ask exports exist and are callable, and the routing c
 
 /* ----------------------------------------------------------------- C: effort */
 
-await check("C EFFORTS is exactly low/high/max, and judgeEffort normalises or refuses", async () => {
-  const { EFFORTS, judgeEffort } = await freshAsk();
-  assert.deepEqual(EFFORTS, ["low", "high", "max"]);
+await check("C judgeEffort takes the levels each model publishes, and refuses the rest", async () => {
+  const { judgeEffort: takes } = await freshAsk();
+  const judgeEffort = (value, model = "deepseek-v4.1-flash") => takes(value, model);
+  assert.equal(judgeEffort("off"), "off");
+  assert.equal(judgeEffort("medium", "gemini-4-carbon"), "medium");
+  assert.equal(judgeEffort("medium", "museglimmer-30b-uncensored"), "medium");
+  assert.throws(() => judgeEffort("max", "gemini-4-carbon"), /low \| medium \| high/);
+  assert.throws(() => judgeEffort("high", "nobody-lists-this"), /publishes no effort levels/);
   assert.equal(judgeEffort(" MAX "), "max");
   assert.equal(judgeEffort("High"), "high");
   assert.equal(judgeEffort("low"), "low");
   for (const empty of ["", "   ", null, undefined]) assert.equal(judgeEffort(empty), "");
   for (const bad of ["medium", "xhigh", "garbage", 5, "low high"]) {
-    assert.throws(() => judgeEffort(bad), /effort must be one of low \| high \| max/, `accepted ${JSON.stringify(bad)}`);
+    assert.throws(() => judgeEffort(bad), /effort must be one of off \| low \| high \| max/, `accepted ${JSON.stringify(bad)}`);
   }
 });
 
@@ -701,7 +706,7 @@ await check("K goal-judge: show, both providers, model with spaces, effort forms
   assert.equal(JSON.parse(fs.readFileSync(cfg, "utf8")).effort, "xhigh", "qwen's own top level must be accepted");
   r = await cli(["effort", "max"]);
   assert.equal(r.status, 64, "max is a DeepSeek level, not one of Qwen's low/high/xhigh");
-  assert.match(r.stdout, /effort must be one of: low, high, xhigh/);
+  assert.match(r.stdout, /effort must be one of: none, low, high, xhigh/);
 
   r = await cli(["claude"]);
   assert.equal(r.status, 0, r.stderr);
@@ -729,7 +734,7 @@ await check("K goal-judge: show, both providers, model with spaces, effort forms
     const before = fs.readFileSync(cfg, "utf8");
     r = await cli(["effort", bad]);
     assert.equal(r.status, 64, `effort ${bad} was accepted`);
-    assert.match(r.stdout, /effort must be one of: low, high, max/);
+    assert.match(r.stdout, /effort must be one of: off, low, high, max/);
     assert.equal(fs.readFileSync(cfg, "utf8"), before, `effort ${bad} changed the file`);
   }
   r = await cli(["effort"]);

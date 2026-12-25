@@ -31,7 +31,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { ENGINE_KEY, answered, fakeEngine, refused } from "./_fake_engine.mjs";
+import { ENGINE_KEY, answered, fakeClaudeModels, fakeEngine, refused } from "./_fake_engine.mjs";
+
+process.env.FLASH_CLAUDE_MODELS_SNAPSHOT = fakeClaudeModels();
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ASK = path.join(HERE, "goal-ask.mjs");
@@ -85,7 +87,7 @@ const VERDICT = '{"met": true, "impossible": false, "reason": "probe"}';
     const before = e.asks.length;
     const r = await run(ASK, ["--deepseek", "--model", "deepseek-v4.1-flash", "--effort", "medium"], { input: "hi", env: e.env });
     assert.equal(r.status, 2);
-    assert.match(r.stderr, /effort must be one of low \| high \| max/);
+    assert.match(r.stderr, /effort must be one of off \| low \| high \| max/);
     assert.equal(e.asks.length, before, "a refused effort still spent a request");
   });
   await e.close();

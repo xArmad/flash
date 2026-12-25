@@ -191,6 +191,24 @@ check("S8 a key with no saved accounts writes no free row and hides nothing new"
   }
 });
 
+check("S8b a free model no list offers any more leaves the picker; a list that was not read hides nothing", () => {
+  const { db, dir } = freshDb();
+  const listing = (...ids) => ({ ok: true, models: new Map(ids.map((id) => [id, { id, name: id, input: [], efforts: [] }])) });
+  const visible = () => query(db, SUBQ_MODEL).filter((row) => !row.hidden).length;
+  const sync = (catalog, zen) => rows.reconcileGoRows(db, keys(KEY_A), { catalog, zen });
+  try {
+    sync(listing("deepseek-v4.1-flash", SUBQ_MODEL), listing("another-model"));
+    assert.equal(visible(), 1);
+    sync(listing("deepseek-v4.1-flash"), { ok: false, models: new Map() });
+    assert.equal(visible(), 1, "one unread list hid the model");
+    sync(listing("deepseek-v4.1-flash"), listing("another-model"));
+    assert.equal(visible(), 0, "a model that answers 410 Gone is still offered");
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // ------------------------------------------------------------------ engine parity
 
 // The engine is the RUST sibling project (`cursor-byok`), which is gitignored and so

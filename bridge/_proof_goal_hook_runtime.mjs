@@ -31,7 +31,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { answered, fakeEngine, runNode } from "./_fake_engine.mjs";
+import { answered, fakeClaudeModels, fakeEngine, runNode } from "./_fake_engine.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const box = fs.mkdtempSync(path.join(os.tmpdir(), "goal-hook-runtime-"));
@@ -248,7 +248,7 @@ await check("A12 the judge chosen beside the goals is the one that is asked", as
   const engine = await fakeEngine(({ res }) => answered(res, notMet));
   try {
     await runNode(["--no-warnings", path.join(HERE, "goal-hook-entry.mjs")], {
-      env: { ...engine.env, FLASH_GOAL_JUDGE: "", USERPROFILE: box, HOME: box },
+      env: { ...engine.env, FLASH_GOAL_JUDGE: "", USERPROFILE: box, HOME: box, FLASH_CLAUDE_MODELS_SNAPSHOT: fakeClaudeModels([], { "proof-model": ["low"] }) },
       input: JSON.stringify({ conversation_id: chat, status: "success", generation_id: "gen-a12", transcript: "work" }),
     });
     assert.deepEqual([engine.asks[0]?.body.model, engine.asks[0]?.body.effort], ["proof-model", "low"]);

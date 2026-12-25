@@ -286,7 +286,7 @@ function setHotProvider(provider) {
 // written by _sync_claude_models.mjs). The panel shows it and offers a refresh.
 function claudeModelsSnapshot() {
   const row = readJson(MODELS_SNAPSHOT_PATH, null);
-  if (!row || typeof row !== "object" || !Array.isArray(row.models)) return null;
+  if (!row || typeof row !== "object" || !Array.isArray(row.models) || !row.models.length) return null;
   return { at: String(row.at || ""), source: String(row.source || ""), count: row.models.length, models: row.models.map((m) => ({ id: m.id, displayName: m.displayName || "", contextWindow: m.contextWindow, maxTokens: m.maxTokens, cost: m.cost || null })), synced: row.synced || null };
 }
 

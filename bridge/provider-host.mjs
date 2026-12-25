@@ -282,9 +282,9 @@ export function startProviderHost({
           const [{ goKeysForRows, routingStatus }, { syncGoRows }] = await Promise.all([import("./go-accounts.mjs"), import("./go-model-rows.mjs")]);
           const result = await syncGoRows(await goKeysForRows(), { log: logLine, mode: routingStatus().go });
           lastRowSync = { at: new Date().toISOString(), ...result };
-          // A renamed Go row must reach the Task menu's labels too; they are
-          // written by the Claude model sync from the visible rows.
-          if (result.renamed?.length || result.added?.length) void syncClaude();
+          // Every visible row's name and levels, for the goal judge and the Task menu.
+          const { refreshPickerRows } = await import("./_sync_claude_models.mjs");
+          if (refreshPickerRows()) logLine("model list: names or levels changed");
         } catch (error) {
           lastRowSync = { at: new Date().toISOString(), ok: false, reason: String(error?.message || error) };
           logLine(`go rows sync failed: ${lastRowSync.reason}`);

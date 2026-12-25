@@ -27,6 +27,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import judges from "./flash-switch/judge.js";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_MODEL = process.env.FLASH_GOAL_MODEL || "claude-haiku-5-5";
@@ -46,7 +47,7 @@ function claudeOutputLimit(model) {
   return Number.isFinite(limit) && limit > 0 ? limit : null;
 }
 
-/** What Anthropic publishes for one model (output limit, effort levels), from the synced list. */
+/** What Anthropic publishes for one model, from the synced list. */
 function publishedClaudeModel(model) {
   try {
     const here = path.dirname(fileURLToPath(import.meta.url));
@@ -67,24 +68,17 @@ function arg(name, fallback = "") {
   return next && !String(next).startsWith("--") ? next : fallback;
 }
 
-/**
- * DeepSeek effort is low | high | max and nothing else. Anything else is refused
- * by the provider's own validator mid-call, which spent a request to learn it;
- * refuse before spending one. Empty means "the provider's default".
- *
- * Qwen4 is a different family: its local row publishes low | high | xhigh (no
- * max) with xhigh as the default (2026-12-22, the row's reasoning_levels_json).
- * Claude's levels differ per model and are the ones Anthropic publishes.
- */
-export const EFFORTS = ["low", "high", "max"];
-export const QWEN_EFFORTS = ["low", "high", "xhigh"];
 /** The largest delay AbortSignal.timeout() and undici accept (2^31-1 ms). */
 const MAX_TIMER_MS = 2147483647;
 
-export function judgeEffort(value, judge = "deepseek", model = "") {
+/**
+ * The level to ask for: one the model publishes, or "" for the provider's
+ * default. A provider refuses any other mid-call, after the request is spent.
+ */
+export function judgeEffort(value, model) {
   const level = String(value ?? "").trim().toLowerCase();
   if (!level) return "";
-  const allowed = judge === "claude" ? publishedClaudeModel(model)?.levels || [] : judge === "qwen" ? QWEN_EFFORTS : EFFORTS;
+  const allowed = judges.effortLevels(model);
   if (!allowed.length) throw new Error(`${model} publishes no effort levels, got ${JSON.stringify(String(value))}`);
   if (!allowed.includes(level)) {
     throw new Error(`effort must be one of ${allowed.join(" | ")} (or empty for the provider default), got ${JSON.stringify(String(value))}`);
@@ -229,9 +223,9 @@ export function candidates() {
  * `allQuota` keep the hook's contract: `allQuota` is true only when the engine
  * reports that every account of the chain is cooling.
  */
-export async function askDeepSeek({ prompt, model = process.env.FLASH_GOAL_DS_MODEL || "deepseek-v4.1-flash", effort = "", engine = "", judge = "deepseek" } = {}) {
+export async function askDeepSeek({ prompt, model = process.env.FLASH_GOAL_DS_MODEL || "deepseek-v4.1-flash", effort = "", engine = "" } = {}) {
   let level;
-  try { level = judgeEffort(effort || process.env.FLASH_GOAL_DS_EFFORT || "", judge); }
+  try { level = judgeEffort(effort || process.env.FLASH_GOAL_DS_EFFORT || "", model); }
   catch (error) { return { ok: false, error: safeError(error) }; }
   const base = engine || await engineBase();
   const key = await engineExternalKey(base);
@@ -321,7 +315,7 @@ export async function ask({ prompt, model = DEFAULT_MODEL, effort = "", url = ""
     return { ok: false, error: `no published output limit for ${model} in Flash's Claude model list; run the model sync (node bridge/_sync_claude_models.mjs)` };
   }
   let level;
-  try { level = judgeEffort(effort, "claude", model); }
+  try { level = judgeEffort(effort, model); }
   catch (error) { return { ok: false, error: safeError(error) }; }
   const body = JSON.stringify({
     model,
@@ -373,7 +367,7 @@ export async function probeJudge({ judge = "deepseek", model = "", effort = "" }
   // qwen) goes through the engine's routed-ask with its own model and effort.
   if (judge === "claude") return ask({ prompt, model: model || DEFAULT_MODEL, effort });
   const fallbackModel = judge === "qwen" ? "qwen4-35b-a3b-uncensored" : "deepseek-v4.1-flash";
-  return askDeepSeek({ prompt, model: model || fallbackModel, effort, judge });
+  return askDeepSeek({ prompt, model: model || fallbackModel, effort });
 }
 
 /** The answer text, whether the endpoint answered one JSON object or an SSE
@@ -431,10 +425,6 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToP
   const qwenFlag = process.argv.includes("--qwen");
   // A bare --qwen defaults to the local Qwen4 row; --model still overrides.
   const engineModel = arg("--model", qwenFlag ? "qwen4-35b-a3b-uncensored" : (process.env.FLASH_GOAL_DS_MODEL || "deepseek-v4.1-flash"));
-  // The Qwen4 row publishes its own effort scale (low/high/xhigh). Select it
-  // from the explicit flag or the qwen4 model id, so a stored qwen config can
-  // never be validated against DeepSeek's low/high/max list.
-  const engineJudge = qwenFlag || /^qwen4/i.test(engineModel) ? "qwen" : "deepseek";
   const result = useDeepSeek
     ? await askDeepSeek({
       prompt,
@@ -443,7 +433,6 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToP
       // dropped and every call used the provider default. FLASH_GOAL_DS_EFFORT
       // stays the fallback the /judge command uses.
       effort: arg("--effort", ""),
-      judge: engineJudge,
     })
     : await ask({ prompt, model: arg("--model", DEFAULT_MODEL), effort: arg("--effort", ""), url: arg("--url", "") });
   if (!result.ok) {

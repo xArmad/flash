@@ -7,7 +7,7 @@
  *   node bridge/goal-judge.mjs qwen                  judge on the local Qwen4 row (engine route)
  *   node bridge/goal-judge.mjs claude                judge on Claude Haiku
  *   node bridge/goal-judge.mjs model <name or id>    a model by the picker's name or its id
- *   node bridge/goal-judge.mjs effort <level>        reasoning effort (deepseek: low|high|max, qwen: low|high|xhigh, claude: what the model publishes)
+ *   node bridge/goal-judge.mjs effort <level>        reasoning effort: a level the model publishes (show lists them)
  *   node bridge/goal-judge.mjs --probe               one live call, printed
  *
  * Why DeepSeek goes through the engine: the engine owns the OpenCode account
@@ -41,8 +41,8 @@ const ENGINE_JUDGES = ["deepseek", "qwen"];
 
 const JUDGES = {
   claude: { label: "Claude (Flash transport :8771)", env: {} },
-  deepseek: { label: "DeepSeek (the chat's own OpenCode routing)", env: { FLASH_GOAL_DS: "1", FLASH_GOAL_DS_MODEL: "deepseek-v4.1-flash" } },
-  qwen: { label: "Qwen4 35B A3B Uncensored (local Basalt server, engine route)", env: { FLASH_GOAL_DS: "1", FLASH_GOAL_DS_MODEL: "qwen4-35b-a3b-uncensored" } },
+  deepseek: { label: "routed like a chat", env: { FLASH_GOAL_DS: "1", FLASH_GOAL_DS_MODEL: "deepseek-v4.1-flash" } },
+  qwen: { label: "local model", env: { FLASH_GOAL_DS: "1", FLASH_GOAL_DS_MODEL: "qwen4-35b-a3b-uncensored" } },
 };
 
 /**
@@ -99,15 +99,14 @@ async function engineExternalApi() {
 /** Each judge's own model and effort, from the picker's table. */
 const DEFAULTS = judges.JUDGES;
 
-/** The effort levels the chosen judge and model accept. */
+/** The effort levels the chosen model accepts. */
 function validEfforts(cfg) {
-  return judges.effortLevels(cfg.judge, cfg.model, MODEL_LIST);
+  return judges.effortLevels(cfg.model, MODEL_LIST);
 }
 
 /** The label for a judge, from the picker's own snapshot where it has one. */
 function judgeLabel(judge, model) {
-  const name = pickerName(model);
-  return name ? `${name} · ${JUDGES[judge].label}` : JUDGES[judge].label;
+  return `${pickerName(model) || model} · ${JUDGES[judge].label}`;
 }
 
 function viewConfig(value, corrupted = false) {
@@ -119,7 +118,7 @@ function viewConfig(value, corrupted = false) {
   // field keep flowing through save().
   const raw = value.effort === undefined ? d.effort : String(value.effort ?? "");
   const model = String(value.model || d.model);
-  const effort = usableEffort(raw, judge, model);
+  const effort = usableEffort(raw, model);
   return {
     judge,
     model,
@@ -190,8 +189,8 @@ function becauseOf(judge) {
   return judge === "claude"
     ? "Claude through Flash's transport; counts against your Claude usage"
     : judge === "qwen"
-      ? "The local Qwen4 35B A3B Uncensored row (Basalt on 127.0.0.1:8081) through the engine's routed-ask: no account, no cooldown, no usage; the model must be loaded or loadable"
-      : "DeepSeek through the engine's own route policy: the same account chain, cooldowns and hand-over a chat uses";
+      ? "A local model through the engine: no account and no usage; its own server must be running"
+      : "Through the engine's own route policy: the same accounts, cooldowns and hand-over a chat uses";
 }
 
 /** The chat a `chat ...` command targets: `--chat <id>` if given, else Cursor's exported chat id. */
@@ -338,7 +337,7 @@ async function chatCli(argv) {
     const state = chatState(chat);
     const base = state.active;
     const level = String(rest[2] || "").trim().toLowerCase();
-    const refused = level ? judges.effortRefusal(base.judge, base.model, level, MODEL_LIST) : "";
+    const refused = level ? judges.effortRefusal(base.model, level, MODEL_LIST) : "";
     if (refused) {
       console.log(refused);
       process.exitCode = 64;
@@ -464,7 +463,7 @@ if (arg === "chat" || arg === "chats") {
 } else if (arg === "effort") {
   const cfg = current();
   const level = value.trim().toLowerCase();
-  const refused = level ? judges.effortRefusal(cfg.judge, cfg.model, level, MODEL_LIST) : "";
+  const refused = level ? judges.effortRefusal(cfg.model, level, MODEL_LIST) : "";
   if (refused) {
     // An explicit value is never silently emptied: the owner wrote a level and
     // must learn it was rejected, not find the judge moved to the default.

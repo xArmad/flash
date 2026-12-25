@@ -55,18 +55,18 @@ check("V2 a second install reports unchanged and does not rewrite", () => {
 
 check("V4 the command names every verb and the settings file", () => {
   const text = fs.readFileSync(userFile, "utf8");
-  for (const verb of ["deepseek", "claude", "effort low", "effort high", "effort max", "model <name or id>", "status", "test", "goal-judge.json"]) {
+  for (const verb of ["deepseek", "claude", "effort <level>", "chat effort <level>", "model <name or id>", "status", "test", "goal-judge.json"]) {
     assert.ok(text.includes(verb), `missing: ${verb}`);
   }
 });
 
-check("V5 the levels of all three judges are described, Claude's as its model publishes them", () => {
+check("V5 a model's levels are the ones its provider publishes; no list is typed", () => {
   const text = fs.readFileSync(userFile, "utf8");
   assert.doesNotMatch(text, /DeepSeek and Qwen only/i);
-  assert.match(text, /Claude[^.]*levels[^.]*publishes/i);
+  assert.match(text, /takes only the\s+levels its provider publishes/);
+  assert.match(text, /effortChoices/);
   assert.match(text, /model opus 5\.6 xhigh/i);
-  assert.match(text, /low, high,\s+and max/);
-  assert.match(text, /low, high, and xhigh/);
+  assert.doesNotMatch(text, /low, (medium, )?high/);
 });
 
 check("V6 the front matter is one Cursor loads", () => {

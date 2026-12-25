@@ -1,5 +1,21 @@
 # Changes
 
+## 2026-12-25 - 271 (fix): a Claude judge takes the effort levels its model publishes
+
+**Why.** The owner asked for Opus 5.6 xhigh as one chat's judge and got Opus 5.6 without it: "the judge tool only takes an effort level
+for DeepSeek and Qwen". Anthropic publishes low to max for that model and the picker offers them. The judge had its own typed list, in
+three places, that said Claude has none, and its request to Claude carried no effort at all.
+
+**What changed.** `judge.js` `effortLevels(judge, model)` is the one answer for the command, the picker and the hook; for Claude it reads
+the levels from the synced model list, so Haiku 4.5, which publishes none, still takes none. `goal-ask.mjs` sends the level as
+`output_config.effort`. A level can follow the name (`/judge chat opus 5.6 xhigh`), and one the new model lacks is dropped on a model
+change. The last transport now gets all the time left instead of 30 s, because a deep check can need it.
+
+**Tests changed.** Four checks demanded the old rule (exports K, chat C2, picker C10, command text V5); the owner's request and the
+real-efforts rule in AGENTS.md decide against them. Picker C12 now looks for the flag instead of an environment variable.
+
+**Proof.** `_proof_goal_judge_chat` C11-C13 and picker C10, red before. Live: the chat's judge answered with xhigh in the wire log.
+Left: Muse-Glimmer also publishes medium, which the local judge still refuses.
 ## 2026-12-25 - 270 (fix) Cursor can send turns through the network client again
 
 The local loop gate still permits network fallback. Both windows now remove §269's injected

@@ -389,7 +389,7 @@ function judgeArgv(judgeCmd, conversationId) {
   if (cfg.judge !== "claude") args.push(`--${cfg.judge}`);
   // goal-ask refuses a level the judge does not know, which failed every check
   // while a hand-written "medium" was stored.
-  const effort = usableEffort(cfg.effort, cfg.judge);
+  const effort = usableEffort(cfg.effort, cfg.judge, cfg.model);
   if (effort) args.push("--effort", effort);
   return [process.execPath, ...args];
 }

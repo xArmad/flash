@@ -25,6 +25,10 @@
  *   C9  a model is chosen by the picker's name or its id, and the judge that
  *       serves it comes with it, for a chat and globally alike
  *   C10 a chat judge that cannot be deleted is never reported as removed
+ *   C11 a Claude judge takes the levels its model publishes, also said in one go
+ *       ("Opus 5.6 xhigh"), and refuses the others without changing anything
+ *   C12 that level reaches Anthropic, and only when the model publishes it
+ *   C13 the last transport gets all the time that is left, so a slow check answers
  *
  * Usage: node bridge/_proof_goal_judge_chat.mjs
  */
@@ -181,8 +185,8 @@ await check("C2 chat effort validation matches the chosen judge's scale", async 
 
   const claudeBefore = fs.readFileSync(chatFile("chat-one"), "utf8");
   r = await cli(["chat", "effort", "low"], { CURSOR_CONVERSATION_ID: "chat-one" });
-  assert.equal(r.status, 64, "a Claude judge accepted a reasoning effort");
-  assert.match(r.stdout, /effort applies to engine-routed judges/);
+  assert.equal(r.status, 64, "a level was accepted for a model with no published levels");
+  assert.match(r.stdout, /publishes no effort levels/);
   assert.equal(fs.readFileSync(chatFile("chat-one"), "utf8"), claudeBefore);
 
   // A new chat override from `chat model` keeps the global judge and effort.
@@ -467,6 +471,109 @@ await check("C10 a chat judge that cannot be deleted is never reported as remove
   assert.equal(r.status, 2, r.stdout);
   assert.match(r.stderr, /was not removed/);
   assert.doesNotMatch(r.stdout, /removed/);
+});
+
+const CLAUDE_LEVELS = path.join(box, "levels.json");
+fs.writeFileSync(CLAUDE_LEVELS, JSON.stringify({
+  labels: { "claude-opus-5-6": "Opus 5.6", "claude-opus-4-5": "Opus 4.5", "claude-haiku-4-5": "Haiku 4.5", "deepseek-v4.1-flash": "DeepSeek V4.1 Flash 1214" },
+  models: [
+    { id: "claude-opus-5-6", maxTokens: 32000, levels: ["low", "medium", "high", "xhigh", "max"] },
+    { id: "claude-opus-4-5", maxTokens: 32000, levels: ["low", "medium", "high"] },
+    { id: "claude-haiku-4-5", maxTokens: 32000 },
+  ],
+}));
+
+await check("C11 a Claude judge takes the levels its model publishes, in one go or two", async () => {
+  const names = { FLASH_CLAUDE_MODELS_SNAPSHOT: CLAUDE_LEVELS };
+  for (const { prefix, env, file } of [
+    { prefix: ["chat"], env: { ...names, CURSOR_CONVERSATION_ID: "chat-levels" }, file: chatFile("chat-levels") },
+    { prefix: [], env: names, file: cfgFile },
+  ]) {
+    const say = (...args) => cli([...prefix, ...args], env);
+    const stored = () => { const { judge, model, effort } = JSON.parse(fs.readFileSync(file, "utf8")); return [judge, model, effort]; };
+    const ok = async (...args) => { const r = await say(...args); assert.equal(r.status, 0, r.stdout + r.stderr); return r.stdout; };
+    await ok("deepseek");
+    assert.match(await ok("model", "Opus", "5.6", "xhigh"), /xhigh/);
+    assert.deepEqual(stored(), ["claude", "claude-opus-5-6", "xhigh"]);
+    await ok("effort", "max");
+    assert.deepEqual(stored(), ["claude", "claude-opus-5-6", "max"]);
+    const shown = JSON.parse(await ok("show"));
+    assert.equal(shown.effort, "max");
+    assert.deepEqual(shown.effortChoices.slice(0, 5), ["low", "medium", "high", "xhigh", "max"]);
+    await ok("model", "opus 4.5");
+    assert.deepEqual(stored(), ["claude", "claude-opus-4-5", ""], "a level the new model lacks was kept");
+    await ok("effort", "high");
+    await ok("model", "opus 5.6");
+    assert.deepEqual(stored(), ["claude", "claude-opus-5-6", "high"], "a level both models have was lost");
+    await ok("model", "opus 4.5 high");
+    const before = fs.readFileSync(file, "utf8");
+    for (const args of [["effort", "xhigh"], ["model", "opus 4.5 xhigh"]]) {
+      const r = await say(...args);
+      assert.equal(r.status, 64, args.join(" "));
+      assert.match(r.stdout, /low, medium, high/);
+    }
+    assert.equal((await say("model", "haiku 4.5 high")).status, 64);
+    assert.equal(fs.readFileSync(file, "utf8"), before, "a refused level changed the file");
+    await ok("model", "deepseek v4.1 flash 1214 max");
+    assert.deepEqual(stored(), ["deepseek", "deepseek-v4.1-flash", "max"]);
+  }
+});
+
+/** A Claude transport on loopback that answers "not met" after `delay` ms. */
+async function claudeStub(delay = 0) {
+  const bodies = [];
+  const server = http.createServer((req, res) => {
+    let raw = "";
+    req.on("data", (chunk) => { raw += chunk; });
+    req.on("end", () => {
+      bodies.push(JSON.parse(raw));
+      setTimeout(() => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ content: [{ type: "text", text: JSON.stringify({ met: false, impossible: false, reason: "not yet" }) }] }));
+      }, delay);
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return { bodies, url: `http://127.0.0.1:${server.address().port}/v1/messages`, close: () => { server.closeAllConnections(); server.close(); } };
+}
+
+await check("C12 the level reaches Anthropic, and only when the model publishes it", async () => {
+  const goal = await import("./goal.mjs");
+  const stub = await claudeStub();
+  try {
+    for (const [chat, model, effort, sent] of [
+      ["wire-xhigh", "claude-opus-5-6", "xhigh", { effort: "xhigh" }],
+      ["wire-none", "claude-opus-5-6", "", undefined],
+      ["wire-lacks", "claude-opus-4-5", "xhigh", undefined],
+    ]) {
+      fs.mkdirSync(chatDir, { recursive: true });
+      fs.writeFileSync(chatFile(chat), JSON.stringify({ conversationId: chat, judge: "claude", model, effort }));
+      goal.startGoal(chat, `objective for ${chat}`, { global: true, bound: chat, workspace: WS });
+      goal.bindGoal(chat);
+      const r = await run(HOOK_ENTRY, [], {
+        env: baseEnv({ FLASH_GOAL_API_URL: stub.url, FLASH_CLAUDE_MODELS_SNAPSHOT: CLAUDE_LEVELS }),
+        input: JSON.stringify({ hook_event_name: "Stop", conversation_id: chat, generation_id: `gen-${chat}`, status: "success", transcript: "work done", workspace_roots: [WS] }),
+      });
+      assert.match(r.stdout, /Continue working/, r.stdout + r.stderr);
+      assert.equal(stub.bodies.at(-1).model, model);
+      assert.deepEqual(stub.bodies.at(-1).output_config, sent, chat);
+    }
+    assert.equal(stub.bodies.length, 3);
+    const probe = await cli(["chat", "test", "--chat", "wire-xhigh"], { FLASH_GOAL_API_URL: stub.url, FLASH_CLAUDE_MODELS_SNAPSHOT: CLAUDE_LEVELS });
+    assert.equal(probe.status, 0, probe.stdout);
+    assert.deepEqual(stub.bodies.at(-1).output_config, { effort: "xhigh" }, "the test asked at another level than the checks");
+  } finally { stub.close(); }
+});
+
+await check("C13 a slow answer from the last transport is waited for", async () => {
+  const stub = await claudeStub(1500);
+  try {
+    const r = await run(path.join(HERE, "goal-ask.mjs"), ["--model", "claude-opus-5-6", "--url", stub.url], {
+      env: baseEnv({ FLASH_CLAUDE_MODELS_SNAPSHOT: CLAUDE_LEVELS, FLASH_GOAL_ROW_TIMEOUT_MS: "500" }), input: "judge this",
+    });
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /not yet/);
+  } finally { stub.close(); }
 });
 
 fs.rmSync(box, { recursive: true, force: true });

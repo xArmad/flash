@@ -60,12 +60,13 @@ check("V4 the command names every verb and the settings file", () => {
   }
 });
 
-check("V5 effort is for DeepSeek and Qwen only and lists both scales", () => {
+check("V5 the levels of all three judges are described, Claude's as its model publishes them", () => {
   const text = fs.readFileSync(userFile, "utf8");
-  assert.match(text, /Effort applies to\s+DeepSeek and Qwen only/i);
+  assert.doesNotMatch(text, /DeepSeek and Qwen only/i);
+  assert.match(text, /Claude[^.]*levels[^.]*publishes/i);
+  assert.match(text, /model opus 5\.6 xhigh/i);
   assert.match(text, /low, high,\s+and max/);
   assert.match(text, /low, high, and xhigh/);
-  assert.ok(!/effort medium/.test(text), "medium is offered but neither row accepts it");
 });
 
 check("V6 the front matter is one Cursor loads", () => {

@@ -7,7 +7,7 @@
  *   node bridge/goal-judge.mjs qwen                  judge on the local Qwen4 row (engine route)
  *   node bridge/goal-judge.mjs claude                judge on Claude Haiku
  *   node bridge/goal-judge.mjs model <name or id>    a model by the picker's name or its id
- *   node bridge/goal-judge.mjs effort <level>        reasoning effort (deepseek: low|high|max, qwen: low|high|xhigh)
+ *   node bridge/goal-judge.mjs effort <level>        reasoning effort (deepseek: low|high|max, qwen: low|high|xhigh, claude: what the model publishes)
  *   node bridge/goal-judge.mjs --probe               one live call, printed
  *
  * Why DeepSeek goes through the engine: the engine owns the OpenCode account
@@ -37,8 +37,6 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 // owner's settings file. Production always uses <bridge>/state/goal-judge.json.
 const CONFIG = process.env.FLASH_GOAL_JUDGE_STATE || path.join(HERE, "state", "goal-judge.json");
 const STATE_DIR = path.dirname(CONFIG);
-const VALID_EFFORT = ["low", "high", "max"];
-const VALID_EFFORT_QWEN = ["low", "high", "xhigh"];
 const ENGINE_JUDGES = ["deepseek", "qwen"];
 
 const JUDGES = {
@@ -63,10 +61,12 @@ function modelListFile() {
   return process.env.FLASH_CLAUDE_MODELS_SNAPSHOT || path.join(accounts, "claude-models.json");
 }
 
+const MODEL_LIST = { readFile: () => fs.readFileSync(modelListFile(), "utf8") };
+
 /** `model <text>` against the picker's list, saying so when the text is not on it. */
 function modelRequest(cfg, text) {
-  const { change, listed } = judges.modelRequest(cfg, text, { readFile: () => fs.readFileSync(modelListFile(), "utf8") });
-  return { change, note: listed ? "" : `${JSON.stringify(text)} is not in the model list; saved exactly as typed` };
+  const { change, listed, refused } = judges.modelRequest(cfg, text, MODEL_LIST);
+  return { change, refused, note: listed ? "" : `${JSON.stringify(text)} is not in the model list; saved exactly as typed` };
 }
 
 function readJson(file, fallback = null) {
@@ -99,11 +99,9 @@ async function engineExternalApi() {
 /** Each judge's own model and effort, from the picker's table. */
 const DEFAULTS = judges.JUDGES;
 
-/** The effort levels a judge accepts: DeepSeek and Qwen4 have different scales. */
-function validEfforts(judge) {
-  if (judge === "qwen") return VALID_EFFORT_QWEN;
-  if (judge === "deepseek") return VALID_EFFORT;
-  return [];
+/** The effort levels the chosen judge and model accept. */
+function validEfforts(cfg) {
+  return judges.effortLevels(cfg.judge, cfg.model, MODEL_LIST);
 }
 
 /** The label for a judge, from the picker's own snapshot where it has one. */
@@ -120,10 +118,11 @@ function viewConfig(value, corrupted = false) {
   // efforts fall back to the provider default and say so; `at` and any other
   // field keep flowing through save().
   const raw = value.effort === undefined ? d.effort : String(value.effort ?? "");
-  const effort = usableEffort(raw, judge);
+  const model = String(value.model || d.model);
+  const effort = usableEffort(raw, judge, model);
   return {
     judge,
-    model: String(value.model || d.model),
+    model,
     effort,
     ...(corrupted ? { corrupted: true } : {}),
     ...(value.effort !== undefined && effort !== raw ? { rejectedEffort: String(value.effort) } : {}),
@@ -236,7 +235,7 @@ function chatState(chat) {
 async function chatShow(chat) {
   const { global, exists, raw, override, active } = chatState(chat);
   const ext = await engineExternalApi();
-  const levels = validEfforts(active.judge);
+  const levels = validEfforts(active);
   console.log(JSON.stringify({
     chat,
     scope: override ? "chat" : "global",
@@ -261,7 +260,7 @@ async function chatShow(chat) {
     commands: {
       chatProviders: Object.keys(JUDGES).filter((name) => name !== active.judge).map((name) => `node bridge/goal-judge.mjs chat ${name}`),
       chatModel: "node bridge/goal-judge.mjs chat model <id>",
-      chatEffort: `node bridge/goal-judge.mjs chat effort <${levels.join("|") || "low|high|max"}>`,
+      chatEffort: `node bridge/goal-judge.mjs chat effort <${levels.join("|") || "level"}>`,
       chatRemove: "node bridge/goal-judge.mjs chat off",
       chatProbe: "node bridge/goal-judge.mjs chat test",
     },
@@ -322,7 +321,8 @@ async function chatCli(argv) {
     }
     const state = chatState(chat);
     const base = state.active;
-    const { change, note } = modelRequest(base, id);
+    const { change, note, refused } = modelRequest(base, id);
+    if (refused) { console.log(refused); process.exitCode = 64; return; }
     // An existing override merges like the global file; a new one carries the
     // effective effort so only the model changes.
     const patch = state.override ? change : { effort: base.effort, ...change };
@@ -330,7 +330,7 @@ async function chatCli(argv) {
     if (saved) {
       console.log(`chat judge model -> ${saved.model} (judge ${saved.judge}${saved.effort ? `, effort ${saved.effort}` : ""}) for chat ${chat}`);
       if (note) console.log(note);
-      if (base.rejectedEffort !== undefined) console.log(`ignored effort ${JSON.stringify(base.rejectedEffort)}: it is not ${validEfforts(base.judge).join(", ") || "a level this judge accepts"}`);
+      if (base.rejectedEffort !== undefined) console.log(`ignored effort ${JSON.stringify(base.rejectedEffort)}: it is not ${validEfforts(base).join(", ") || "a level this judge accepts"}`);
     }
     return;
   }
@@ -338,14 +338,9 @@ async function chatCli(argv) {
     const state = chatState(chat);
     const base = state.active;
     const level = String(rest[2] || "").trim().toLowerCase();
-    const levels = validEfforts(base.judge);
-    if (!levels.length && level) {
-      console.log(`effort applies to engine-routed judges (deepseek, qwen) only; this chat's judge is ${base.judge}. Run "node bridge/goal-judge.mjs chat deepseek" or "node bridge/goal-judge.mjs chat qwen" first.`);
-      process.exitCode = 64;
-      return;
-    }
-    if (levels.length && level && !levels.includes(level)) {
-      console.log(`effort must be one of: ${levels.join(", ")} (or empty for the provider default)`);
+    const refused = level ? judges.effortRefusal(base.judge, base.model, level, MODEL_LIST) : "";
+    if (refused) {
+      console.log(refused);
       process.exitCode = 64;
       return;
     }
@@ -415,11 +410,11 @@ if (arg === "chat" || arg === "chats") {
     label: judgeLabel(cfg.judge, cfg.model),
     because,
     engineExternalApi: ext,
-    effortChoices: validEfforts(cfg.judge).length ? [...validEfforts(cfg.judge), "(empty = provider default)"] : [],
+    effortChoices: validEfforts(cfg).length ? [...validEfforts(cfg), "(empty = provider default)"] : [],
     commands: {
       providers: Object.keys(JUDGES).filter((name) => name !== cfg.judge).map((name) => `node bridge/goal-judge.mjs ${name}`),
       model: "node bridge/goal-judge.mjs model <id>",
-      effort: `node bridge/goal-judge.mjs effort <${validEfforts(cfg.judge).join("|") || "low|high|max"}>`,
+      effort: `node bridge/goal-judge.mjs effort <${validEfforts(cfg).join("|") || "level"}>`,
       probe: "node bridge/goal-judge.mjs --probe",
     },
   }, null, 2));
@@ -455,25 +450,25 @@ if (arg === "chat" || arg === "chats") {
     // sanitised VIEW) used to replace a hand-written, invalid `effort` with ""
     // on a model change, so the owner's value vanished silently and the
     // "ignored effort" warning lost its subject.
-    const { change, note } = modelRequest(cfg, id);
-    const next = commit(change);
-    if (next) {
+    const { change, note, refused } = modelRequest(cfg, id);
+    const next = refused ? null : commit(change);
+    if (refused) {
+      console.log(refused);
+      process.exitCode = 64;
+    } else if (next) {
       console.log(`judge model -> ${next.model} (judge ${next.judge}${next.effort ? `, effort ${next.effort}` : ""})`);
       if (note) console.log(note);
-      if (cfg.rejectedEffort !== undefined) console.log(`ignored effort ${JSON.stringify(cfg.rejectedEffort)}: it is not ${validEfforts(cfg.judge).join(", ") || "a level this judge accepts"}`);
+      if (cfg.rejectedEffort !== undefined) console.log(`ignored effort ${JSON.stringify(cfg.rejectedEffort)}: it is not ${validEfforts(cfg).join(", ") || "a level this judge accepts"}`);
     }
   }
 } else if (arg === "effort") {
   const cfg = current();
   const level = value.trim().toLowerCase();
-  const levels = validEfforts(cfg.judge);
-  if (!levels.length && level) {
-    console.log(`effort applies to engine-routed judges (deepseek, qwen) only; the judge is ${cfg.judge}. Run "node bridge/goal-judge.mjs deepseek" or "node bridge/goal-judge.mjs qwen" first.`);
-    process.exitCode = 64;
-  } else if (levels.length && level && !levels.includes(level)) {
+  const refused = level ? judges.effortRefusal(cfg.judge, cfg.model, level, MODEL_LIST) : "";
+  if (refused) {
     // An explicit value is never silently emptied: the owner wrote a level and
     // must learn it was rejected, not find the judge moved to the default.
-    console.log(`effort must be one of: ${levels.join(", ")} (or empty for the provider default)`);
+    console.log(refused);
     process.exitCode = 64;
   } else {
     const next = commit({ judge: cfg.judge, effort: level });

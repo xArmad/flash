@@ -15,7 +15,7 @@
  *   C7  a failing probe reports the reason and does not claim success
  *   C8  the command NEVER throws at the owner, even if the picker blows up
  *   C9  the palette command is contributed and registered
- *   C10 a Claude judge is offered no effort row (it has no reasoning level)
+ *   C10 a Claude judge is offered the levels its model publishes, and is tested at the chosen one
  *   C11 a DeepSeek judge is offered all three efforts
  *   C12 "Test the judge" runs goal-ask for the CHOSEN judge, with a prompt on stdin
  *   C13 the judge's name is the picker's own name for the model, so the 1017 ->
@@ -194,12 +194,28 @@ check("C9 the command is contributed and registered", () => {
   assert.ok(ext.includes('registerCommand("flash.judge"'), "not registered in extension.js");
 });
 
-await checkAsync("C10 a Claude judge is offered no effort row (it has no reasoning level)", async () => {
-  let seen = null;
-  const s = store({ judge: "claude", model: "claude-haiku-5-5", effort: "" });
-  await judge.pickJudge(s, { showQuickPick: async (items) => { seen = items; return null; } });
-  assert.ok(!seen.some((i) => i.action === "effort"), "effort rows are offered for a Claude judge");
-  assert.ok(seen.some((i) => /effort is for DeepSeek and Qwen only/.test(i.label)), "nothing says why effort is missing");
+await checkAsync("C10 a Claude judge is offered the levels its model publishes, and is tested at the chosen one", async () => {
+  const readLabels = () => JSON.stringify({ labels: {}, models: [{ id: "claude-opus-5-6", levels: ["low", "medium", "high", "xhigh", "max"] }, { id: "claude-haiku-4-5" }] });
+  const offered = async (model) => {
+    let seen = null;
+    await judge.pickJudge({ ...store({ judge: "claude", model, effort: "xhigh" }), readLabels }, { showQuickPick: async (items) => { seen = items; return null; } });
+    return seen;
+  };
+  const opus = (await offered("claude-opus-5-6")).filter((i) => i.action === "effort");
+  assert.deepEqual(opus.map((i) => i.value), ["low", "medium", "high", "xhigh", "max"]);
+  assert.equal(opus.find((i) => i.value === "xhigh").description, "active");
+  const haiku = await offered("claude-haiku-4-5");
+  assert.ok(!haiku.some((i) => i.action === "effort"), "levels are offered that the model does not publish");
+  assert.ok(haiku.some((i) => /publishes no effort levels/.test(i.label)), "nothing says why effort is missing");
+  let args = null;
+  const { EventEmitter } = await import("node:events");
+  await judge.probe({ config: { judge: "claude", model: "claude-opus-5-6", effort: "xhigh" }, exec: (_exe, given) => {
+    args = given;
+    const child = Object.assign(new EventEmitter(), { stdin: { end() {} }, stdout: new EventEmitter(), stderr: new EventEmitter(), kill() {} });
+    setImmediate(() => child.emit("close"));
+    return child;
+  } });
+  assert.equal(args[args.indexOf("--effort") + 1], "xhigh", args.join(" "));
 });
 
 await checkAsync("C11 a DeepSeek judge is offered all three efforts", async () => {
@@ -255,11 +271,11 @@ await checkAsync("C12 Test the judge runs goal-ask for the CHOSEN judge with a p
     { exec: spawnFake },
   );
   assert.equal(calls.length, 1, `expected one judge call, got ${calls.length}`);
-  const { args, env } = calls[0];
+  const { args } = calls[0];
   assert.ok(args.includes("--deepseek"), `the chosen judge is DeepSeek but argv is ${args.join(" ")}`);
   assert.ok(args.includes("deepseek-v4.1-flash"), "the chosen model is not passed");
   assert.ok(!args.includes("--probe"), "goal-ask has no --probe flag");
-  assert.equal(env.FLASH_GOAL_DS_EFFORT, "max", "the chosen effort is not passed to goal-ask");
+  assert.equal(args[args.indexOf("--effort") + 1], "max", "the chosen effort is not passed to goal-ask");
 });
 
 await checkAsync("C13 the judge menu takes the picker's name, so a provider rename reaches it", async () => {

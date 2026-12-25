@@ -26,6 +26,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { renameWithRetry } from "./atomic-json.mjs";
+import judges from "./flash-switch/judge.js";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -124,19 +125,11 @@ export const STALL_LIMIT = Number(process.env.FLASH_GOAL_STALL_LIMIT ?? 3);
  * hook) imports it: importing goal-judge also ran its CLI body, which printed the
  * whole judge-config JSON to stdout BEFORE the hook's one `{"followup_message"}`
  * line - so Cursor could not parse the hook's answer and the goal silently never
- * continued. Only low/high/max reach a DeepSeek request; a Claude judge gets no
- * reasoning level and every other value means the provider default.
+ * continued. A level this judge and model do not take means the provider default.
  */
-export function usableEffort(value, judge) {
-  // Until 2026-12-22 only DeepSeek was engine-routed and the only judge that
-  // took a reasoning level. The local Qwen4 row is engine-routed too and
-  // publishes low/high/xhigh (its own scale, no "max"); its default is xhigh.
-  const levels = judge === "deepseek" ? ["low", "high", "max"]
-    : judge === "qwen" ? ["low", "high", "xhigh"]
-    : null;
-  if (!levels) return "";
+export function usableEffort(value, judge, model = "") {
   const level = String(value ?? "").trim().toLowerCase();
-  return levels.includes(level) ? level : "";
+  return level && judges.effortLevels(judge, model).includes(level) ? level : "";
 }
 
 /** Every goal currently active, oldest first (for `list`, `status`, and warnings). */

@@ -236,7 +236,7 @@ await check("R5 an invalid stored effort is not sent by the hook", async () => {
   for (const [stored, expected] of [["medium", ""], [" HIGH ", "high"], ["low", "low"], ["max", "max"], ["", ""], [5, ""], [null, ""]]) {
     assert.equal(usableEffort(stored, "deepseek"), expected, `effort ${JSON.stringify(stored)} -> ${usableEffort(stored, "deepseek")}`);
   }
-  assert.equal(usableEffort("max", "claude"), "", "a Claude judge must never send a reasoning level");
+  assert.equal(usableEffort("max", "claude"), "", "a Claude judge sent a level its model is not known to publish");
   // And driven through the hook: a "medium" file must not make the judge refuse.
   const box = fs.mkdtempSync(path.join(os.tmpdir(), "judge-r2-effort-"));
   const goals = path.join(box, "state", "goals");

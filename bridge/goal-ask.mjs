@@ -42,13 +42,18 @@ const DEFAULT_MODEL = process.env.FLASH_GOAL_MODEL || "claude-haiku-5-5";
  * snapshot Flash already syncs), never a typed number.
  */
 function claudeOutputLimit(model) {
+  const limit = Number(publishedClaudeModel(model)?.maxTokens);
+  return Number.isFinite(limit) && limit > 0 ? limit : null;
+}
+
+/** What Anthropic publishes for one model (output limit, effort levels), from the synced list. */
+function publishedClaudeModel(model) {
   try {
     const here = path.dirname(fileURLToPath(import.meta.url));
     const file = process.env.FLASH_CLAUDE_MODELS_SNAPSHOT
       || path.join(process.env.FLASH_CLAUDE_ACCOUNTS || path.join(here, "claude-accounts"), "claude-models.json");
     const snapshot = JSON.parse(fs.readFileSync(file, "utf8"));
-    const limit = Number((snapshot.models || []).find((m) => m.id === model)?.maxTokens);
-    return Number.isFinite(limit) && limit > 0 ? limit : null;
+    return (snapshot.models || []).find((m) => m.id === model) || null;
   } catch {
     return null;
   }
@@ -69,16 +74,18 @@ function arg(name, fallback = "") {
  *
  * Qwen4 is a different family: its local row publishes low | high | xhigh (no
  * max) with xhigh as the default (2026-12-22, the row's reasoning_levels_json).
+ * Claude's levels differ per model and are the ones Anthropic publishes.
  */
 export const EFFORTS = ["low", "high", "max"];
 export const QWEN_EFFORTS = ["low", "high", "xhigh"];
 /** The largest delay AbortSignal.timeout() and undici accept (2^31-1 ms). */
 const MAX_TIMER_MS = 2147483647;
 
-export function judgeEffort(value, judge = "deepseek") {
+export function judgeEffort(value, judge = "deepseek", model = "") {
   const level = String(value ?? "").trim().toLowerCase();
   if (!level) return "";
-  const allowed = judge === "qwen" ? QWEN_EFFORTS : EFFORTS;
+  const allowed = judge === "claude" ? publishedClaudeModel(model)?.levels || [] : judge === "qwen" ? QWEN_EFFORTS : EFFORTS;
+  if (!allowed.length) throw new Error(`${model} publishes no effort levels, got ${JSON.stringify(String(value))}`);
   if (!allowed.includes(level)) {
     throw new Error(`effort must be one of ${allowed.join(" | ")} (or empty for the provider default), got ${JSON.stringify(String(value))}`);
   }
@@ -89,8 +96,8 @@ export function judgeEffort(value, judge = "deepseek") {
  * The total wall time the judge may spend. The hook that spawns us kills the
  * whole judge at FLASH_GOAL_JUDGE_TIMEOUT_MS (default 120 s), so the budget
  * keeps a margin for process start, the response read and the exit.
- * FLASH_GOAL_ROW_TIMEOUT_MS bounds one Claude transport target so a hanging
- * first target cannot leave the second untried.
+ * FLASH_GOAL_ROW_TIMEOUT_MS bounds a Claude transport target that has another
+ * one after it, so a hanging first target cannot leave the second untried.
  */
 export function judgeBudgetMs() {
   const outer = timerMs(process.env.FLASH_GOAL_JUDGE_TIMEOUT_MS, 120000);
@@ -305,7 +312,7 @@ export async function engineExternalKey(base) {
   }
 }
 
-export async function ask({ prompt, model = DEFAULT_MODEL, url = "", targets: injected = null } = {}) {
+export async function ask({ prompt, model = DEFAULT_MODEL, effort = "", url = "", targets: injected = null } = {}) {
   const token = claudeOAuthToken();
   const headers = { "content-type": "application/json", "anthropic-version": "2023-06-01" };
   if (token) headers.authorization = `Bearer ${token}`;
@@ -313,9 +320,13 @@ export async function ask({ prompt, model = DEFAULT_MODEL, url = "", targets: in
   if (!outputLimit) {
     return { ok: false, error: `no published output limit for ${model} in Flash's Claude model list; run the model sync (node bridge/_sync_claude_models.mjs)` };
   }
+  let level;
+  try { level = judgeEffort(effort, "claude", model); }
+  catch (error) { return { ok: false, error: safeError(error) }; }
   const body = JSON.stringify({
     model,
     max_tokens: outputLimit,
+    ...(level ? { output_config: { effort: level } } : {}),
     // No sampling parameters: `temperature` is refused for current Claude
     // models ("`temperature` is deprecated for this model"), and a judge wants
     // the model's default anyway.
@@ -334,14 +345,15 @@ export async function ask({ prompt, model = DEFAULT_MODEL, url = "", targets: in
     // path did not, so a hanging first target (a stale FLASH_GOAL_API_URL, an
     // unresponsive host) spent the whole budget and the healthy transport was
     // never tried. Give each target its fair share, capped per target.
+    // The last one has nobody to save time for: a high effort may need it all.
     const share = Math.max(1000, Math.floor(left / (targets.length - index)));
-    const targetMs = Math.max(250, Math.min(rowCap, share, left));
+    const targetMs = index === targets.length - 1 ? left : Math.max(250, Math.min(rowCap, share, left));
     try {
       const r = await fetch(target, { method: "POST", headers, body, signal: AbortSignal.timeout(targetMs) });
       const text = await r.text();
       if (!r.ok) { errors.push(`${target}: HTTP ${r.status} ${safeError(new Error(text.slice(0, 160)), [token])}`); continue; }
       const answer = answerFromResponse(text);
-      if (answer.trim()) return { ok: true, url: target, answer, tokens: usageFromResponse(text) };
+      if (answer.trim()) return { ok: true, url: target, answer, effort: level || "(provider default)", tokens: usageFromResponse(text) };
       errors.push(`${target}: empty answer`);
     } catch (error) {
       errors.push(`${target}: ${safeError(error, [token])}`);
@@ -359,7 +371,7 @@ export async function probeJudge({ judge = "deepseek", model = "", effort = "" }
   const prompt = 'Reply with one JSON object and nothing else: {"met": true, "impossible": false, "reason": "probe"}';
   // claude goes to Flash's transport; every engine-routed judge (deepseek,
   // qwen) goes through the engine's routed-ask with its own model and effort.
-  if (judge === "claude") return ask({ prompt, model: model || DEFAULT_MODEL });
+  if (judge === "claude") return ask({ prompt, model: model || DEFAULT_MODEL, effort });
   const fallbackModel = judge === "qwen" ? "qwen4-35b-a3b-uncensored" : "deepseek-v4.1-flash";
   return askDeepSeek({ prompt, model: model || fallbackModel, effort, judge });
 }
@@ -433,7 +445,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToP
       effort: arg("--effort", ""),
       judge: engineJudge,
     })
-    : await ask({ prompt, model: arg("--model", DEFAULT_MODEL), url: arg("--url", "") });
+    : await ask({ prompt, model: arg("--model", DEFAULT_MODEL), effort: arg("--effort", ""), url: arg("--url", "") });
   if (!result.ok) {
     // Carry the structured verdict about WHY it failed across the process boundary.
     // The hook cannot inspect our objects, so it needs a machine-readable line: a

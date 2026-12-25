@@ -1,12 +1,6 @@
 /**
  * @proof-kind offline
- * #269 - a turn is not stopped at 512 steps, and a long chat that fails is kept
- *
- * Runs Cursor's own code, before and after bridge/patch-long-turns.mjs: the
- * window's turn-options builder, the agent loop's cap, the loaded-tail reader
- * and the "did the AI answer" guard. L1 and K1 show the two faults on the
- * unpatched text. The last checks read the installed bundles and the agent loop
- * Cursor downloaded; nothing is written there.
+ * #270 - network fallback must work even when the local loop gate is on.
  */
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -14,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { NO_LIMIT, apply, inspect, revert } from "./patch-long-turns.mjs";
+import { apply, inspect, revert } from "./patch-long-turns.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 let passed = 0;
@@ -34,35 +28,26 @@ const build = (src, runOptions) => new Function("W3t", `${src};return pMi;`)(cla
 const ROW = { modelId: "2d8a5bfb585a2eb4", credentials: { case: undefined } };
 const LOCAL = { generationUUID: "g", localLoopGateEnabled: true, requestedModel: ROW, harness: "x", startedAsNewProject: true };
 
-// The agent loop's cap, from the harness Cursor runs (generation 9c8db305ac44).
-const loopCap = (clientMax) => {
-  const I = clientMax, M = undefined ?? 512;
-  const config = { maxSteps: M, ...I === void 0 ? {} : { clientMaxSteps: I }, ...I !== void 0 && I > M ? { maxSteps: I } : {} };
-  return Math.min(config.maxSteps, config.clientMaxSteps ?? Number.POSITIVE_INFINITY);
+// §269 shipped this exact injection. Even a gate-on turn can fall back to connect.
+const legacy = BUNDLE.replace("startedAsNewProject:", "/*flash-no-step-limit*/...t.localLoopGateEnabled===!0&&t.requestedModel!==void 0&&t.requestedModel.credentials?.case===void 0?{maxSteps:2147483647}:{},/*/flash-no-step-limit*/startedAsNewProject:");
+const network = options => {
+  if (options.maxSteps !== undefined) throw new Error("Step limit not supported");
 };
-
-check("L1 unpatched: the window sends no limit, so the loop stops at 512 (the fault seen live)", () => {
-  assert.equal(build(BUNDLE, LOCAL).maxSteps, undefined);
-  assert.equal(loopCap(build(BUNDLE, LOCAL).maxSteps), 512);
+check("L1 migrate an already patched window before a gate-on network fallback", () => {
+  assert.throws(() => network(build(legacy, LOCAL)), /Step limit not supported/);
+  const migrated = apply(legacy.replace(GUARD, GUARD.replace("Ao!==-1&&", "/*flash-keep-long-chat*/")));
+  network(build(migrated.src, LOCAL));
+  assert.equal(migrated.src, PATCHED.src);
+  assert.equal(revert(legacy).src, BUNDLE);
 });
-check("L2 patched: a local turn carries the limit, and the loop's cap is that number", () => {
-  assert.equal(build(PATCHED.src, LOCAL).maxSteps, NO_LIMIT);
-  assert.equal(loopCap(build(PATCHED.src, LOCAL).maxSteps), NO_LIMIT);
+check("L2 preserve Cursor's options on every route", () => {
+  for (const opts of [LOCAL, { ...LOCAL, localLoopGateEnabled: false }, { ...LOCAL, requestedModel: undefined },
+    { ...LOCAL, requestedModel: { credentials: { case: "apiKeyCredentials" } } }]) {
+    const options = build(PATCHED.src, opts);
+    network(options);
+    assert.deepEqual({ ...options }, { ...build(BUNDLE, opts) });
+  }
 });
-check("L3 the number fits the uint32 field and is finite, as the loop demands", () => {
-  assert.ok(Number.isInteger(NO_LIMIT) && NO_LIMIT > 0 && NO_LIMIT < 2 ** 32);
-});
-check("L4 a turn that goes to Cursor's backend carries none (that client refuses a limit)", () => {
-  assert.ok(!("maxSteps" in build(PATCHED.src, { ...LOCAL, localLoopGateEnabled: false })), "gate off");
-  assert.ok(!("maxSteps" in build(PATCHED.src, { ...LOCAL, localLoopGateEnabled: undefined })), "gate unknown");
-  assert.ok(!("maxSteps" in build(PATCHED.src, { ...LOCAL, requestedModel: { modelId: "m", credentials: { case: "apiKeyCredentials" } } })), "own API key");
-  assert.ok(!("maxSteps" in build(PATCHED.src, { ...LOCAL, requestedModel: undefined })), "key not visible here");
-});
-check("L5 every other option is unchanged", () => {
-  const { maxSteps, ...rest } = build(PATCHED.src, LOCAL);
-  assert.deepEqual({ ...rest }, { ...build(BUNDLE, LOCAL) });
-});
-
 const AI = 2, HUMAN = 1;
 // Cursor's _buildLoadedConversationTail: from the last header back to the first bubble that is not loaded.
 const loadedTail = (chat) => { const out = []; for (let i = chat.length - 1; i >= 0; i -= 1) { if (chat[i].loaded) out.push(chat[i]); else break; } return out.reverse(); };
@@ -93,16 +78,13 @@ check("P1 apply is idempotent, and revert restores the exact bytes", () => {
   assert.equal(apply(PATCHED.src).changed, false);
   assert.equal(revert(PATCHED.src).src, BUNDLE);
 });
-check("P2 a build that changed one site still gets the other, and says which is off", () => {
-  const noGuard = apply(BUNDLE.replace("Ao!==-1&&", "Ao>-1&&"));
-  assert.deepEqual([noGuard.state, noGuard.limit, noGuard.keep], ["limit-only", "patched", "unknown"]);
-  const noLimit = apply(BUNDLE.replace("startedAsNewProject:t.", "started:t."));
-  assert.deepEqual([noLimit.state, noLimit.limit, noLimit.keep], ["keep-only", "unknown", "patched"]);
+check("P2 remove the old injection even if the chat guard changed", () => {
+  assert.equal(apply(legacy.replace(GUARD, "")).src, BUNDLE.replace(GUARD, ""));
 });
-check("P3 the limit is not touched when the field is gone, Cursor sets its own, or the code is there twice", () => {
-  assert.equal(apply(BUNDLE.replace(FIELD, "")).reason, "max-steps-field-missing");
-  assert.equal(apply(BUNDLE.replace("harness:t.harness", "harness:t.harness,maxSteps:t.maxSteps")).reason, "cursor-sets-its-own-limit");
-  assert.equal(inspect(BUNDLE + BUILDER).limit, "mixed");
+check("P3 preserve Cursor's own limits and skip ambiguous chat guards", () => {
+  const own = BUNDLE.replace("harness:t.harness", "harness:t.harness,maxSteps:42");
+  assert.equal(build(apply(own).src, LOCAL).maxSteps, 42);
+  assert.equal(inspect(BUNDLE + BUNDLE).state, "mixed");
 });
 
 const box = fs.mkdtempSync(path.join(os.tmpdir(), "s269-"));
@@ -136,30 +118,13 @@ for (const file of ["workbench.desktop.main.js", "workbench.glass.main.js"]) {
   if (!fs.existsSync(p)) { console.log(`SKIP ${file}: not installed`); continue; }
   check(`C1 the installed ${file} has both sites once; its real builder and guard do the job`, () => {
     const r = apply(fs.readFileSync(p, "utf8"));
-    assert.equal(r.state, "patched", `${r.limit}/${r.keep} ${r.reason || ""}`);
-    const { limitDone: [limit], keepDone: [keep] } = inspect(r.src);
-    const options = new Function(limit[1], `return {${limit[0]}};`)(LOCAL);
-    assert.equal(options.maxSteps, NO_LIMIT);
+    assert.equal(r.state, "patched");
+    assert.ok(!r.src.includes("/*flash-no-step-limit*/"));
+    const { keepDone: [keep] } = inspect(r.src);
+    const limit = /localLoopGateEnabled:([\w$]+)\.localLoopGateEnabled,startedAsNewProject:\1\.startedAsNewProject,/.exec(r.src);
+    network(new Function(limit[1], `return {${limit[0]}};`)(LOCAL));
     const [, , list, , msg, found, , kind] = keep;
     assert.equal(new Function(list, msg, kind, `const ${keep[0]};return ${found};`)(loadedTail(longTurn), longTurn[0], { AI }), true);
-  });
-}
-
-const versions = path.join(process.env.APPDATA || "", "Cursor", "agent-harness", "versions");
-const loops = fs.existsSync(versions) ? fs.readdirSync(versions).map((v) => path.join(versions, v, "agent-harness.cjs")).filter((f) => fs.existsSync(f)) : [];
-if (!loops.length) console.log("SKIP the downloaded agent loop: none on this machine");
-for (const file of loops) {
-  check(`C2 agent loop ${path.basename(path.dirname(file)).slice(0, 12)} raises its cap to the number it is sent`, () => {
-    const src = fs.readFileSync(file, "utf8");
-    const raise = /([\w$]+)=[\w$]+\.runOptions\.maxSteps,([\w$]+)=[\w$]+\.maxSteps\?\?512,/.exec(src);
-    assert.ok(raise, "the cap's rule is not where it was");
-    const [, sent, cap] = raise;
-    const rule = `...${sent}===void 0?{}:{clientMaxSteps:${sent}},...${sent}!==void 0&&${sent}>${cap}?{maxSteps:${sent}}:{}`;
-    assert.ok(src.includes(rule), "the loop no longer raises its cap");
-    const config = new Function(sent, cap, `return {maxSteps:${cap},${rule}};`);
-    const bound = (v) => { const c = config(v, 512); return Math.min(c.maxSteps, c.clientMaxSteps ?? Number.POSITIVE_INFINITY); };
-    assert.equal(bound(undefined), 512);
-    assert.equal(bound(NO_LIMIT), NO_LIMIT);
   });
 }
 

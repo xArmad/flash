@@ -106,12 +106,10 @@ export const PATCHES = Object.freeze({
   },
   "long-turns": {
     label: "Long turns",
-    detail: "no 512-step limit on a turn, and a long chat that fails stays in the list (IDE window)",
+    detail: "a long chat that fails stays in the list (IDE window)",
     states: {
       patched: "On",
       unpatched: "Off, will be applied",
-      "limit-only": "Off in part: the step limit is gone, but this Cursor build changed how a failed chat is kept",
-      "keep-only": "Off in part: failed chats are kept, but this Cursor build changed how a turn's step limit is set",
       unknown: "Off: this Cursor build changed the code the patch targets",
       mixed: "Off: this Cursor build has the target code twice, so it is not touched",
       missing: "Off: this Cursor build has no chat bundle where the patch expects it",
@@ -120,12 +118,10 @@ export const PATCHES = Object.freeze({
   },
   "long-turns-glass": {
     label: "Long turns (agent window)",
-    detail: "no 512-step limit on a turn, and a long chat that fails stays in the list (agent window)",
+    detail: "a long chat that fails stays in the list (agent window)",
     states: {
       patched: "On",
       unpatched: "Off, will be applied",
-      "limit-only": "Off in part: the step limit is gone, but this Cursor build changed how a failed chat is kept",
-      "keep-only": "Off in part: failed chats are kept, but this Cursor build changed how a turn's step limit is set",
       unknown: "Off: this Cursor build changed the code the patch targets",
       mixed: "Off: this Cursor build has the target code twice, so it is not touched",
       missing: "Off: this Cursor build has no agent bundle where the patch expects it",

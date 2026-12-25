@@ -1,5 +1,12 @@
 # Changes
 
+## 2026-12-25 - 270 (fix) Cursor can send turns through the network client again
+
+The local loop gate still permits network fallback. Both windows now remove §269's injected
+maxSteps on upgrade and leave Cursor's own limits intact, including the default 512 local steps.
+Long chats still stay visible after errors. The offline proof _proof_s269_long_turns.mjs reproduces
+the rejection, migrates the old patch and checks both installed builders.
+
 ## 2026-12-24 - 269 (fix): a turn may run for days, and a long chat that fails stays in the list
 
 **Why.** Owner: "I HAD A CURSOR CHAT THAT WAS RUNNING FOR A LONG TIME AND THEN IT THREW AN ERROR AND THEN THE CHAT DISAPPEARED", then

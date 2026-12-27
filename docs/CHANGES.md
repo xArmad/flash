@@ -1,5 +1,38 @@
 # Changes
 
+## 2026-12-27 - 273 (feat): Freebuff Desktop as a Flash provider on 127.0.0.1:8773
+
+**Why.** Owner: "reverse engineer freebuff and then route it through Flash, get its real models, real usage for our telemetry,
+real context". RE'd from the installed Freebuff Desktop 0.0.213 bundle: vault (DPAPI + AES-GCM, Ed25519 device key), six-line
+device signature, catalog, session admission/renewal/DELETE, agent-runs START/FINISH, chat SSE, and the client gate (bundled
+Bun 1.4.2 user agent, official system opening, official tool names, foreign-tool/foreign-prompt detection).
+
+**What changed.**
+- `freebuff-accounts.mjs` + `freebuff-upstream.mjs`: vault unlock, signing, catalog (25 min cache), sessions, agent runs, streaming
+  chat through Freebuff Desktop's own bundled Bun, and real account telemetry (freebucks, free session windows, usage-summary).
+- `freebuff-tools.mjs`: Cursor tools offered under Freebuff's official names (`Read`->`read_files`, `Shell`->`run_terminal_command`,
+  `StrReplace`->`str_replace`, `Grep`->`code_search`, ...; unmapped ones as `client_<Name>`), arguments translated both ways,
+  Desktop-shaped history (system opening first, user parts, assistant `reasoning_content` + tool calls, string tool results).
+- `freebuff-transport.mjs` (port 8773, `FLASH_FREEBUFF_PORT`, `FLASH_FREEBUFF_TRANSPORT=0` off): OpenAI chat endpoint; one reused
+  session per catalog model key (renewed before its 1 h lease ends, replaced once if the server ends it); START -> chat -> FINISH per
+  request; upstream usage (prompt/completion/total/cached/reasoning) forwarded unchanged; `freebuff_reasoning_effort` only for
+  levels the catalog publishes.
+- `freebuff-rows.mjs`: one engine row per free, open catalog model (`access: "open"` and not `premium`; `model_id` = catalog key,
+  real `contextWindow`, real `efforts` and default; nothing typed; locked, paid and removed rows hidden, and the transport refuses
+  them too). Mounted in `provider-host.mjs` (sync at boot, every 15 min, and from the panel).
+- Panel: Freebuff section (freebucks, session windows, 7-day real usage) fed by the snapshot `controlStatus()` carries; the
+  snapshot is refreshed at host boot, after each completed Freebuff turn, and by the section's Refresh button (POST
+  `/control/freebuff/refresh`, which also re-reads the catalog and reconciles rows); GET `/control/freebuff` returns it live.
+
+**Proof.** `_proof_freebuff_transport` (offline: F0-F7, gate-clean body from Cursor's real tool list, translation, sessions,
+usage, rows, panel section), `_proof_s247_real_context_and_efforts` R6 now covers `freebuff-rows.mjs`. Live on 2026-12-27 through the transport on
+127.0.0.1:8773: rows sync added the 10 open catalog models with real windows/levels; DeepSeek V4.1 Flash (m-8db1ccbba6) answered a
+text turn (1242 in / 3 out, content "OK"), then on the same session returned a tool call (Glob) and a read_files call that came back
+as Cursor `Glob`/`Read` with Cursor arguments; reasoning tokens were 0 at effort minimal and 3 at low and high; telemetry (read
+directly through `refreshTelemetry`, not yet through the panel) returned freebucks 150, free session windows 0/5, and 7-day real
+usage (388 messages, 66.1M tokens). Not tried live: locked rows, the 409 session replacement path (offline proof only), models other
+than m-8db1ccbba6, the `/control/freebuff*` routes, and a Cursor turn through a Freebuff row end to end.
+
 ## 2026-12-25 - 272 (fix): every goal judge takes the levels its model publishes, and a retired free model leaves the picker
 
 **Why.** 271 fixed this for Claude only. Owner: "DONT LEAVE ANYTHING". Compared over all 31 picker rows, the judge still used typed

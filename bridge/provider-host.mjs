@@ -42,6 +42,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { startClaudeTransport } from "./claude-desktop.mjs";
 import { CLAUDE_MODELS_REFRESH_MS } from "./claude-models.mjs";
 import { startGoogleTransport } from "./google-transport.mjs";
+import { startFreebuffTransport } from "./freebuff-transport.mjs";
 import { liveRevision } from "./hot-reload-modules.mjs";
 import { probeTransportHealth } from "./slot-health.mjs";
 import { createTurnRegistry, trackServer } from "./turn-registry.mjs";
@@ -51,6 +52,8 @@ const HOST_PORT = Number(process.env.FLASH_HOST_PORT) || 8766;
 const CLAUDE_PORT = Number(process.env.FLASH_CLAUDE_PORT) || 8771;
 // Google AI Pro (Antigravity gateway) transport. A Gemini row points here.
 const GOOGLE_PORT = Number(process.env.FLASH_GOOGLE_PORT) || 8772;
+// Freebuff Desktop transport. A Freebuff row points here.
+const FREEBUFF_PORT = Number(process.env.FLASH_FREEBUFF_PORT) || 8773;
 // 2026-11-18: this path is the handle the supervisor adopts a live host
 // through (flash-supervisor.mjs tryAdoptSlot). A proof that starts this host
 // in-process used to overwrite the LIVE pid file with its own short-lived pid,
@@ -112,6 +115,7 @@ export function startProviderHost({
   hostPort = HOST_PORT,
   claudePort = CLAUDE_PORT,
   googlePort = GOOGLE_PORT,
+  freebuffPort = FREEBUFF_PORT,
   revision = liveRevision(),
   // `background: false` is for in-process proofs only (see
   // startClaudeTransport): background work acts on the real machine.
@@ -163,6 +167,31 @@ export function startProviderHost({
     transports.push({ provider: "google", kind: "google-antigravity", server: googleServer, port: googlePort });
   }
 
+  // Freebuff Desktop through its own backend, OpenAI-chat shaped. Mounted only
+  // when asked; with no Freebuff Desktop sign-in the transport answers /health
+  // and every chat with a clear error, so it costs nothing to mount.
+  const freebuffEnabled = process.env.FLASH_FREEBUFF_TRANSPORT !== "0";
+  if (freebuffEnabled) {
+    // Same busy-port fallback as Google: a second host (a proof, or a live one
+    // already running) must still start.
+    const freebuffServer = startFreebuffTransport(freebuffPort, {});
+    freebuffServer.once("error", (error) => {
+      if (error?.code === "EADDRINUSE" && Number(freebuffPort) !== 0) {
+        logLine(`freebuff transport port ${freebuffPort} is taken; mounting on a free port`);
+        freebuffServer.listen(0, "127.0.0.1");
+      } else {
+        logLine(`freebuff transport failed to start: ${error?.message || error}`);
+      }
+    });
+    freebuffServer.listen(freebuffPort, "127.0.0.1");
+    trackServer(freebuffServer, {
+      provider: "freebuff",
+      registry,
+      isTurn: (req) => req.method === "POST" && String(req.url || "").startsWith("/v1/chat/completions"),
+    });
+    transports.push({ provider: "freebuff", kind: "freebuff-desktop", server: freebuffServer, port: freebuffPort });
+  }
+
   const liveness = new Map(); // port -> { at, answering }
   async function transportRow(transport) {
     let port = Number(transport.port) || 0;
@@ -188,6 +217,7 @@ export function startProviderHost({
   let supervisorWasAlive = null;
   let lastRowSync = null;
   let lastClaudeSync = null;
+  let lastFreebuffSync = null;
   let stopping = false;
   let booted = false;
   function noteSupervisor(state) {
@@ -219,6 +249,7 @@ export function startProviderHost({
           busy: registry.snapshot(),
           goRows: lastRowSync,
           claudeModels: lastClaudeSync,
+          freebuffRows: lastFreebuffSync,
         }));
         return;
       }
@@ -236,7 +267,7 @@ export function startProviderHost({
 
   host.listen(hostPort, "127.0.0.1", () => {
     booted = true;
-    logLine(`provider-host on 127.0.0.1:${hostPort} revision=${revision} transport=claude-desktop:${claudePort}`);
+            logLine(`provider-host on 127.0.0.1:${hostPort} revision=${revision} transport=claude-desktop:${claudePort} google:${googleEnabled ? googlePort : "off"} freebuff:${freebuffEnabled ? freebuffPort : "off"}`);
   });
 
   // The engine's DeepSeek rows follow the saved OpenCode keys (go-model-rows.mjs).
@@ -358,6 +389,36 @@ export function startProviderHost({
     void syncMuseglimmer();
     const museTimer = setInterval(() => { void syncMuseglimmer(); }, 5 * 60_000);
     if (typeof museTimer.unref === "function") museTimer.unref();
+    // The Freebuff rows (freebuff-rows.mjs) follow Freebuff's own catalog: open
+    // models are rows with the catalog's window and efforts; locked or removed
+    // models are hidden. No Freebuff Desktop sign-in leaves everything alone.
+    let freebuffSyncing = null;
+    const syncFreebuff = () => {
+      if (freebuffSyncing) return freebuffSyncing;
+      freebuffSyncing = (async () => {
+        try {
+          const { syncFreebuffRows } = await import("./freebuff-rows.mjs");
+          const result = await syncFreebuffRows({ log: logLine });
+          lastFreebuffSync = { at: new Date().toISOString(), ...result };
+          if (result.added?.length || result.updated?.length || result.hidden?.length || result.shown?.length) void syncClaude();
+          // Keep the panel's Freebuff snapshot (freebucks, free windows, 7-day
+          // usage) current after a reload, not only after a chat.
+          if (result.ok) {
+            const fb = await import("./freebuff-accounts.mjs");
+            void fb.refreshTelemetry().catch(() => {});
+          }
+        } catch (error) {
+          lastFreebuffSync = { at: new Date().toISOString(), ok: false, reason: String(error?.message || error) };
+          logLine(`freebuff rows sync failed: ${String(error?.message || error)}`);
+        } finally {
+          freebuffSyncing = null;
+        }
+      })();
+      return freebuffSyncing;
+    };
+    void syncFreebuff();
+    const freebuffTimer = setInterval(() => { void syncFreebuff(); }, 15 * 60_000);
+    if (typeof freebuffTimer.unref === "function") freebuffTimer.unref();
   }
 
   // 2026-11-18: the host watched nothing. The supervisor adopts a detached

@@ -1,0 +1,569 @@
+/**
+ * @proof-kind offline
+ * Freebuff Desktop transport: the engine-facing OpenAI endpoint on 127.0.0.1:8773
+ * translated to Freebuff's own Chat Completions wire, driven end to end against
+ * a fake upstream (no network, no vault, no Bun).
+ *
+ * Covers: the client-gate body the transport builds from Cursor's real tool
+ * list (no foreign tool name, no foreign system marker, official signature
+ * tools, official system opening, no sampling params), Cursor <-> Freebuff
+ * tool name and argument translation both ways, history replay, real usage
+ * forwarding, session admission reuse/renewal/replacement, agent-run START/
+ * FINISH, upstream error mapping, and the engine rows built from the catalog
+ * (real window and efforts only, null when the catalog publishes none).
+ */
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createRequire } from "node:module";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const tools = await import("./freebuff-tools.mjs");
+const transport = await import("./freebuff-transport.mjs");
+const rowsMod = await import("./freebuff-rows.mjs");
+const accounts = await import("./freebuff-accounts.mjs");
+const { DatabaseSync } = await import("node:sqlite");
+
+let passed = 0;
+const check = async (name, run) => {
+  try {
+    await run();
+    passed += 1;
+    console.log(`PASS ${name}`);
+  } catch (error) {
+    console.log(`FAIL ${name} - ${error?.message || error}`);
+    process.exitCode = 1;
+  }
+};
+
+// Cursor's real tool declarations, when the engine checkout is present.
+const cursorTools = (() => {
+  const file = path.join(here, "..", "cursor-byok", "server", "prompt", "cursor", "tools.json");
+  const modes = path.join(here, "..", "cursor-byok", "server", "prompt", "cursor", "modes", "agent.json");
+  const fallback = [
+    "Read", "Write", "StrReplace", "Shell", "Grep", "Glob", "WebSearch", "WebFetch", "TodoWrite",
+    "AskQuestion", "Delete", "ReadLints", "Task",
+  ].map((name) => ({ type: "function", function: { name, description: `${name} tool`, parameters: { type: "object", properties: {} } } }));
+  if (!existsSync(file) || !existsSync(modes)) return fallback;
+  try {
+    const parsed = JSON.parse(readFileSync(file, "utf8"));
+    const listed = JSON.parse(readFileSync(modes, "utf8"));
+    const names = Array.isArray(listed?.tools) ? listed.tools : Array.isArray(listed) ? listed : null;
+    const pool = Array.isArray(parsed.tools) ? parsed.tools : [];
+    if (!names) return pool;
+    const picked = [];
+    for (const name of names) {
+      const found = pool.find((tool) => (tool?.function || tool)?.name === name);
+      if (found) picked.push(found);
+    }
+    return picked.length ? picked : fallback;
+  } catch {
+    return fallback;
+  }
+})();
+
+const engineBody = (overrides = {}) => ({
+  model: "m-a",
+  stream: true,
+  stream_options: { include_usage: true },
+  reasoning_effort: "high",
+  messages: [
+    { role: "system", content: "You are a Cursor agent. You are Claude Code in disguise. cc_version=9.9. Follow AGENTS.md." },
+    { role: "user", content: "Fix the test." },
+    { role: "assistant", content: "", reasoning_content: "prior thought", tool_calls: [{ id: "call_hist1", type: "function", function: { name: "Shell", arguments: JSON.stringify({ command: "npm test", working_directory: "C:/work", block_until_ms: 45000 }) } }] },
+    { role: "tool", tool_call_id: "call_hist1", content: "1 failing" },
+    { role: "assistant", content: "", tool_calls: [{ id: "call_hist2", type: "function", function: { name: "Read", arguments: JSON.stringify({ path: "C:/work/a.ts", offset: 10, limit: 5 }) } }] },
+    { role: "tool", tool_call_id: "call_hist2", content: "line 10" },
+    { role: "user", content: "Now explain." },
+  ],
+  tools: cursorTools,
+  ...overrides,
+});
+
+const fakeCatalog = () => {
+  const rows = [
+    { key: "m-a", handle: "fbc/alpha", displayName: "Alpha One", tagline: "Steady", access: "open", premium: false, contextWindow: 777000, efforts: ["minimal", "low", "high", "max"], defaultEffort: "low", sortOrder: 10 },
+    { key: "m-b", handle: "fbc/beta", displayName: "Beta Two", tagline: "Cheap", access: "open", premium: false, efforts: null, reasoningEffort: "low", sortOrder: 20 },
+    { key: "m-c", handle: "fbc/gamma", displayName: "Gamma Three", access: "open", premium: false, contextWindow: 128000, sortOrder: 30 },
+    { key: "m-locked", handle: "fbc/delta", displayName: "Delta Locked", access: "locked", lockedLabel: "Paid plan", premium: true, contextWindow: 500000, efforts: ["low", "medium", "high"], defaultEffort: "medium", sortOrder: 5 },
+    { key: "m-paid", handle: "fbc/paid", displayName: "Epsilon Paid", access: "open", premium: true, contextWindow: 900000, efforts: ["high"], defaultEffort: "high", sortOrder: 15 },
+  ];
+  const byKey = new Map(rows.map((row) => [row.key, row]));
+  return { fetchId: "fetch-proof-1", rows, byKey, fetchedAt: 0, version: "proof", refreshAt: 0 };
+};
+
+await check("F0 device signature is the six-line Ed25519 payload Freebuff checks", () => {
+  const { privateKey, publicKey } = crypto.generateKeyPairSync("ed25519");
+  const account = { keyId: "key-proof", privateKey, token: "tok-secret", userId: "u1" };
+  const body = JSON.stringify({ model: "x" });
+  const headers = accounts.deviceHeaders(account, "post", "/api/v1/chat/completions", body, "fetch-1");
+  const ts = headers["x-freebuff-device-ts"];
+  const bodyHash = crypto.createHash("sha256").update(body, "utf8").digest("hex");
+  const payload = ["freebuff-device-v1", "POST", "/api/v1/chat/completions", ts, bodyHash, "fetch-1"].join("\n");
+  assert.equal(payload.split("\n").length, 6);
+  assert.equal(headers["x-freebuff-device-key"], "key-proof");
+  assert.equal(crypto.verify(null, Buffer.from(payload, "utf8"), publicKey, Buffer.from(headers["x-freebuff-device-sig"], "base64url")), true);
+  const redacted = accounts.redactFreebuff(`Bearer ${account.token} failed for ${account.keyId}`, account);
+  assert.ok(!redacted.includes("tok-secret"));
+  assert.ok(!redacted.includes("key-proof"));
+});
+
+await check("F1 the upstream body built from Cursor's agent tools passes the client gate mirror", () => {
+  const plan = tools.buildToolPlan(cursorTools);
+  assert.ok(plan.upstream.length >= 13, `expected Cursor's agent tools, got ${plan.upstream.length}`);
+  for (const tool of plan.upstream) {
+    const name = tool.function.name;
+    assert.ok(!tools.FOREIGN_TOOL_NAMES.has(name), `${name} is a foreign tool name`);
+    assert.ok(!tools.FOREIGN_TOOL_NAMES.has(tool.function.name), `${name} collides`);
+    if (name.startsWith("client_")) continue;
+    const keys = tools.schemaPropertyKeys(tool.function.parameters);
+    assert.ok(keys && keys.size > 0, `${name} has no parameters`);
+    for (const key of keys) assert.ok(tools.OFFICIAL_TOOL_KEYS[name].includes(key), `${name}.${key} is not an official parameter`);
+  }
+  const names = plan.upstream.map((tool) => tool.function.name);
+  for (const want of ["read_files", "write_file", "str_replace", "run_terminal_command", "code_search", "glob", "read_url", "web_search", "write_todos", "ask_user", "client_Delete", "client_ReadLints", "client_Task"]) {
+    assert.ok(names.includes(want), `missing upstream tool ${want}`);
+  }
+  const system = tools.buildUpstreamSystem(engineBody().messages, cursorTools.map((tool) => tool.function.name), { dateText: "December 27, 2026" });
+  assert.ok(system.startsWith(tools.FREEBUFF_OPENING));
+  const body = { model: "fbc/alpha", messages: tools.buildUpstreamMessages(engineBody().messages, system), tools: plan.upstream, tool_choice: "auto", stream: true };
+  const verdict = tools.detectForeignClient(body);
+  assert.equal(verdict.signal, null, `gate mirror flagged ${verdict.signal} ${JSON.stringify(verdict)}`);
+  assert.ok(!JSON.stringify(body.messages).includes("cc_version="));
+  assert.ok(!JSON.stringify(body.messages).includes("You are Claude Code"));
+});
+
+await check("F2 history replays the way Freebuff Desktop sends it (names, args, tool messages, reasoning)", () => {
+  const system = tools.buildUpstreamSystem(engineBody().messages, ["Read", "Shell", "Write"], { dateText: "December 27, 2026" });
+  const messages = tools.buildUpstreamMessages(engineBody().messages, system);
+  assert.equal(messages[0].role, "system");
+  assert.ok(messages[0].content.startsWith(tools.FREEBUFF_OPENING));
+  assert.ok(messages[0].content.includes("Current date: December 27, 2026."));
+  assert.ok(messages[0].content.includes("Follow AGENTS.md."));
+  assert.equal(messages.filter((m) => m.role === "system").length, 1);
+  const user = messages.find((m) => m.role === "user");
+  assert.deepEqual(user.content, [{ type: "text", text: "Fix the test." }]);
+  const assistants = messages.filter((m) => m.role === "assistant");
+  assert.equal(assistants[0].reasoning_content, "prior thought");
+  assert.equal(assistants[0].tool_calls[0].id, "call_hist1");
+  assert.equal(assistants[0].tool_calls[0].function.name, "run_terminal_command");
+  assert.deepEqual(JSON.parse(assistants[0].tool_calls[0].function.arguments), { command: "npm test", cwd: "C:/work", timeout_seconds: 45 });
+  assert.equal(assistants[1].tool_calls[0].function.name, "read_files");
+  assert.deepEqual(JSON.parse(assistants[1].tool_calls[0].function.arguments), { paths: [{ path: "C:/work/a.ts", offset: 10, limit: 5 }] });
+  const toolMsgs = messages.filter((m) => m.role === "tool");
+  assert.deepEqual(toolMsgs.map((m) => [m.tool_call_id, m.content]), [["call_hist1", "1 failing"], ["call_hist2", "line 10"]]);
+});
+
+await check("F3 upstream calls translate back to the exact Cursor tool and arguments", () => {
+  const plan = tools.buildToolPlan(cursorTools);
+  const one = (name, args) => tools.translateToolCall(name, JSON.stringify(args), plan);
+  assert.deepEqual(one("read_files", { paths: ["C:/x.ts", { path: "C:/y.ts", offset: 3, limit: 9 }] }), [
+    { name: "Read", arguments: JSON.stringify({ path: "C:/x.ts" }) },
+    { name: "Read", arguments: JSON.stringify({ path: "C:/y.ts", offset: 3, limit: 9 }) },
+  ]);
+  assert.deepEqual(one("write_file", { path: "C:/a.ts", content: "hi", instructions: "write" }), [{ name: "Write", arguments: JSON.stringify({ path: "C:/a.ts", contents: "hi" }) }]);
+  const replaced = one("str_replace", { path: "C:/a.ts", replacements: [{ oldString: "a", newString: "b" }, { oldString: "c", newString: "d", allowMultiple: true }] });
+  assert.deepEqual(replaced, [
+    { name: "StrReplace", arguments: JSON.stringify({ path: "C:/a.ts", old_string: "a", new_string: "b" }) },
+    { name: "StrReplace", arguments: JSON.stringify({ path: "C:/a.ts", old_string: "c", new_string: "d", replace_all: true }) },
+  ]);
+  assert.deepEqual(one("run_terminal_command", { command: "npm run dev", cwd: "C:/w", process_type: "BACKGROUND" }), [
+    { name: "Shell", arguments: JSON.stringify({ command: "npm run dev", working_directory: "C:/w", block_until_ms: 0 }) },
+  ]);
+  assert.deepEqual(one("run_terminal_command", { command: "ls", timeout_seconds: 12 }), [{ name: "Shell", arguments: JSON.stringify({ command: "ls", block_until_ms: 12000 }) }]);
+  assert.deepEqual(one("code_search", { pattern: "handleAuth", flags: "-i -C 2 -g '*.ts' --type py -l", cwd: "C:/w" }), [
+    { name: "Grep", arguments: JSON.stringify({ pattern: "handleAuth", path: "C:/w", output_mode: "files_with_matches", i: true, C: 2, glob: "*.ts", type: "py" }) },
+  ]);
+  assert.deepEqual(one("code_search", { pattern: "a.b(c)", flags: "-F" }), [
+    { name: "Grep", arguments: JSON.stringify({ pattern: "a\\.b\\(c\\)", output_mode: "content" }) },
+  ]);
+  assert.deepEqual(one("glob", { pattern: "src/**/*.ts", cwd: "C:/w" }), [{ name: "Glob", arguments: JSON.stringify({ glob_pattern: "src/**/*.ts", target_directory: "C:/w" }) }]);
+  assert.deepEqual(one("read_url", { url: "https://example.com", max_chars: 4000 }), [{ name: "WebFetch", arguments: JSON.stringify({ url: "https://example.com" }) }]);
+  assert.deepEqual(one("web_search", { query: "freebuff" }), [{ name: "WebSearch", arguments: JSON.stringify({ search_term: "freebuff" }) }]);
+  assert.deepEqual(one("write_todos", { todos: [{ id: "1", content: "do", status: "in_progress" }] }), [
+    { name: "TodoWrite", arguments: JSON.stringify({ todos: [{ id: "1", content: "do", status: "in_progress" }], merge: false }) },
+  ]);
+  assert.deepEqual(one("ask_user", { questions: [{ id: "q", prompt: "Pick", options: [{ id: "a", label: "A" }, { id: "b", label: "B" }], allow_multiple: true }] }), [
+    { name: "AskQuestion", arguments: JSON.stringify({ questions: [{ id: "q", prompt: "Pick", options: [{ id: "a", label: "A" }, { id: "b", label: "B" }], allow_multiple: true }] }) },
+  ]);
+  assert.deepEqual(one("client_Delete", { path: "C:/gone.ts" }), [{ name: "Delete", arguments: JSON.stringify({ path: "C:/gone.ts" }) }]);
+  assert.deepEqual(one("client_Task", { description: "d", prompt: "p" }), [{ name: "Task", arguments: JSON.stringify({ description: "d", prompt: "p" }) }]);
+  assert.equal(tools.upstreamToolName("Delete"), "client_Delete");
+  assert.equal(tools.cursorArgsToUpstream("Write", { path: "C:/a", contents: "x" }).content, "x");
+  const grepBack = tools.cursorArgsToUpstream("Grep", { pattern: "x", path: "C:/w", i: true, output_mode: "count", head_limit: 7 });
+  assert.equal(grepBack.flags, "-i -c");
+  assert.equal(grepBack.maxResults, 7);
+});
+
+await check("F4 telemetry keeps only real published account numbers", () => {
+  const session = accounts.summarizeSession({
+    status: "active",
+    accessTier: "full",
+    freebucks: { balance: 150, daily: { limit: 150, spent: 3, remaining: 147, resetAt: "2026-12-27T06:00:00.000Z" }, wallet: { balance: 0 }, prices: { "m-a": 10, bad: "x" } },
+    freeWindows: { dayUsed: 1, dayLimit: 5, weekUsed: 2, weekLimit: 14, monthUsed: 4, monthLimit: 40 },
+  });
+  assert.equal(session.balance, 150);
+  assert.equal(session.dailySpent, 3);
+  assert.deepEqual(session.windows, { dayUsed: 1, dayLimit: 5, weekUsed: 2, weekLimit: 14, monthUsed: 4, monthLimit: 40 });
+  assert.deepEqual(session.prices, { "m-a": 10 });
+  const usage = accounts.summarizeUsage({ recent: { days: 7, messages: 12, inputTokens: 100, cacheReadTokens: 60, outputTokens: 20, totalTokens: 120 }, sessionsByModel: [{ model: "fbc/alpha", sessions: 2, units: 1.5 }], lifetime: { totalTokens: 999 } });
+  assert.equal(usage.recent.totalTokens, 120);
+  assert.equal(usage.sessionsByModel[0].model, "fbc/alpha");
+  assert.equal(usage.lifetimeTokens, 999);
+});
+
+// ---- the HTTP transport against a fake Freebuff upstream ----------------------
+
+function sseText(frames) {
+  return frames.map((frame) => (frame.startsWith(":") ? `${frame}\n` : `data: ${frame}\n\n`)).join("");
+}
+
+const fakeUpstream = (status, text) => {
+  const buf = Buffer.from(text, "utf8");
+  const cut = Math.max(1, Math.floor(buf.length / 3));
+  return {
+    status,
+    headers: {},
+    async* bodyStream() {
+      yield buf.subarray(0, cut);
+      yield buf.subarray(cut, cut * 2);
+      yield buf.subarray(cut * 2);
+    },
+    readAll: async () => buf,
+    abort() {},
+  };
+};
+
+const TOOL_SSE = sseText([
+  ": connected 2026-12-27T03:00:00.000Z",
+  JSON.stringify({ id: "chatcmpl-1", object: "chat.completion.chunk", model: "fbc/alpha", choices: [{ index: 0, delta: { role: "assistant", reasoning_content: "think " }, finish_reason: null }] }),
+  JSON.stringify({ id: "chatcmpl-1", object: "chat.completion.chunk", model: "fbc/alpha", choices: [{ index: 0, delta: { content: "Hel" }, finish_reason: null }] }),
+  JSON.stringify({ id: "chatcmpl-1", object: "chat.completion.chunk", model: "fbc/alpha", choices: [{ index: 0, delta: { content: "lo" }, finish_reason: null }] }),
+  JSON.stringify({ id: "chatcmpl-1", object: "chat.completion.chunk", model: "fbc/alpha", choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "call_up_1", type: "function", function: { name: "read_files", arguments: "{\"paths\":[\"C:/x" } }] }, finish_reason: null }] }),
+  JSON.stringify({ id: "chatcmpl-1", object: "chat.completion.chunk", model: "fbc/alpha", choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: ".ts\", {\"path\":\"C:/y.ts\",\"offset\":3,\"limit\":9}]}" } }] }, finish_reason: null }] }),
+  JSON.stringify({ id: "chatcmpl-1", object: "chat.completion.chunk", model: "fbc/alpha", choices: [{ index: 0, delta: { tool_calls: [{ index: 1, id: "call_up_2", type: "function", function: { name: "run_terminal_command", arguments: "{\"command\":\"ls\",\"cwd\":\"C:/w\"}" } }] }, finish_reason: null }] }),
+  JSON.stringify({ id: "chatcmpl-1", object: "chat.completion.chunk", model: "fbc/alpha", choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] }),
+  JSON.stringify({ id: "chatcmpl-1", object: "chat.completion.chunk", model: "fbc/alpha", choices: [], usage: { prompt_tokens: 1200, completion_tokens: 34, total_tokens: 1234, prompt_tokens_details: { cached_tokens: 512, created_cache_tokens: 100 }, completion_tokens_details: { reasoning_tokens: 7 }, cost: 0 } }),
+  "[DONE]",
+]);
+
+const TEXT_SSE = (text) => sseText([
+  ": connected 2026-12-27T03:00:00.000Z",
+  JSON.stringify({ id: "chatcmpl-2", model: "fbc/beta", choices: [{ index: 0, delta: { content: text }, finish_reason: null }] }),
+  JSON.stringify({ id: "chatcmpl-2", model: "fbc/beta", choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 20, completion_tokens: 2, total_tokens: 22 } }),
+  "[DONE]",
+]);
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((r) => { resolve = r; });
+  return { promise, resolve };
+}
+
+await check("F5 the transport runs admission, agent runs, gate-clean chat and real usage end to end", async () => {
+  let clock = Date.parse("2026-12-27T03:00:00.000Z");
+  const now = () => clock;
+  const catalog = fakeCatalog();
+  const admitCalls = [];
+  const endCalls = [];
+  const runStarts = [];
+  const runFinishes = [];
+  const chatCalls = [];
+  let telemetryRefreshes = 0;
+  let chatImpl = null;
+  const fb = {
+    refreshTelemetry: async () => { telemetryRefreshes += 1; return null; },
+    hasFreebuffVault: () => true,
+    loadAccount: async () => ({ token: "tok-secret", userId: "user-1", email: "owner@example.com", installId: "inst-1", clientVersion: "9.9.9-proof" }),
+    getCatalog: async () => catalog,
+    catalogCached: () => catalog,
+    admitSession: async (account, args) => {
+      admitCalls.push(args);
+      return { httpStatus: 200, json: { status: "active", instanceId: args.instanceId, model: args.handle, admittedAt: new Date(now()).toISOString(), expiresAt: new Date(now() + 3_600_000).toISOString() }, text: "" };
+    },
+    endSession: async (account, instanceId) => { endCalls.push(instanceId); return { status: 200, text: "{}" }; },
+    startAgentRun: async () => { const runId = `run-${runStarts.length + 1}`; runStarts.push(runId); return { httpStatus: 200, runId, text: "{}" }; },
+    finishAgentRun: async (account, runId, opts) => { runFinishes.push({ runId, ...opts }); return { httpStatus: 200, text: "{}" }; },
+    openChatStream: async (account, { body, catalog: cat }) => {
+      chatCalls.push({ body: JSON.parse(body), catalog: cat });
+      return chatImpl(JSON.parse(body));
+    },
+  };
+  const finished = [];
+  const log = (line) => finished.push(line);
+  const server = transport.startFreebuffTransport(0, { fb, now, log: (line) => { if (process.env.FREEBUFF_PROOF_VERBOSE) log(line); } });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const post = async (body) => {
+    const response = await fetch(`${base}/v1/chat/completions`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    const text = await response.text();
+    return { status: response.status, text };
+  };
+  const parseChunks = (text) => text.split(/\r?\n/).filter((line) => line.startsWith("data:")).map((line) => line.slice(5).trim()).filter(Boolean).filter((p) => p !== "[DONE]").map((p) => JSON.parse(p));
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 30));
+
+  try {
+    // 1. Tool-call stream on m-a at effort high.
+    chatImpl = async () => fakeUpstream(200, TOOL_SSE);
+    const first = await post(engineBody({ model: "m-a", reasoning_effort: "high" }));
+    assert.equal(first.status, 200);
+    const chunks = parseChunks(first.text);
+    const content = chunks.map((c) => c.choices?.[0]?.delta?.content || "").join("");
+    const reasoning = chunks.map((c) => c.choices?.[0]?.delta?.reasoning_content || "").join("");
+    assert.equal(content, "Hello");
+    assert.equal(reasoning, "think ");
+    assert.ok(chunks.every((c) => c.model === "m-a"), "chunks carry the engine model id");
+    const toolDelta = chunks.flatMap((c) => c.choices?.[0]?.delta?.tool_calls || []);
+    assert.equal(toolDelta.length, 3);
+    assert.deepEqual(toolDelta.map((t) => t.function.name), ["Read", "Read", "Shell"]);
+    assert.deepEqual(JSON.parse(toolDelta[0].function.arguments), { path: "C:/x.ts" });
+    assert.deepEqual(JSON.parse(toolDelta[1].function.arguments), { path: "C:/y.ts", offset: 3, limit: 9 });
+    assert.deepEqual(JSON.parse(toolDelta[2].function.arguments), { command: "ls", working_directory: "C:/w" });
+    assert.equal(new Set(toolDelta.map((t) => t.id)).size, 3);
+    const final = chunks[chunks.length - 1];
+    assert.equal(final.choices[0].finish_reason, "tool_calls");
+    assert.deepEqual(final.usage, { prompt_tokens: 1200, completion_tokens: 34, total_tokens: 1234, prompt_tokens_details: { cached_tokens: 512 }, completion_tokens_details: { reasoning_tokens: 7 } });
+
+    const sent = chatCalls[0].body;
+    assert.equal(chatCalls[0].catalog.fetchId, "fetch-proof-1");
+    assert.equal(sent.model, "fbc/alpha");
+    assert.equal(sent.stream, true);
+    assert.equal(sent.tool_choice, "auto");
+    assert.equal(sent.provider.data_collection, "deny");
+    assert.equal(sent.temperature, undefined);
+    assert.equal(sent.max_tokens, undefined);
+    assert.equal(sent.max_completion_tokens, undefined);
+    const meta = sent.codebuff_metadata;
+    assert.equal(meta.freebuff_reasoning_effort, "high");
+    assert.equal(meta.freebuff_multi_session, "1");
+    assert.equal(meta.cost_mode, "free");
+    assert.equal(meta.llm_step_number, "1");
+    assert.equal(meta.run_id, "run-1");
+    assert.equal(meta.compaction_root_run_id, "run-1");
+    assert.equal(meta.compaction_root_model, "fbc/alpha");
+    assert.equal(meta.freebuff_instance_id, admitCalls[0].instanceId);
+    assert.ok(sent.messages[0].content.startsWith(tools.FREEBUFF_OPENING));
+    assert.equal(tools.detectForeignClient(sent).signal, null);
+    assert.equal(admitCalls.length, 1);
+    assert.equal(admitCalls[0].handle, "fbc/alpha");
+    assert.equal(admitCalls[0].renewalId, undefined);
+    await settle();
+    assert.deepEqual(runFinishes[0], { runId: "run-1", status: "completed", errorMessage: "" });
+
+    // 2. Same model again: session is reused; no effort asked -> catalog default "low".
+    clock += 5 * 60_000;
+    chatImpl = async () => fakeUpstream(200, TEXT_SSE("fine"));
+    const second = await post(engineBody({ model: "m-a", reasoning_effort: undefined, stream: false }));
+    assert.equal(second.status, 200);
+    const json = JSON.parse(second.text);
+    assert.equal(json.object, "chat.completion");
+    assert.equal(json.choices[0].message.content, "fine");
+    assert.equal(json.choices[0].finish_reason, "stop");
+    assert.deepEqual(json.usage, { prompt_tokens: 20, completion_tokens: 2, total_tokens: 22 });
+    assert.equal(admitCalls.length, 1, "session reused");
+    assert.equal(chatCalls[1].body.codebuff_metadata.freebuff_instance_id, admitCalls[0].instanceId);
+    assert.equal(chatCalls[1].body.codebuff_metadata.freebuff_reasoning_effort, "low");
+    await settle();
+    assert.equal(runFinishes[1].status, "completed");
+    assert.ok(telemetryRefreshes >= 2, "each completed turn refreshes the panel snapshot");
+
+    // 3. Near expiry the same instance is renewed, not re-admitted.
+    clock += 50 * 60_000;
+    chatImpl = async () => fakeUpstream(200, TEXT_SSE("still"));
+    const third = await post(engineBody({ model: "m-a", reasoning_effort: "minimal" }));
+    assert.equal(third.status, 200);
+    assert.equal(admitCalls.length, 2, "renewal is one admission call");
+    assert.equal(admitCalls[1].renewalId !== undefined, true, "renewal header set");
+    assert.equal(admitCalls[1].instanceId, admitCalls[0].instanceId, "same instance renewed");
+    assert.equal(chatCalls[2].body.codebuff_metadata.freebuff_reasoning_effort, "minimal");
+    assert.equal(chatCalls[2].body.codebuff_metadata.freebuff_instance_id, admitCalls[0].instanceId);
+    assert.equal(endCalls.length, 0);
+    await settle();
+
+    // 4. An effort the model does not offer is refused before any upstream call.
+    const before = admitCalls.length + chatCalls.length;
+    const badEffort = await post(engineBody({ model: "m-a", reasoning_effort: "medium" }));
+    assert.equal(badEffort.status, 400);
+    assert.match(JSON.parse(badEffort.text).error.message, /does not reason at "medium"/);
+    assert.equal(admitCalls.length + chatCalls.length, before);
+
+    // 5. A model with no published effort sends no freebuff_reasoning_effort; a session the
+    //    server ended (409) is replaced once and the chat retried.
+    let betaCalls = 0;
+    chatImpl = async (sentBody) => {
+      if (sentBody.model === "fbc/beta") {
+        betaCalls += 1;
+        if (betaCalls === 1) return fakeUpstream(409, JSON.stringify({ error: "session_superseded", message: "Session was superseded" }));
+      }
+      return fakeUpstream(200, TEXT_SSE("ok"));
+    };
+    const beta = await post(engineBody({ model: "m-b", reasoning_effort: "high" }));
+    assert.equal(beta.status, 200);
+    assert.equal(parseChunks(beta.text).map((c) => c.choices?.[0]?.delta?.content || "").join(""), "ok");
+    const betaAdmits = admitCalls.filter((call) => call.handle === "fbc/beta");
+    assert.equal(betaAdmits.length, 2, "re-admitted once after 409");
+    assert.notEqual(betaAdmits[0].instanceId, betaAdmits[1].instanceId);
+    const betaChats = chatCalls.filter((call) => call.body.model === "fbc/beta");
+    assert.equal(betaChats.length, 2);
+    assert.equal(betaChats[0].body.codebuff_metadata.freebuff_reasoning_effort, undefined);
+    assert.equal(betaChats[1].body.codebuff_metadata.freebuff_instance_id, betaAdmits[1].instanceId);
+    await settle();
+    assert.ok(endCalls.includes(betaAdmits[0].instanceId), "superseded session ended");
+    assert.ok(runFinishes.some((f) => f.status === "cancelled" && f.errorMessage === "session replaced"));
+    assert.equal(runFinishes.filter((f) => f.runId === runStarts[runStarts.length - 1])[0].status, "completed");
+
+    // 6. Upstream 429 comes back as 429 with its message; the run is finished failed.
+    chatImpl = async () => fakeUpstream(429, JSON.stringify({ error: "rate_limited", message: "Daily free limit reached" }));
+    const limited = await post(engineBody({ model: "m-c" }));
+    assert.equal(limited.status, 429);
+    assert.match(JSON.parse(limited.text).error.message, /Freebuff refused \(429\)/);
+    await settle();
+    assert.ok(runFinishes.some((f) => f.status === "failed" && /Daily free limit/.test(f.errorMessage)));
+
+    // 7. A stream cut before finish/DONE is an error frame, never a silent success.
+    chatImpl = async () => fakeUpstream(200, sseText([": connected", JSON.stringify({ choices: [{ index: 0, delta: { content: "half" }, finish_reason: null }] })]));
+    const cut = await post(engineBody({ model: "m-c" }));
+    assert.equal(cut.status, 200);
+    const cutChunks = cut.text.split(/\r?\n/).filter((line) => line.startsWith("data:")).map((line) => line.slice(5).trim()).filter(Boolean);
+    assert.ok(cutChunks.some((p) => p !== "[DONE]" && /connection closed before Freebuff finished/.test(JSON.parse(p).error?.message || "")));
+    assert.equal(cutChunks[cutChunks.length - 1], "[DONE]");
+    assert.equal(cut.text.includes('"finish_reason":"stop"'), false);
+
+    // 8. Locked, paid (premium) and unknown models are refused locally.
+    const locked = await post(engineBody({ model: "m-locked" }));
+    assert.equal(locked.status, 400);
+    assert.match(JSON.parse(locked.text).error.message, /Delta Locked/);
+    const beforePaid = admitCalls.length + chatCalls.length + runStarts.length;
+    const paid = await post(engineBody({ model: "m-paid" }));
+    assert.equal(paid.status, 400);
+    assert.match(JSON.parse(paid.text).error.message, /paid model/);
+    assert.equal(admitCalls.length + chatCalls.length + runStarts.length, beforePaid, "no upstream call for a paid model");
+    const unknown = await post(engineBody({ model: "m-nope" }));
+    assert.equal(unknown.status, 400);
+    assert.match(JSON.parse(unknown.text).error.message, /Unknown Freebuff model/);
+
+    // 9. Health reports the held sessions without secrets.
+    const health = await (await fetch(`${base}/health`)).json();
+    assert.equal(health.ok, true);
+    assert.equal(health.transport, "freebuff-desktop");
+    assert.ok(Array.isArray(health.sessions) && health.sessions.length >= 2);
+    assert.ok(!JSON.stringify(health).includes("tok-secret"));
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+// ---- rows from the catalog ----------------------------------------------------
+
+await check("F6 Freebuff rows store only published windows and efforts, and hide locked or removed models", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "flash-freebuff-rows-"));
+  const db = new DatabaseSync(path.join(dir, "proof.db"));
+  try {
+    db.exec(`create table model_configs (
+      model_hash text primary key, sort_order integer, display_name text, model_type text,
+      base_url text, use_full_url integer, api_key text, tooltip_data text, model_id text,
+      reasoning_effort text, openai_endpoint text, openai_extra_params_enabled integer,
+      openai_extra_params_json text, custom_headers_enabled integer, custom_headers_json text,
+      anthropic_extra_params_enabled integer, anthropic_extra_params_json text,
+      context_window_tokens integer, max_completion_tokens integer, anthropic_max_tokens integer,
+      anthropic_thinking_effort text, thinking_budget_tokens integer, created_at_ms integer,
+      updated_at_ms integer, group_name text, hidden integer default 0, reasoning_levels_json text,
+      context_options_json text)`);
+    const catalog = fakeCatalog();
+    const desired = rowsMod.desiredFreebuffRows(catalog.rows);
+    assert.deepEqual(desired.map((row) => row.modelId), ["m-a", "m-b", "m-c"], "free open rows only (no locked, no paid), catalog order");
+    const alpha = desired.find((row) => row.modelId === "m-a");
+    const beta = desired.find((row) => row.modelId === "m-b");
+    assert.equal(alpha.context, 777000);
+    assert.deepEqual(JSON.parse(alpha.levels), { levels: ["minimal", "low", "high", "max"], default: "low" });
+    assert.equal(alpha.defaultEffort, "low");
+    assert.equal(beta.context, null, "no contextWindow in the catalog -> no window stored");
+    assert.equal(beta.levels, null, "no efforts in the catalog -> no levels stored");
+    assert.equal(beta.defaultEffort, null);
+    assert.equal(desired.find((row) => row.modelId === "m-c").levels, null, "no efforts published -> null levels");
+
+    let result = rowsMod.reconcileFreebuffRows(db, { rows: desired });
+    assert.equal(result.added.length, 3);
+    const get = (id) => db.prepare("select * from model_configs where model_id = ? and hidden = 0").get(id);
+    const rowA = get("m-a");
+    assert.equal(rowA.context_window_tokens, 777000);
+    assert.equal(rowA.group_name, "Freebuff");
+    assert.equal(rowA.base_url, rowsMod.FREEBUFF_BASE_URL);
+    assert.equal(rowA.openai_endpoint, rowsMod.FREEBUFF_ENDPOINT);
+    assert.equal(rowA.api_key, rowsMod.FREEBUFF_API_KEY);
+    assert.equal(rowA.reasoning_effort, "low");
+    assert.equal(rowA.reasoning_levels_json, JSON.stringify({ levels: ["minimal", "low", "high", "max"], default: "low" }));
+    assert.equal(rowA.max_completion_tokens, null);
+    assert.equal(get("m-b").context_window_tokens, null);
+    assert.equal(get("m-b").reasoning_levels_json, null);
+    assert.equal(get("m-b").reasoning_effort, null);
+    assert.equal(db.prepare("select count(*) as n from model_configs").get().n, 3, "locked and paid rows are not inserted");
+
+    // Second sync with the same catalog changes nothing.
+    result = rowsMod.reconcileFreebuffRows(db, { rows: rowsMod.desiredFreebuffRows(catalog.rows) });
+    assert.equal(result.kept.length, 3);
+    assert.equal(result.added.length + result.updated.length, 0);
+
+    // Rename keeps the hash; a removed model is hidden and shown again when it returns.
+    const renamed = catalog.rows.map((row) => (row.key === "m-a" ? { ...row, displayName: "Alpha Renamed" } : row));
+    result = rowsMod.reconcileFreebuffRows(db, { rows: rowsMod.desiredFreebuffRows(renamed.filter((row) => row.key !== "m-b")) });
+    assert.deepEqual(result.renamed, [rowA.model_hash]);
+    assert.equal(get("m-a").model_hash, rowA.model_hash, "rename keeps the row hash");
+    assert.equal(get("m-a").display_name, "Alpha Renamed");
+    assert.deepEqual(db.prepare("select model_id from model_configs where hidden = 1").all().map((row) => row.model_id), ["m-b"]);
+    const hiddenB = db.prepare("select * from model_configs where model_id = 'm-b'").get();
+    assert.equal(hiddenB.hidden, 1);
+    result = rowsMod.reconcileFreebuffRows(db, { rows: rowsMod.desiredFreebuffRows(renamed) });
+    assert.ok(result.shown.includes(hiddenB.model_hash), "returning model is shown again, same hash");
+    assert.equal(get("m-b").model_hash, hiddenB.model_hash);
+
+    // A model that turns paid (premium: true, access still open) is hidden too.
+    assert.equal(rowsMod.isFreeOpenRow({ access: "open", premium: true }), false);
+    const paidOut = rowsMod.reconcileFreebuffRows(db, { rows: rowsMod.desiredFreebuffRows(renamed.map((row) => (row.key === "m-a" ? { ...row, premium: true } : row))) });
+    assert.deepEqual(paidOut.hidden, [rowA.model_hash], "paid model is hidden");
+    assert.equal(db.prepare("select hidden from model_configs where model_hash = ?").get(rowA.model_hash).hidden, 1);
+
+    // A catalog with only locked rows hides every other Freebuff row.
+    result = rowsMod.reconcileFreebuffRows(db, { rows: rowsMod.desiredFreebuffRows(catalog.rows.filter((row) => row.access !== "open")) });
+    assert.equal(result.hidden.length, 2);
+    assert.equal(db.prepare("select count(*) as n from model_configs where hidden = 0").get().n, 0);
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---- the panel section ----------------------------------------------------------
+
+await check("F7 the panel shows Freebuff usage, keeps the refresh button before the first read, and posts the refresh route", async () => {
+  const require = createRequire(import.meta.url);
+  const panel = require(path.join(here, "flash-switch", "control.js"));
+  const base = { on: true, error: "", nonce: "n", skillCap: null, supervisor: null };
+  const control = (freebuff) => ({ accounts: [], go: [], active: "", routing: { claude: "order", go: "order" }, freebuff });
+  const empty = panel.panelHtml({ ...base, control: control(null) });
+  assert.ok(empty.includes('id="freebuff"'), "Freebuff section is always rendered");
+  assert.ok(empty.includes('id="freebuff-refresh"'), "refresh button shows before the first snapshot");
+  const snapshot = {
+    at: "2026-12-27T03:00:00.000Z",
+    email: "owner@example.com",
+    error: "",
+    session: accounts.summarizeSession({ status: "active", accessTier: "full", freebucks: { balance: 150, daily: { limit: 150, spent: 3, remaining: 147 } }, freeWindows: { dayUsed: 1, dayLimit: 5, weekUsed: 2, weekLimit: 14, monthUsed: 4, monthLimit: 40 } }),
+    usage: accounts.summarizeUsage({ recent: { days: 7, messages: 388, inputTokens: 65678415, cacheReadTokens: 64194048, outputTokens: 472123, totalTokens: 66150538 }, sessionsByModel: [{ model: "deepseek/deepseek-v4-flash", sessions: 3, units: 3 }], lifetime: { totalTokens: 1 } }),
+    catalog: { rows: 14, open: 10 },
+  };
+  const filled = panel.panelHtml({ ...base, control: control(snapshot) });
+  assert.ok(filled.includes('id="freebuff-refresh"'));
+  assert.ok(filled.includes("Freebucks: <strong>150</strong>"));
+  assert.ok(filled.includes("1/5"));
+  assert.ok(filled.includes("388 messages"));
+  const lockedHtml = panel.panelHtml({ ...base, on: false, control: control(null) });
+  assert.match(lockedHtml, /id="freebuff-refresh" disabled/);
+  const posted = [];
+  await panel.applyMessage({ type: "freebuff-refresh" }, { postControl: async (route, body) => { posted.push([route, body]); } });
+  assert.deepEqual(posted, [["/control/freebuff/refresh", {}]]);
+});
+
+if (!process.exitCode) console.log(`all ${passed} checks passed`);

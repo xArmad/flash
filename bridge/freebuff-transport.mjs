@@ -1,0 +1,520 @@
+/**
+ * Freebuff Desktop transport: an OpenAI-Chat-shaped loopback endpoint on
+ * 127.0.0.1:8773 that speaks Freebuff's own Chat Completions wire to
+ * www.codebuff.com exactly as Freebuff Desktop 0.0.213 does.
+ *
+ *   engine  POST /v1/chat/completions (OpenAI chat shape, Cursor tools)
+ *   here    agent run START -> POST /api/v1/chat/completions (SSE) -> FINISH
+ *
+ * Session model: one active Freebuff session per catalog model key
+ * (POST /api/v1/freebuff/session/admission, instance UUID, 1 h lease). Later
+ * chat requests for the same model reuse that instance; before it expires the
+ * same instance is renewed with x-freebuff-session-renewal-id. A session the
+ * server ended is dropped and re-admitted once.
+ *
+ * The client gate facts this transport keeps true (see freebuff-tools.mjs):
+ * Freebuff Desktop's bundled Bun user agent, desktop client version, acting user id,
+ * catalog fetchId, six-line Ed25519 device signature, the official system
+ * opening, provider data_collection deny, Freebuff's own tool names with
+ * official top-level parameter keys, stream true, and no sampling params.
+ */
+import http from "node:http";
+import crypto from "node:crypto";
+import { readRequestBody } from "./body-read.mjs";
+import * as defaultFb from "./freebuff-accounts.mjs";
+import {
+  buildToolPlan,
+  buildUpstreamMessages,
+  buildUpstreamSystem,
+  cleanUsage,
+  readUpstreamFrame,
+  translateToolCall,
+} from "./freebuff-tools.mjs";
+
+export const DEFAULT_FREEBUFF_PORT = 8773;
+const RENEW_BEFORE_MS = 15 * 60 * 1000;
+const MIN_SESSION_MS = 60 * 1000;
+
+let lastStartedSessions = null;
+
+function sessionView(session) {
+  return {
+    key: session.modelKey,
+    handle: session.handle,
+    admittedAt: new Date(session.admittedAt).toISOString(),
+    expiresAt: new Date(session.expiresAt).toISOString(),
+  };
+}
+
+/** Sessions this process holds right now (for /control/freebuff). */
+export function activeSessions() {
+  if (!lastStartedSessions) return [];
+  return [...lastStartedSessions.values()].map(sessionView);
+}
+
+function sendJson(res, status, payload) {
+  if (res.writableEnded || res.destroyed) return;
+  if (res.headersSent) {
+    try { res.end(); } catch { /* gone */ }
+    return;
+  }
+  res.writeHead(status, { "content-type": "application/json" });
+  res.end(JSON.stringify(payload));
+}
+
+/** Why an upstream chat refusal is worth one retry with a new session. */
+export function sessionGone(status, text) {
+  const body = String(text || "").toLowerCase();
+  if (status === 409) return true;
+  if ((status === 404 || status === 410) && body.includes("session")) return true;
+  return /session[_ -]?(expired|superseded|not[_ -]?found|ended|inactive)|no active session|instance[_ -]?(expired|unknown|not[_ -]?found)/.test(body);
+}
+
+function engineErrorStatus(status) {
+  if (status === 400 || status === 401 || status === 403 || status === 404 || status === 429) return status;
+  if (status === 410) return 404;
+  return 502;
+}
+
+const callId = () => `call_${crypto.randomUUID().replace(/-/g, "").slice(0, 24)}`;
+
+/** Parse an upstream SSE byte stream into { value } | { done } frames. */
+export async function* sseFrames(byteStream) {
+  const decoder = new TextDecoder();
+  let buffer = "";
+  const handle = (rawLine) => {
+    const line = rawLine.replace(/\r$/, "");
+    if (!line.startsWith("data:")) return null;
+    const payload = line.slice(5).trim();
+    if (!payload) return null;
+    if (payload === "[DONE]") return { done: true };
+    try {
+      return { value: JSON.parse(payload) };
+    } catch {
+      return null;
+    }
+  };
+  for await (const chunk of byteStream) {
+    buffer += decoder.decode(chunk, { stream: true });
+    let index;
+    while ((index = buffer.indexOf("\n")) >= 0) {
+      const line = buffer.slice(0, index);
+      buffer = buffer.slice(index + 1);
+      const frame = handle(line);
+      if (frame) yield frame;
+    }
+  }
+  buffer += decoder.decode();
+  if (buffer) {
+    const frame = handle(buffer);
+    if (frame) yield frame;
+  }
+}
+
+/**
+ * Start the transport. `deps.fb` may replace the account/catalog/session/chat
+ * layer, so the offline proof drives the real HTTP server and translation with
+ * a fake upstream.
+ */
+export function startFreebuffTransport(port = DEFAULT_FREEBUFF_PORT, deps = {}) {
+  const fb = deps.fb || defaultFb;
+  const log = deps.log || ((line) => { try { process.stderr.write(`freebuff-transport ${line}\n`); } catch { /* detached stderr */ } });
+  const now = deps.now || (() => Date.now());
+  const sessions = new Map(); // catalog model key -> { modelKey, handle, instanceId, admittedAt, expiresAt }
+  const admitting = new Map(); // catalog model key -> Promise<{ session, catalog }>
+  const renewing = new Map(); // catalog model key -> Promise<boolean>, one renewal at a time
+  let lastCatalog = null;
+  lastStartedSessions = sessions;
+
+  function redact(text, account) {
+    const fn = fb.redactFreebuff || defaultFb.redactFreebuff;
+    if (typeof fn === "function") return fn(text, account);
+    return String(text ?? "").replace(/Bearer\s+\S+/gi, "Bearer [redacted]").slice(0, 800);
+  }
+  const alive = (session) => Boolean(session) && Number(session.expiresAt) > now() + MIN_SESSION_MS;
+
+  function dropRemote(account, session) {
+    try {
+      Promise.resolve(fb.endSession(account, session.instanceId, fb.catalogCached?.() || lastCatalog))
+        .then((result) => {
+          if (result && result.status && result.status !== 200) log(`DELETE session (${session.modelKey}) answered ${result.status}`);
+        })
+        .catch(() => { /* best effort */ });
+    } catch {
+      /* best effort */
+    }
+  }
+
+  function finish(account, runId, status, errorMessage = "") {
+    void Promise.resolve()
+      .then(() => fb.finishAgentRun(account, runId, { status, errorMessage }))
+      .then((result) => {
+        if (result && result.httpStatus && result.httpStatus !== 200) log(`FINISH ${String(runId).slice(0, 8)} answered ${result.httpStatus}`);
+      })
+      .catch((error) => log(`FINISH ${String(runId).slice(0, 8)} failed: ${redact(String(error?.message || error), account).slice(0, 140)}`));
+    if (status === "completed") {
+      // The account's usage just changed: refresh the snapshot the panel reads
+      // (throttled inside the accounts module, best effort).
+      void Promise.resolve().then(() => fb.refreshTelemetry?.()).catch(() => {});
+    }
+  }
+
+  async function admitFresh(account, catalog, row) {
+    let cat = catalog;
+    let instanceId = crypto.randomUUID();
+    let result = await fb.admitSession(account, { handle: row.handle, instanceId, catalog: cat });
+    let body = result?.json || {};
+    if (result?.httpStatus === 409 && body.error === "freebuff_catalog_stale") {
+      cat = await fb.getCatalog({ account, force: true });
+      lastCatalog = cat;
+      instanceId = crypto.randomUUID();
+      result = await fb.admitSession(account, { handle: row.handle, instanceId, catalog: cat });
+      body = result?.json || {};
+    }
+    if ((result?.httpStatus !== 200 && result?.httpStatus !== 201) || !body || body.status !== "active") {
+      const text = String(body.message || body.error || result?.text || "").replace(/\s+/g, " ").trim();
+      const detail = redact(text, account).slice(0, 240) || `HTTP ${result?.httpStatus ?? 0}`;
+      const error = new Error(`Freebuff admission failed (${result?.httpStatus ?? 0}): ${detail}`);
+      error.httpStatus = result?.httpStatus === 429 ? 429 : 502;
+      throw error;
+    }
+    const admittedAt = Date.parse(body.admittedAt);
+    const expiresAt = Date.parse(body.expiresAt);
+    const session = {
+      modelKey: row.key,
+      handle: row.handle,
+      instanceId: typeof body.instanceId === "string" && body.instanceId ? body.instanceId : instanceId,
+      admittedAt: Number.isFinite(admittedAt) ? admittedAt : now(),
+      expiresAt: Number.isFinite(expiresAt) ? expiresAt : now() + 60 * 60 * 1000,
+    };
+    sessions.set(row.key, session);
+    log(`admitted ${row.key} (${session.handle}) until ${new Date(session.expiresAt).toISOString()}`);
+    return { session, catalog: cat };
+  }
+
+  async function renew(account, catalog, session) {
+    const already = renewing.get(session.modelKey);
+    if (already) return already;
+    const task = renewOnce(account, catalog, session).finally(() => renewing.delete(session.modelKey));
+    renewing.set(session.modelKey, task);
+    return task;
+  }
+
+  async function renewOnce(account, catalog, session) {
+    try {
+      const result = await fb.admitSession(account, { handle: session.handle, instanceId: session.instanceId, renewalId: crypto.randomUUID(), catalog });
+      const body = result?.json || {};
+      const expiresAt = Date.parse(body.expiresAt);
+      if ((result?.httpStatus === 200 || result?.httpStatus === 201) && body.status === "active" && Number.isFinite(expiresAt) && expiresAt > session.expiresAt) {
+        session.expiresAt = expiresAt;
+        log(`renewed ${session.modelKey} until ${new Date(expiresAt).toISOString()}`);
+        return true;
+      }
+    } catch (error) {
+      log(`renew ${session.modelKey} failed: ${redact(String(error?.message || error), account).slice(0, 160)}`);
+    }
+    return false;
+  }
+
+  async function ensureSession(account, catalog, row) {
+    let session = sessions.get(row.key) || null;
+    if (session && !alive(session)) {
+      sessions.delete(row.key);
+      dropRemote(account, session);
+      session = null;
+    }
+    if (session) {
+      if (session.expiresAt - now() < RENEW_BEFORE_MS) {
+        await renew(account, fb.catalogCached?.() || catalog, session);
+        if (!alive(session)) {
+          sessions.delete(row.key);
+          dropRemote(account, session);
+          session = null;
+        }
+      }
+      if (session) return { session, catalog: fb.catalogCached?.() || catalog };
+    }
+    const pending = admitting.get(row.key);
+    if (pending) return pending;
+    const task = admitFresh(account, catalog, row).finally(() => admitting.delete(row.key));
+    admitting.set(row.key, task);
+    return task;
+  }
+
+  async function relayStream(res, { upstream, account, runId, modelKey, plan, stream, gone }) {
+    const state = { calls: new Map(), usage: null, finish: "", failure: "" };
+    const id = `chatcmpl-${crypto.randomUUID()}`;
+    const created = Math.floor(now() / 1000);
+    if (stream) {
+      res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
+    }
+    const send = (delta, finishReason = null, more = {}) => {
+      if (res.writableEnded || res.destroyed) return;
+      res.write(`data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model: modelKey, choices: [{ index: 0, delta, finish_reason: finishReason }], ...more })}\n\n`);
+    };
+    let text = "";
+    let reasoning = "";
+    let sawDone = false;
+    let aborted = false;
+    const onClose = () => {
+      if (!res.writableEnded) {
+        aborted = true;
+        upstream.abort?.();
+      }
+    };
+    res.on("close", onClose);
+    try {
+      for await (const frame of sseFrames(upstream.bodyStream())) {
+        if (frame.done) {
+          sawDone = true;
+          continue;
+        }
+        const piece = readUpstreamFrame(frame.value, state);
+        if (state.failure) break;
+        if (piece.reasoning_content) {
+          reasoning += piece.reasoning_content;
+          if (stream) send({ reasoning_content: piece.reasoning_content });
+        }
+        if (piece.content) {
+          text += piece.content;
+          if (stream) send({ content: piece.content });
+        }
+      }
+    } catch (error) {
+      if (!aborted) state.failure = `connection closed before Freebuff finished its reply: ${redact(String(error?.message || error), account).slice(0, 160)}`;
+    }
+    res.removeListener("close", onClose);
+
+    if (aborted || gone.aborted) {
+      log(`client closed the ${modelKey} turn mid-stream; upstream aborted`);
+      finish(account, runId, "cancelled", "client disconnected");
+      return;
+    }
+    if (!state.failure && !state.finish && !sawDone) state.failure = "connection closed before Freebuff finished its reply";
+
+    const calls = [];
+    if (!state.failure) {
+      for (const index of [...state.calls.keys()].sort((a, b) => a - b)) {
+        const raw = state.calls.get(index);
+        if (!raw || !raw.name) continue;
+        for (const mapped of translateToolCall(raw.name, raw.arguments || "{}", plan)) {
+          calls.push({ id: callId(), type: "function", function: { name: mapped.name, arguments: mapped.arguments } });
+        }
+      }
+    }
+
+    if (state.failure) {
+      const message = redact(state.failure, account).slice(0, 400);
+      log(`turn for ${modelKey} failed: ${message}`);
+      finish(account, runId, "failed", message);
+      if (stream) {
+        if (!res.writableEnded && !res.destroyed) {
+          res.write(`data: ${JSON.stringify({ error: { message } })}\n\n`);
+          res.write("data: [DONE]\n\n");
+          res.end();
+        }
+      } else {
+        sendJson(res, 502, { error: { message } });
+      }
+      return;
+    }
+
+    const usage = cleanUsage(state.usage);
+    const finishReason = state.finish === "length" ? "length" : calls.length ? "tool_calls" : "stop";
+    if (stream) {
+      if (calls.length) send({ tool_calls: calls.map((call, index) => ({ index, ...call })) });
+      send({}, finishReason, usage ? { usage } : {});
+      if (!res.writableEnded && !res.destroyed) {
+        res.write("data: [DONE]\n\n");
+        res.end();
+      }
+    } else {
+      sendJson(res, 200, {
+        id,
+        object: "chat.completion",
+        created,
+        model: modelKey,
+        choices: [{
+          index: 0,
+          message: {
+            role: "assistant",
+            content: text || null,
+            ...(reasoning ? { reasoning_content: reasoning } : {}),
+            ...(calls.length ? { tool_calls: calls } : {}),
+          },
+          finish_reason: finishReason,
+        }],
+        ...(usage ? { usage } : {}),
+      });
+    }
+    finish(account, runId, "completed");
+  }
+
+  async function handleChat(res, body, gone) {
+    const modelKey = typeof body?.model === "string" ? body.model : "";
+    let account;
+    try {
+      account = await fb.loadAccount();
+    } catch (error) {
+      sendJson(res, 503, { error: { message: String(error?.message || error).slice(0, 240) } });
+      return;
+    }
+    let catalog;
+    try {
+      catalog = await fb.getCatalog({ account });
+      lastCatalog = catalog;
+    } catch (error) {
+      sendJson(res, 502, { error: { message: redact(String(error?.message || error), account).slice(0, 240) } });
+      return;
+    }
+    const row = catalog?.byKey?.get(modelKey);
+    if (!row) {
+      sendJson(res, 400, { error: { message: `Unknown Freebuff model "${modelKey}". Choose a Freebuff row from the model list.` } });
+      return;
+    }
+    if (row.access !== "open" || row.premium === true) {
+      const why = row.premium === true ? row.lockedLabel || "paid model" : row.lockedLabel || "locked";
+      sendJson(res, 400, { error: { message: `${row.displayName || modelKey} is not part of Freebuff's free access (${why}). Choose an open Freebuff model.` } });
+      return;
+    }
+    const efforts = Array.isArray(row.efforts) ? row.efforts.filter((value) => typeof value === "string" && value) : [];
+    const asked = typeof body.reasoning_effort === "string" ? body.reasoning_effort.trim().toLowerCase() : "";
+    if (asked && efforts.length > 0 && !efforts.includes(asked)) {
+      sendJson(res, 400, {
+        error: { message: `${row.displayName || modelKey} does not reason at "${asked}"; it offers ${efforts.join(", ")}.`, type: "invalid_request_error" },
+      });
+      return;
+    }
+    let effort = "";
+    if (efforts.length > 0) {
+      if (efforts.includes(asked)) effort = asked;
+      else if (typeof row.defaultEffort === "string" && efforts.includes(row.defaultEffort)) effort = row.defaultEffort;
+    }
+
+    const plan = buildToolPlan(body.tools);
+    const toolNames = (Array.isArray(body.tools) ? body.tools : []).map((tool) => tool?.function?.name).filter(Boolean);
+    const systemText = buildUpstreamSystem(body.messages, toolNames);
+    const messages = buildUpstreamMessages(body.messages, systemText);
+    const stream = body.stream !== false;
+
+    let failure = null;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      let turn;
+      try {
+        turn = await ensureSession(account, catalog, row);
+      } catch (error) {
+        failure = error;
+        break;
+      }
+      const session = turn.session;
+      if (turn.catalog) catalog = turn.catalog;
+      const run = await fb.startAgentRun(account).catch((error) => ({ httpStatus: 0, runId: "", text: String(error?.message || error) }));
+      if (!run || !run.runId) {
+        failure = Object.assign(new Error(`Freebuff agent run did not start (${run?.httpStatus ?? 0}): ${redact(run?.text || "", account).slice(0, 160)}`), { httpStatus: 502 });
+        break;
+      }
+      const metadata = {
+        freebuff_multi_session: "1",
+        trace_session_id: crypto.randomUUID(),
+        freebuff_instance_id: session.instanceId,
+        compaction_version: "summary-v1",
+        compaction_root_model: row.handle,
+        compaction_root_version: "summary-v1",
+        compaction_root_run_id: run.runId,
+        run_id: run.runId,
+        client_id: Math.random().toString(36).slice(2, 15).padEnd(8, "0"),
+        cost_mode: "free",
+        llm_step_number: "1",
+        ...(effort ? { freebuff_reasoning_effort: effort } : {}),
+      };
+      const requestBody = JSON.stringify({
+        model: row.handle,
+        codebuff_metadata: metadata,
+        provider: { data_collection: "deny" },
+        messages,
+        ...(plan.upstream.length ? { tools: plan.upstream, tool_choice: "auto" } : {}),
+        stream: true,
+      });
+      let upstream;
+      try {
+        upstream = await fb.openChatStream(account, { body: requestBody, catalog });
+      } catch (error) {
+        finish(account, run.runId, "failed", String(error?.message || error));
+        failure = Object.assign(new Error(`Freebuff chat failed: ${redact(String(error?.message || error), account).slice(0, 200)}`), { httpStatus: 502 });
+        break;
+      }
+      if (upstream.status !== 200) {
+        const text = (await upstream.readAll().catch(() => Buffer.alloc(0))).toString("utf8");
+        if (attempt === 0 && sessionGone(upstream.status, text)) {
+          log(`session for ${row.key} was ended by Freebuff (${upstream.status}); admitting a new one`);
+          sessions.delete(row.key);
+          finish(account, run.runId, "cancelled", "session replaced");
+          dropRemote(account, session);
+          continue;
+        }
+        finish(account, run.runId, "failed", redact(text, account).slice(0, 500));
+        const detail = redact(text, account).slice(0, 300).replace(/\s+/g, " ") || `HTTP ${upstream.status}`;
+        sendJson(res, engineErrorStatus(upstream.status), { error: { message: `Freebuff refused (${upstream.status}): ${detail}`, type: "upstream_error", code: upstream.status } });
+        return;
+      }
+      await relayStream(res, { upstream, account, runId: run.runId, modelKey, plan, stream, gone });
+      return;
+    }
+    const status = Number(failure?.httpStatus) || 502;
+    sendJson(res, status, { error: { message: redact(String(failure?.message || failure || "Freebuff request failed"), account) } });
+  }
+
+  const server = http.createServer(async (req, res) => {
+    const gone = { aborted: false };
+    res.on("close", () => {
+      if (!res.writableEnded) gone.aborted = true;
+    });
+    try {
+      if (req.method === "GET" && req.url === "/health") {
+        const cat = fb.catalogCached?.() || lastCatalog;
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({
+          ok: true,
+          transport: "freebuff-desktop",
+          signedIn: fb.hasFreebuffVault?.() === true,
+          sessions: [...sessions.values()].map(sessionView),
+          catalogRows: Array.isArray(cat?.rows) ? cat.rows.length : 0,
+        }));
+        return;
+      }
+      if (req.method !== "POST" || !String(req.url || "").startsWith("/v1/chat/completions")) {
+        sendJson(res, 404, { error: { message: "Not found" } });
+        return;
+      }
+      const read = await readRequestBody(req);
+      if (!read.ok) {
+        sendJson(res, read.status, { error: { message: read.error } });
+        return;
+      }
+      let body;
+      try {
+        body = JSON.parse(read.text || "{}");
+      } catch {
+        sendJson(res, 400, { error: { message: "Invalid JSON" } });
+        return;
+      }
+      await handleChat(res, body, gone);
+    } catch (error) {
+      if (gone.aborted) return;
+      const message = redact(String(error?.message || error));
+      log(`unexpected: ${message}`);
+      if (res.headersSent) {
+        if (!res.writableEnded && !res.destroyed) {
+          try {
+            res.write(`data: ${JSON.stringify({ error: { message: `connection closed before Freebuff finished its reply: ${message}` } })}\n\n`);
+            res.write("data: [DONE]\n\n");
+          } catch { /* gone */ }
+          res.end();
+        }
+      } else {
+        sendJson(res, 500, { error: { message } });
+      }
+    }
+  });
+  return server;
+}

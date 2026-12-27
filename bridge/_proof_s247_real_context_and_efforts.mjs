@@ -176,6 +176,7 @@ await check("R6 no bridge row writer types a context size or an effort list", ()
     "go-model-rows.mjs": strip(readFileSync(path.join(here, "go-model-rows.mjs"), "utf8")),
     "oathbreaker-rows.mjs": strip(readFileSync(path.join(here, "oathbreaker-rows.mjs"), "utf8")),
     "gemini-levels.mjs": strip(readFileSync(path.join(here, "gemini-levels.mjs"), "utf8")),
+    "freebuff-rows.mjs": strip(readFileSync(path.join(here, "freebuff-rows.mjs"), "utf8")),
     ...Object.fromEntries(["flash-switch/judge.js", "goal-ask.mjs", "goal-judge.mjs"].map((f) => [f, strip(readFileSync(path.join(here, f), "utf8"))])),
     "_route_claude_native.mjs": strip(readFileSync(path.join(here, "_route_claude_native.mjs"), "utf8")),
   };

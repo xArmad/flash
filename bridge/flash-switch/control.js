@@ -618,6 +618,37 @@ function claudeModelsHtml(snapshot, locked = false) {
   </details>`;
 }
 
+// Freebuff Desktop transport usage (freebuff-accounts.mjs telemetry snapshot
+// on /control.freebuff): freebucks, free session windows and the last 7 days
+// of real token usage that Freebuff itself reports for this account.
+function freebuffHtml(snapshot, locked = false) {
+  const button = `<div class="row"><button id="freebuff-refresh" ${locked ? "disabled" : ""}>Refresh Freebuff usage</button></div>`;
+  if (!snapshot) return `<p class="muted">No Freebuff usage read yet. Press Refresh to read the Freebuff Desktop account (freebucks, free sessions, 7-day usage).</p>${button}`;
+  const s = snapshot.session || null;
+  if (!s) return `<p class="muted">Freebuff usage is not available yet${snapshot.error ? `: ${escapeHtml(String(snapshot.error))}` : "."}</p>${button}`;
+  const w = s.windows || {};
+  const u = snapshot.usage || null;
+  const num = (v) => (Number.isFinite(Number(v)) ? Number(v).toLocaleString("en-US") : "0");
+  const lines = [];
+  if (snapshot.email) lines.push(`Account: <strong>${escapeHtml(String(snapshot.email))}</strong>${s.tier ? ` · tier ${escapeHtml(String(s.tier))}` : ""}.`);
+  if (s.balance !== null && s.balance !== undefined) {
+    lines.push(`Freebucks: <strong>${escapeHtml(String(s.balance))}</strong> balance · today ${escapeHtml(String(s.dailySpent ?? 0))}/${escapeHtml(String(s.dailyLimit ?? 0))} spent${s.dailyRemaining !== null && s.dailyRemaining !== undefined ? ` (${escapeHtml(String(s.dailyRemaining))} left)` : ""}.`);
+  }
+  if (w.dayLimit !== null && w.dayLimit !== undefined) {
+    lines.push(`Free sessions: today ${escapeHtml(String(w.dayUsed ?? 0))}/${escapeHtml(String(w.dayLimit))} · 7 days ${escapeHtml(String(w.weekUsed ?? 0))}/${escapeHtml(String(w.weekLimit))} · month ${escapeHtml(String(w.monthUsed ?? 0))}/${escapeHtml(String(w.monthLimit))}.`);
+  }
+  if (u && u.recent) {
+    lines.push(`Last ${escapeHtml(String(u.recent.days))} days: ${num(u.recent.messages)} messages · ${num(u.recent.totalTokens)} tokens (${num(u.recent.inputTokens)} in, ${num(u.recent.cacheReadTokens)} cache read, ${num(u.recent.outputTokens)} out).`);
+  }
+  const models = (u && Array.isArray(u.sessionsByModel) ? u.sessionsByModel : []).filter((row) => row.model).slice(0, 5);
+  if (models.length) lines.push(`Sessions by model: ${models.map((row) => `${escapeHtml(String(row.model))} (${escapeHtml(String(row.sessions))})`).join(" · ")}.`);
+  const err = snapshot.error ? `<p class="muted">Last Freebuff read error: ${escapeHtml(String(snapshot.error))}</p>` : "";
+  const when = snapshot.at ? ` · read ${escapeHtml(String(snapshot.at))}` : "";
+  return `<p class="subtitle">Live from the Freebuff Desktop account through the loopback transport${when}.</p>
+    <p>${lines.join("<br/>")}</p>${err}
+    ${button}`;
+}
+
 // §86: USD with the precision the size calls for.
 function fmtUsd(v) {
   const n = Number(v);
@@ -1084,6 +1115,11 @@ function panelHtml({ on, control, error, nonce, skillCap, supervisor, engine = n
     </div>
   </section>
 
+  <section id="freebuff">
+  <h2>Freebuff (Desktop transport)</h2>
+    ${freebuffHtml(control?.freebuff, locked)}
+  </section>
+
   <section id="routing">
   <h2>When an account hits its limit</h2>
     <p class="subtitle">What happens to your next message when the account in use runs out. Only accounts ticked Backup are used.</p>
@@ -1433,6 +1469,12 @@ function panelHtml({ on, control, error, nonce, skillCap, supervisor, engine = n
       modelsRefresh.disabled = true; modelsRefresh.textContent = "Refreshing\u2026";
       vscode.postMessage({ type: "claude-models-refresh" });
     });
+    const freebuffRefresh = document.getElementById("freebuff-refresh");
+    if (freebuffRefresh) freebuffRefresh.addEventListener("click", () => {
+      freebuffRefresh.disabled = true;
+      freebuffRefresh.textContent = "Refreshing\u2026";
+      vscode.postMessage({ type: "freebuff-refresh" });
+    });
   </script>
 </body>
 </html>`;
@@ -1471,6 +1513,7 @@ async function applyMessage(message, deps) {
   if (message.type === "go-use") return deps.postControl("/control/go-use", { id: message.id });
   // §86: refresh the Claude model list from Anthropic (claude-models.mjs)
   if (message.type === "claude-models-refresh") return deps.postControl("/control/claude-models/refresh", {});
+  if (message.type === "freebuff-refresh") return deps.postControl("/control/freebuff/refresh", {});
   if (message.type === "routing") return deps.postControl("/control/routing", { kind: message.kind, mode: message.mode });
   if (message.type === "enabled") return deps.postControl("/control/enabled", { kind: message.kind, id: message.id, enabled: message.enabled });
   if (message.type === "rank") return deps.postControl("/control/rank", { kind: message.kind, id: message.id, direction: message.direction });

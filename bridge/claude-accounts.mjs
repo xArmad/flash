@@ -386,6 +386,14 @@ export async function controlStatus({ fresh = false } = {}) {
   if (activeRow && activeRow.anthropicLimits) {
     topAnthropicLimits = activeRow.anthropicLimits;
   }
+  // Freebuff Desktop usage as last read by the transport or /control/freebuff
+  // (freebuff-accounts.mjs). Read from memory only: an offline proof's GET
+  // /control must never unlock the vault or start a child process.
+  let freebuff = null;
+  try {
+    const fb = await import("./freebuff-accounts.mjs");
+    freebuff = fb.telemetrySnapshot();
+  } catch { /* none yet */ }
   return {
     active: publicActive,
     // §69c: `desktop` stays in the payload for backwards compatibility
@@ -402,6 +410,7 @@ export async function controlStatus({ fresh = false } = {}) {
     login: loginStatus(),
     hot: hotProviderNow(),
     claudeModels: claudeModelsSnapshot(), // §86
+    freebuff,
   };
 }
 
@@ -1540,6 +1549,31 @@ export async function handleControl(req, res) {
         return true;
       }
       send(res, 404, { error: "Unknown Google control route." });
+      return true;
+    }
+    // Freebuff Desktop transport: real account usage and its catalog, plus a
+    // refresh that re-reads Freebuff's catalog and reconciles the engine rows.
+    if (path.startsWith("/control/freebuff")) {
+      const fb = await import("./freebuff-accounts.mjs");
+      const transport = await import("./freebuff-transport.mjs");
+      if (req.method === "GET" && path === "/control/freebuff") {
+        let telemetry = null;
+        try {
+          telemetry = await fb.refreshTelemetry({ force: String(req.url || "").includes("fresh=1") });
+        } catch (error) {
+          telemetry = { error: String(error?.message || error).slice(0, 200) };
+        }
+        send(res, 200, { telemetry, sessions: transport.activeSessions(), catalog: fb.catalogSummary() });
+        return true;
+      }
+      if (req.method === "POST" && path === "/control/freebuff/refresh") {
+        const { syncFreebuffRows } = await import("./freebuff-rows.mjs");
+        const rows = await syncFreebuffRows({ log: (line) => process.stderr.write(`${line}\n`) }).catch((error) => ({ ok: false, reason: String(error?.message || error) }));
+        const telemetry = await fb.refreshTelemetry({ force: true }).catch((error) => ({ error: String(error?.message || error).slice(0, 200) }));
+        send(res, 200, { rows, telemetry });
+        return true;
+      }
+      send(res, 404, { error: "Unknown Freebuff control route." });
       return true;
     }
     if (req.method === "POST" && path === "/control/use") {

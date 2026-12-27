@@ -1082,6 +1082,7 @@ function activate(context) {
       case "claude-api-add": return "API key saved.";
       case "go-add": case "go-key": return "OpenCode key saved.";
       case "claude-models-refresh": return "Model list refreshed.";
+      case "freebuff-refresh": return "Freebuff usage refreshed.";
       default: return "";
     }
   }

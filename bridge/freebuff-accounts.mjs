@@ -29,22 +29,24 @@
  *   - chat: POST /api/v1/chat/completions, streamed SSE, signed, with the
  *     bundled Bun's user agent.
  *
- * The HTTP calls run under Freebuff Desktop's own bundled Bun
- * (resources/bun/bun.exe) through freebuff-upstream.mjs: Node's fetch does not
- * pass Freebuff's client gate. Nothing here logs or returns the token.
+ * The HTTP calls run directly from this process through Node's own fetch with
+ * Freebuff Desktop's exact headers and User-Agent (measured 2026-12-27: the
+ * gate refuses a request with Node's default User-Agent with 403
+ * third_party_client_warning, and accepts the Desktop AI SDK User-Agent from
+ * Node as well as from Bun). The bundled Bun binary is only asked for its
+ * version (once, cached) to build that User-Agent; no child process makes a
+ * request. Nothing here logs or returns the token.
  */
 import crypto from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from "node:fs";
-import { fileURLToPath } from "node:url";
 import { runPowerShellAsync } from "./claude-secret.mjs";
 
-const HERE = path.dirname(fileURLToPath(import.meta.url));
-const HELPER = path.join(HERE, "freebuff-upstream.mjs");
-
 export const FREEBUFF_API_BASE = "https://www.codebuff.com";
+/** Production base unless a proof redirects requests to its own loopback server. */
+const apiBase = () => process.env.FLASH_FREEBUFF_API_BASE || FREEBUFF_API_BASE;
 export const FREE_BUFF_HOME =
   process.env.FLASH_FREEBUFF_HOME || path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"), "Programs", "@codebufffreebuff-desktop");
 const RESOURCES_DIR = path.join(FREE_BUFF_HOME, "resources");
@@ -171,7 +173,7 @@ export async function loadAccount({ fresh = false } = {}) {
     }
     if (!tokenObj) throw new Error("Freebuff Desktop has no saved sign-in token. Open Freebuff Desktop and sign in.");
     const userId = tokenObj.user.id;
-    const keyId = device?.registrations?.[`${FREEBUFF_API_BASE} user:${userId}`] || "";
+    const keyId = device?.registrations?.[`${apiBase()} user:${userId}`] || "";
     if (!device?.privateKey || !keyId) throw new Error("Freebuff Desktop has not registered its device key for this sign-in. Open Freebuff Desktop once.");
     const account = {
       token: tokenObj.token,
@@ -258,114 +260,64 @@ function bunVersion() {
   return bunVersionPromise;
 }
 
-/** The three-part AI SDK user agent with the bundled Bun's version. */
+/** The three-part AI SDK user agent with the bundled Bun's version when readable. */
 export async function chatUserAgent() {
-  return `${SDK_UA} runtime/bun/${await bunVersion()}`;
+  try {
+    return `${SDK_UA} runtime/bun/${await bunVersion()}`;
+  } catch {
+    return SDK_UA;
+  }
 }
 
 /**
- * Start one upstream call in the bundled Bun. Resolves its head as
+ * Start one upstream call with Node's own fetch. Resolves its head as
  * { status, headers }; bodyStream() yields the raw body bytes.
  */
-function startBunJob(job, { timeoutMs = 60_000 } = {}) {
-  if (!existsSync(FREE_BUFF_BUN)) throw new Error(`Freebuff Desktop's Bun is missing at ${FREE_BUFF_BUN}.`);
-  const child = spawn(FREE_BUFF_BUN, [HELPER], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
-  child.stdin.on("error", () => { /* the helper may exit before reading */ });
-  child.stdin.end(JSON.stringify({ ...job, timeoutMs }));
-  let stderr = "";
-  child.stderr.setEncoding("utf8");
-  child.stderr.on("data", (chunk) => { if (stderr.length < 4000) stderr += chunk; });
-
-  let headerDone = false;
-  let ended = false;
-  let failure = null;
-  let buffer = Buffer.alloc(0);
-  const queue = [];
-  let wake = null;
-  let resolveHead = null;
-  let rejectHead = null;
-  const head = new Promise((resolve, reject) => {
-    resolveHead = resolve;
-    rejectHead = reject;
-  });
+function startUpstreamRequest(job, { timeoutMs = 60_000 } = {}) {
+  const controller = new AbortController();
+  const ms = Math.max(1000, Number(timeoutMs) || 120000);
+  const timer = setTimeout(() => { try { controller.abort(); } catch { /* gone */ } }, ms);
+  if (typeof timer.unref === "function") timer.unref();
+  const init = {
+    method: job.method || "GET",
+    headers: job.headers || {},
+    signal: controller.signal,
+  };
+  if (job.body !== undefined && job.body !== null) init.body = job.body;
+  let response = null;
+  const head = (async () => {
+    try {
+      const res = await fetch(job.url, init);
+      response = res;
+      const headers = {};
+      for (const name of ["content-type", "content-length", "retry-after", "x-request-id"]) {
+        const value = res.headers.get(name);
+        if (value !== null) headers[name] = value;
+      }
+      return { status: res.status, headers };
+    } catch (error) {
+      clearTimeout(timer);
+      const cause = error?.cause?.code || error?.cause?.message || "";
+      throw new Error(`Freebuff upstream request failed: ${String(error?.message || error)}${cause ? ` (${cause})` : ""}`);
+    }
+  })();
   head.catch(() => { /* observed through await */ });
 
-  const nudge = () => {
-    if (wake) {
-      const fn = wake;
-      wake = null;
-      fn();
-    }
-  };
-  const fail = (error) => {
-    if (!failure) failure = error;
-    if (!headerDone) {
-      headerDone = true;
-      rejectHead(error);
-    }
-    if (!ended) {
-      ended = true;
-      nudge();
-    }
-  };
-
-  child.stdout.on("data", (chunk) => {
-    if (headerDone) {
-      queue.push(chunk);
-      nudge();
-      return;
-    }
-    buffer = Buffer.concat([buffer, chunk]);
-    const nl = buffer.indexOf(10);
-    if (nl < 0) {
-      if (buffer.length > 1_000_000) fail(new Error("Freebuff upstream sent an oversized answer header."));
-      return;
-    }
-    const line = buffer.subarray(0, nl).toString("utf8");
-    buffer = buffer.subarray(nl + 1);
-    let parsed;
-    try {
-      parsed = JSON.parse(line);
-    } catch {
-      fail(new Error("Freebuff upstream sent an unreadable answer header."));
-      return;
-    }
-    if (parsed.error) {
-      fail(new Error(redactFreebuff(String(parsed.error)).slice(0, 300)));
-      return;
-    }
-    headerDone = true;
-    resolveHead({ status: Number(parsed.status) || 0, headers: parsed.headers || {} });
-    if (buffer.length) {
-      queue.push(buffer);
-      buffer = Buffer.alloc(0);
-      nudge();
-    }
-  });
-  child.on("error", (error) => fail(new Error(`Freebuff upstream helper failed: ${error?.message || error}`)));
-  child.on("close", (code) => {
-    if (!headerDone) fail(new Error(`Freebuff upstream helper exited (${code}) ${redactFreebuff(stderr).slice(0, 200)}`.trim()));
-    if (code === 0) {
-      if (!ended) {
-        ended = true;
-        nudge();
-      }
-    } else {
-      fail(new Error(`Freebuff upstream helper exited (${code}) ${redactFreebuff(stderr).slice(0, 200)}`.trim()));
-    }
-  });
-
   async function* bodyStream() {
-    for (;;) {
-      if (queue.length) {
-        yield queue.shift();
-        continue;
+    let res = response;
+    if (!res) {
+      await head;
+      res = response;
+    }
+    try {
+      if (res && res.body) {
+        for await (const chunk of res.body) yield Buffer.from(chunk);
       }
-      if (ended) {
-        if (failure) throw failure;
-        return;
-      }
-      await new Promise((resolve) => { wake = resolve; });
+    } catch (error) {
+      if (controller.signal.aborted) throw new Error(`Freebuff upstream request timed out after ${Math.round(ms / 1000)} s`);
+      throw error;
+    } finally {
+      clearTimeout(timer);
     }
   }
   async function readAll() {
@@ -374,14 +326,15 @@ function startBunJob(job, { timeoutMs = 60_000 } = {}) {
     return Buffer.concat(parts);
   }
   const abort = () => {
-    try { child.kill(); } catch { /* already gone */ }
+    clearTimeout(timer);
+    try { controller.abort(); } catch { /* gone */ }
   };
   return { head, bodyStream, readAll, abort };
 }
 
-/** One buffered upstream JSON call through the bundled Bun. */
+/** One buffered upstream JSON call through Node's fetch. */
 async function bunJson({ method = "GET", path: pathname, headers, body, timeoutMs = 30_000 }) {
-  const job = startBunJob({ url: `${FREEBUFF_API_BASE}${pathname}`, method, headers, body }, { timeoutMs });
+  const job = startUpstreamRequest({ url: `${apiBase()}${pathname}`, method, headers, body }, { timeoutMs });
   try {
     const head = await job.head;
     const text = (await job.readAll()).toString("utf8");
@@ -523,10 +476,15 @@ export async function admitSession(account, { handle, instanceId, renewalId = ""
 }
 
 /** DELETE /api/v1/freebuff/session for one instanceId (best effort). */
-export async function endSession(account, instanceId, catalog) {
+export async function endSession(account, instanceId, catalog, admittedAt = null) {
   const pathname = "/api/v1/freebuff/session";
   const cat = catalog || catalogCache;
   if (!cat) return { status: 0, text: "no catalog" };
+  const admittedIso = typeof admittedAt === "string" && admittedAt
+    ? admittedAt
+    : Number.isFinite(Number(admittedAt)) && Number(admittedAt) > 0
+      ? new Date(Number(admittedAt)).toISOString()
+      : "";
   const res = await bunJson({
     method: "DELETE",
     path: pathname,
@@ -538,7 +496,7 @@ export async function endSession(account, instanceId, catalog) {
       "x-freebuff-client-version": account.clientVersion,
       "x-freebuff-multi-session": "1",
       "x-freebuff-instance-id": instanceId,
-      "x-freebuff-purchase-continuity": "1",
+      ...(admittedIso ? { "x-freebuff-desktop-admitted-at": admittedIso } : { "x-freebuff-purchase-continuity": "1" }),
       "x-freebuff-catalog-fetch": cat.fetchId,
       ...deviceHeaders(account, "DELETE", pathname, "", cat.fetchId),
     },
@@ -602,7 +560,7 @@ export async function openChatStream(account, { body, catalog, timeoutMs = 600_0
     "x-freebuff-catalog-fetch": catalog.fetchId,
     ...deviceHeaders(account, "POST", pathname, body, catalog.fetchId),
   };
-  const job = startBunJob({ url: `${FREEBUFF_API_BASE}${pathname}`, method: "POST", headers, body }, { timeoutMs });
+  const job = startUpstreamRequest({ url: `${apiBase()}${pathname}`, method: "POST", headers, body }, { timeoutMs });
   try {
     const head = await job.head;
     return { status: head.status, headers: head.headers, bodyStream: job.bodyStream, readAll: job.readAll, abort: job.abort };
@@ -689,6 +647,7 @@ export async function refreshTelemetry({ force = false } = {}) {
   telemetryPending = (async () => {
     try {
       const account = await loadAccount();
+      // The catalog cache is fresh after a row sync; the 25 min TTL re-reads past it otherwise.
       const catalog = await getCatalog({ account });
       const session = await sessionStatus(account, catalog);
       const usage = await usageSummary(account);

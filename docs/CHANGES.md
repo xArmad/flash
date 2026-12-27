@@ -1,5 +1,34 @@
 # Changes
 
+## 2026-12-27 - 274 (fix): Freebuff calls go straight from Node, idle sessions release, 409 limit refusals surface
+
+**Why.** The 8773 transport carried a real Cursor session (252 completed turns on DeepSeek V4.1 Flash Fast Max, 120.3M input tokens,
+04:08Z-10:41Z, real usage stored in `llm_calls`), then started answering 502 `Freebuff upstream helper exited (1) ... Module not
+found ...freebuff-upstream.mjs`: the working tree had replaced the Bun-child helper with in-process Node fetch and removed the
+helper file, while the running host still had the old code loaded. The same rework fixes defects found in review: a session idle
+for 15 minutes kept holding a Freebuff slot, a full slot list (`purchase_capacity` / `premium_slot_taken`) failed admission, a stale-catalog
+admission was not retried, and a 409 `session_limit_reached` was treated like an ended session while other 409s became 502.
+
+**What changed.**
+- `freebuff-accounts.mjs`: every upstream call runs in-process through Node's `fetch` with Freebuff Desktop's AI SDK User-Agent
+  (the bundled Bun is asked only for its version, cached; a failed version read falls back to the plain SDK agent);
+  `freebuff-upstream.mjs` is removed. `endSession` sends `x-freebuff-desktop-admitted-at`; `getCatalog({ force })` re-reads
+  past the 25 min cache and `refreshTelemetry({ force })` forces it too.
+- `freebuff-transport.mjs`: releases sessions idle for 15 minutes (Freebuff Desktop's own idle release) and waits for the DELETE
+  (bounded) before admitting, so the slot is really free; on a capacity refusal it evicts the least-used idle session (or the one
+  the refusal names), waits for its DELETE and retries once; a `freebuff_catalog_stale` admission
+  refreshes the catalog, re-checks that the row is still free and open, and retries with the fresh handle;
+  `session_limit_reached` keeps the session; 409 refusals reach the engine as 409; sessions track `busy` / `lastUsedAt`.
+- `freebuff-rows.mjs` + `claude-accounts.mjs`: `/control/freebuff/refresh` forces the catalog read
+  (`syncFreebuffRows({ forceCatalog: true })`).
+
+**Proof.** `_proof_freebuff_transport` F0-F12 (F8 Node `fetch` against a loopback server with no Bun child, admittedAt on DELETE;
+F9 stale-catalog retry; F10 409 `session_limit_reached`; F11 idle release and slot eviction; F12 forced refresh);
+`_proof_provider_host`, `_proof_s247_real_context_and_efforts`, undefined names and reload preflight green. Live: 252 completed
+Cursor turns through 8773 before the helper went missing (see above). Live on the Node-fetch build (ephemeral port, 2026-12-27):
+one turn on m-8db1ccbba6 answered HTTP 200 "OK" with real usage (432 in / 18 out, 15 reasoning), catalog 14 rows, session DELETE
+200. The build is reloaded into the host at the end of this turn; a full Cursor turn after that reload was not yet checked.
+
 ## 2026-12-27 - 273 (feat): Freebuff Desktop as a Flash provider on 127.0.0.1:8773
 
 **Why.** Owner: "reverse engineer freebuff and then route it through Flash, get its real models, real usage for our telemetry,

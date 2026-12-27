@@ -14,6 +14,7 @@
  */
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
+import http from "node:http";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
@@ -370,16 +371,24 @@ await check("F5 the transport runs admission, agent runs, gate-clean chat and re
     assert.equal(runFinishes[1].status, "completed");
     assert.ok(telemetryRefreshes >= 2, "each completed turn refreshes the panel snapshot");
 
-    // 3. Near expiry the same instance is renewed, not re-admitted.
-    clock += 50 * 60_000;
+    // 3. While the model stays in use, near expiry the same instance is renewed, not re-admitted.
+    //    Used every 14 minutes: a session idle for 15 minutes is released (F11).
+    for (const [mins, text] of [[14, "warm-1"], [14, "warm-2"]]) {
+      clock += mins * 60_000;
+      chatImpl = async () => fakeUpstream(200, TEXT_SSE(text));
+      const warm = await post(engineBody({ model: "m-a", reasoning_effort: "low" }));
+      assert.equal(warm.status, 200);
+      assert.equal(admitCalls.length, 1, "lease still has 15 minutes or more: no renewal yet");
+    }
+    clock += 14 * 60_000; // t0 + 47 min: 13 min left on the lease, used 14 min ago
     chatImpl = async () => fakeUpstream(200, TEXT_SSE("still"));
     const third = await post(engineBody({ model: "m-a", reasoning_effort: "minimal" }));
     assert.equal(third.status, 200);
     assert.equal(admitCalls.length, 2, "renewal is one admission call");
     assert.equal(admitCalls[1].renewalId !== undefined, true, "renewal header set");
     assert.equal(admitCalls[1].instanceId, admitCalls[0].instanceId, "same instance renewed");
-    assert.equal(chatCalls[2].body.codebuff_metadata.freebuff_reasoning_effort, "minimal");
-    assert.equal(chatCalls[2].body.codebuff_metadata.freebuff_instance_id, admitCalls[0].instanceId);
+    assert.equal(chatCalls[4].body.codebuff_metadata.freebuff_reasoning_effort, "minimal");
+    assert.equal(chatCalls[4].body.codebuff_metadata.freebuff_instance_id, admitCalls[0].instanceId);
     assert.equal(endCalls.length, 0);
     await settle();
 
@@ -564,6 +573,325 @@ await check("F7 the panel shows Freebuff usage, keeps the refresh button before 
   const posted = [];
   await panel.applyMessage({ type: "freebuff-refresh" }, { postControl: async (route, body) => { posted.push([route, body]); } });
   assert.deepEqual(posted, [["/control/freebuff/refresh", {}]]);
+});
+
+// ---- fixes found in the 2026-12-27 self-review -------------------------------
+
+const parseChunks = (text) => text.split(/\r?\n/).filter((line) => line.startsWith("data:")).map((line) => line.slice(5).trim()).filter(Boolean).filter((p) => p !== "[DONE]").map((p) => JSON.parse(p));
+
+async function spinTransport(fb, now) {
+  const server = transport.startFreebuffTransport(0, { fb, now, log: () => {} });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const post = async (body) => {
+    const response = await fetch(`${base}/v1/chat/completions`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    return { status: response.status, text: await response.text() };
+  };
+  return { server, base, post };
+}
+
+await check("F8 upstream calls run directly from Node against a loopback server, with no Bun child, and end sends admittedAt", async () => {
+  const requests = [];
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = Buffer.concat(chunks).toString("utf8");
+    requests.push({ method: req.method, url: req.url, headers: req.headers, body });
+    const sendJson = (status, payload) => {
+      res.writeHead(status, { "content-type": "application/json" });
+      res.end(JSON.stringify(payload));
+    };
+    if (req.method === "GET" && req.url === "/api/v1/freebuff/models") {
+      sendJson(200, {
+        fetchId: "fetch-local-1",
+        version: "proof-local",
+        refreshAt: Date.now() + 600_000,
+        rows: [{ key: "m-local", handle: "fbc/local-v1", displayName: "Local One", access: "open", premium: false, contextWindow: 123456, efforts: ["low", "high"], defaultEffort: "low", sortOrder: 1 }],
+      });
+    } else if (req.method === "POST" && req.url === "/api/v1/freebuff/session/admission") {
+      sendJson(200, {
+        status: "active",
+        instanceId: req.headers["x-freebuff-instance-id"] || "inst-x",
+        admittedAt: "2026-12-27T03:00:00.000Z",
+        expiresAt: "2026-12-27T04:00:00.000Z",
+      });
+    } else if (req.method === "GET" && req.url === "/api/v1/freebuff/session") {
+      sendJson(200, { status: "none", freebucks: { balance: 1 }, freeWindows: { dayUsed: 0, dayLimit: 1 } });
+    } else if (req.method === "GET" && req.url === "/api/v1/freebuff/usage-summary") {
+      sendJson(200, { recent: { days: 7, messages: 1, totalTokens: 3 } });
+    } else if (req.method === "POST" && req.url === "/api/v1/agent-runs") {
+      const parsed = JSON.parse(body || "{}");
+      sendJson(200, parsed.action === "START" ? { runId: "run-local-1" } : { ok: true });
+    } else if (req.method === "POST" && req.url === "/api/v1/chat/completions") {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "hi" }, finish_reason: null }] })}\n\n`);
+      res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 5, completion_tokens: 1, total_tokens: 6 } })}\n\n`);
+      res.write("data: [DONE]\n\n");
+      res.end();
+    } else if (req.method === "DELETE" && req.url === "/api/v1/freebuff/session") {
+      sendJson(200, { status: "ended" });
+    } else {
+      sendJson(404, { error: "not found" });
+    }
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const oldBase = process.env.FLASH_FREEBUFF_API_BASE;
+  const oldBun = process.env.FLASH_FREEBUFF_BUN;
+  process.env.FLASH_FREEBUFF_API_BASE = base;
+  process.env.FLASH_FREEBUFF_BUN = path.join(os.tmpdir(), `flash-no-bun-${Date.now()}.exe`);
+  try {
+    const fresh = await import(`./freebuff-accounts.mjs?upstream-proof=${Date.now()}`);
+    const { privateKey } = crypto.generateKeyPairSync("ed25519");
+    const account = { token: "tok-local", userId: "u-local", email: "u@example.com", installId: "inst-local", keyId: "key-local", privateKey, clientVersion: "0.0.1-proof" };
+    const cat = await fresh.getCatalog({ account });
+    assert.equal(cat.fetchId, "fetch-local-1");
+    assert.equal(cat.rows.length, 1);
+    assert.equal(await fresh.getCatalog({ account }), cat, "catalog reused from cache");
+    assert.equal(requests.filter((r) => r.url === "/api/v1/freebuff/models").length, 1);
+    await fresh.getCatalog({ account, force: true });
+    assert.equal(requests.filter((r) => r.url === "/api/v1/freebuff/models").length, 2, "force re-reads the catalog");
+    const admit = await fresh.admitSession(account, { handle: "fbc/local-v1", instanceId: "inst-abc", catalog: cat });
+    assert.equal(admit.httpStatus, 200);
+    const admitReq = requests.find((r) => r.url === "/api/v1/freebuff/session/admission");
+    assert.equal(admitReq.headers.authorization, "Bearer tok-local");
+    assert.equal(admitReq.headers["x-freebuff-device-key"], "key-local");
+    assert.ok(admitReq.headers["x-freebuff-device-sig"]);
+    assert.equal(admitReq.headers["x-freebuff-catalog-fetch"], "fetch-local-1");
+    assert.equal((await fresh.sessionStatus(account, cat)).status, 200);
+    assert.equal((await fresh.usageSummary(account)).status, 200);
+    const run = await fresh.startAgentRun(account);
+    assert.equal(run.runId, "run-local-1");
+    const stream = await fresh.openChatStream(account, { body: JSON.stringify({ model: "fbc/local-v1" }), catalog: cat });
+    assert.equal(stream.status, 200);
+    const text = (await stream.readAll()).toString("utf8");
+    assert.ok(text.includes('"content":"hi"'), "chat SSE body streamed through");
+    const chatReq = requests.find((r) => r.url === "/api/v1/chat/completions");
+    assert.ok(String(chatReq.headers["user-agent"] || "").startsWith("ai-sdk/openai-compatible/"), "Desktop AI SDK user agent");
+    assert.equal(chatReq.headers.authorization, "Bearer tok-local");
+    assert.equal(chatReq.headers["x-freebuff-catalog-fetch"], "fetch-local-1");
+    assert.ok(chatReq.headers["x-freebuff-device-sig"]);
+    assert.equal(chatReq.headers["user-agent"], await fresh.chatUserAgent());
+    await fresh.finishAgentRun(account, "run-local-1", { status: "completed" });
+    const del = await fresh.endSession(account, "inst-abc", cat, Date.parse(admit.json.admittedAt));
+    assert.equal(del.status, 200);
+    const delReq = requests.find((r) => r.method === "DELETE");
+    assert.equal(delReq.headers["x-freebuff-desktop-admitted-at"], admit.json.admittedAt, "end sends the admitted-at header Freebuff Desktop sends");
+    const redacted = fresh.redactFreebuff("Bearer tok-local and key-local", account);
+    assert.ok(!redacted.includes("tok-local"));
+    assert.ok(!redacted.includes("key-local"));
+  } finally {
+    if (oldBase === undefined) delete process.env.FLASH_FREEBUFF_API_BASE;
+    else process.env.FLASH_FREEBUFF_API_BASE = oldBase;
+    if (oldBun === undefined) delete process.env.FLASH_FREEBUFF_BUN;
+    else process.env.FLASH_FREEBUFF_BUN = oldBun;
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+await check("F9 a stale-catalog admission refreshes the row and the chat uses the new handle and catalog", async () => {
+  const clock = Date.parse("2026-12-27T03:00:00.000Z");
+  const now = () => clock;
+  const cat1 = fakeCatalog();
+  const rows2 = cat1.rows.map((row) => (row.key === "m-a" ? { ...row, handle: "fbc/alpha-v2" } : row));
+  const cat2 = { fetchId: "fetch-proof-2", rows: rows2, byKey: new Map(rows2.map((row) => [row.key, row])), fetchedAt: clock, version: "proof2", refreshAt: 0 };
+  let current = cat1;
+  let staleOnce = true;
+  let forced = 0;
+  const admitCalls = [];
+  const chatCalls = [];
+  const fb = {
+    refreshTelemetry: async () => null,
+    hasFreebuffVault: () => true,
+    loadAccount: async () => ({ token: "tok-secret", userId: "user-1", email: "owner@example.com", installId: "inst-1", clientVersion: "9.9.9-proof" }),
+    getCatalog: async (opts = {}) => {
+      if (opts.force) {
+        forced += 1;
+        current = cat2;
+      }
+      return current;
+    },
+    catalogCached: () => current,
+    admitSession: async (account, args) => {
+      admitCalls.push(args);
+      if (staleOnce) {
+        staleOnce = false;
+        return { httpStatus: 409, json: { error: "freebuff_catalog_stale" }, text: "" };
+      }
+      if (args.handle !== current.byKey.get("m-a").handle) {
+        return { httpStatus: 409, json: { error: "freebuff_catalog_stale" }, text: "" };
+      }
+      return { httpStatus: 200, json: { status: "active", instanceId: args.instanceId, admittedAt: new Date(now()).toISOString(), expiresAt: new Date(now() + 3_600_000).toISOString() }, text: "" };
+    },
+    endSession: async () => ({ status: 200, text: "{}" }),
+    startAgentRun: async () => ({ httpStatus: 200, runId: "run-stale-1", text: "{}" }),
+    finishAgentRun: async () => ({ httpStatus: 200, text: "{}" }),
+    openChatStream: async (account, { body, catalog }) => {
+      chatCalls.push({ body: JSON.parse(body), catalog });
+      return fakeUpstream(200, TEXT_SSE("fresh"));
+    },
+  };
+  const { server, base, post } = await spinTransport(fb, now);
+  try {
+    const res = await post(engineBody({ model: "m-a", reasoning_effort: "high" }));
+    assert.equal(res.status, 200, res.text.slice(0, 300));
+    assert.equal(parseChunks(res.text).map((c) => c.choices?.[0]?.delta?.content || "").join(""), "fresh");
+    assert.ok(forced >= 1, "catalog was force-refreshed");
+    assert.equal(admitCalls.length, 2, "stale admission retried once with the fresh catalog");
+    assert.equal(admitCalls[0].catalog.fetchId, "fetch-proof-1");
+    assert.equal(admitCalls[0].handle, "fbc/alpha");
+    assert.equal(admitCalls[1].catalog.fetchId, "fetch-proof-2");
+    assert.equal(admitCalls[1].handle, "fbc/alpha-v2", "retry admits the fresh handle");
+    assert.equal(chatCalls.length, 1);
+    assert.equal(chatCalls[0].body.model, "fbc/alpha-v2", "chat requests the fresh handle");
+    assert.equal(chatCalls[0].body.codebuff_metadata.compaction_root_model, "fbc/alpha-v2");
+    assert.equal(chatCalls[0].catalog.fetchId, "fetch-proof-2", "chat signs with the fresh fetchId");
+    const health = await (await fetch(`${base}/health`)).json();
+    assert.ok(health.sessions.some((s) => s.key === "m-a" && s.handle === "fbc/alpha-v2"));
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+await check("F10 409 session_limit_reached is surfaced without dropping or re-admitting the session", async () => {
+  const clock = Date.parse("2026-12-27T03:00:00.000Z");
+  const now = () => clock;
+  const catalog = fakeCatalog();
+  const admitCalls = [];
+  const chatCalls = [];
+  const fb = {
+    refreshTelemetry: async () => null,
+    hasFreebuffVault: () => true,
+    loadAccount: async () => ({ token: "tok-secret", userId: "user-1", email: "owner@example.com", installId: "inst-1", clientVersion: "9.9.9-proof" }),
+    getCatalog: async () => catalog,
+    catalogCached: () => catalog,
+    admitSession: async (account, args) => {
+      admitCalls.push(args);
+      return { httpStatus: 200, json: { status: "active", instanceId: args.instanceId, admittedAt: new Date(now()).toISOString(), expiresAt: new Date(now() + 3_600_000).toISOString() }, text: "" };
+    },
+    endSession: async () => ({ status: 200, text: "{}" }),
+    startAgentRun: async () => ({ httpStatus: 200, runId: "run-limit-1", text: "{}" }),
+    finishAgentRun: async () => ({ httpStatus: 200, text: "{}" }),
+    openChatStream: async (account, { body }) => {
+      chatCalls.push(JSON.parse(body));
+      return fakeUpstream(409, JSON.stringify({ error: "session_limit_reached", status: "session_limit_reached", message: "Daily free limit reached" }));
+    },
+  };
+  const { server, base, post } = await spinTransport(fb, now);
+  try {
+    const res = await post(engineBody({ model: "m-c" }));
+    assert.equal(res.status, 409);
+    assert.match(JSON.parse(res.text).error.message, /Freebuff refused \(409\)/);
+    assert.equal(admitCalls.length, 1, "no second admission for a limit refusal");
+    assert.equal(chatCalls.length, 1, "no chat retry for a limit refusal");
+    const health = await (await fetch(`${base}/health`)).json();
+    assert.ok(health.sessions.some((s) => s.key === "m-c"), "session is kept");
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+await check("F11 idle sessions are released after 15 minutes and a full slot list evicts the least-used idle session (with admittedAt)", async () => {
+  let clock = Date.parse("2026-12-27T03:00:00.000Z");
+  const now = () => clock;
+  const catalog = fakeCatalog();
+  const active = new Map();
+  const admitCalls = [];
+  const endCalls = [];
+  let runSeq = 0;
+  const fb = {
+    refreshTelemetry: async () => null,
+    hasFreebuffVault: () => true,
+    loadAccount: async () => ({ token: "tok-secret", userId: "user-1", email: "owner@example.com", installId: "inst-1", clientVersion: "9.9.9-proof" }),
+    getCatalog: async () => catalog,
+    catalogCached: () => catalog,
+    admitSession: async (account, args) => {
+      admitCalls.push(args);
+      if (active.size >= 1) return { httpStatus: 409, json: { status: "purchase_capacity", message: "No free slots", slotLimit: 1 }, text: "" };
+      const admittedAt = new Date(now()).toISOString();
+      active.set(args.instanceId, { handle: args.handle, admittedAt });
+      return { httpStatus: 200, json: { status: "active", instanceId: args.instanceId, admittedAt, expiresAt: new Date(now() + 3_600_000).toISOString() }, text: "" };
+    },
+    endSession: async (account, instanceId, cat, admittedAt) => {
+      endCalls.push({ instanceId, admittedAt });
+      // The real DELETE takes a round trip: the slot frees only when it answers.
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      active.delete(instanceId);
+      return { status: 200, text: "{}" };
+    },
+    startAgentRun: async () => { runSeq += 1; return { httpStatus: 200, runId: `run-cap-${runSeq}`, text: "{}" }; },
+    finishAgentRun: async () => ({ httpStatus: 200, text: "{}" }),
+    openChatStream: async () => fakeUpstream(200, TEXT_SSE("ok")),
+  };
+  const { server, base, post } = await spinTransport(fb, now);
+  try {
+    // 1. m-a admitted and used at t0.
+    const first = await post(engineBody({ model: "m-a" }));
+    assert.equal(first.status, 200);
+    assert.equal(admitCalls.length, 1);
+    const instA = admitCalls[0].instanceId;
+    const admittedA = Date.parse(active.get(instA).admittedAt);
+    assert.equal(active.size, 1);
+    // 2. Sixteen minutes later m-a is idle: it is released before m-b is admitted.
+    clock += 16 * 60_000;
+    const second = await post(engineBody({ model: "m-b" }));
+    assert.equal(second.status, 200, second.text.slice(0, 300));
+    assert.ok(endCalls.some((call) => call.instanceId === instA && call.admittedAt === admittedA), "idle m-a ended with admittedAt");
+    assert.equal(admitCalls.filter((call) => call.handle === "fbc/beta").length, 1, "m-b admitted on first try after the idle release");
+    assert.equal(active.size, 1);
+    const instB = admitCalls[admitCalls.length - 1].instanceId;
+    const admittedB = Date.parse(active.get(instB).admittedAt);
+    // 3. One minute later m-b is still idle (not expired) and the server is full: admission fails
+    //    with purchase_capacity; the transport evicts the least-used idle session and retries once.
+    clock += 60_000;
+    const alphaBefore = admitCalls.filter((call) => call.handle === "fbc/alpha").length;
+    const third = await post(engineBody({ model: "m-a" }));
+    assert.equal(third.status, 200, third.text.slice(0, 300));
+    assert.ok(endCalls.some((call) => call.instanceId === instB && call.admittedAt === admittedB), "LRU m-b ended with admittedAt");
+    assert.equal(admitCalls.filter((call) => call.handle === "fbc/alpha").length, alphaBefore + 2, "one capacity refusal then one success");
+    assert.equal(active.size, 1);
+    const health = await (await fetch(`${base}/health`)).json();
+    assert.deepEqual(health.sessions.map((s) => s.key), ["m-a"], "only the active model's session is held");
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+await check("F12 an explicit refresh forces the catalog read", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "flash-freebuff-refresh-"));
+  const db = new DatabaseSync(path.join(dir, "proof.db"));
+  try {
+    db.exec(`create table model_configs (
+      model_hash text primary key, sort_order integer, display_name text, model_type text,
+      base_url text, use_full_url integer, api_key text, tooltip_data text, model_id text,
+      reasoning_effort text, openai_endpoint text, openai_extra_params_enabled integer,
+      openai_extra_params_json text, custom_headers_enabled integer, custom_headers_json text,
+      anthropic_extra_params_enabled integer, anthropic_extra_params_json text,
+      context_window_tokens integer, max_completion_tokens integer, anthropic_max_tokens integer,
+      anthropic_thinking_effort text, thinking_budget_tokens integer, created_at_ms integer,
+      updated_at_ms integer, group_name text, hidden integer default 0, reasoning_levels_json text,
+      context_options_json text)`);
+    const calls = [];
+    const freshCatalog = { ...fakeCatalog(), rows: [...fakeCatalog().rows, { key: "m-new", handle: "fbc/new", displayName: "New Open", access: "open", premium: false, contextWindow: 64000, efforts: ["high"], defaultEffort: "high", sortOrder: 40 }] };
+    freshCatalog.byKey = new Map(freshCatalog.rows.map((row) => [row.key, row]));
+    const result = await rowsMod.syncFreebuffRows({
+      dbPath: path.join(dir, "proof.db"),
+      catalog: fakeCatalog(),
+      forceCatalog: true,
+      fetchCatalog: async (opts = {}) => { calls.push(opts); return freshCatalog; },
+      hasVault: () => true,
+      log: () => {},
+    });
+    assert.equal(result.ok, true);
+    assert.equal(calls.length, 1, "a forced refresh calls the catalog fetch");
+    assert.equal(calls[0].force, true, "the fetch is forced past the cache");
+    assert.equal(result.rows, 4, "rows were reconciled from the freshly read catalog");
+    const plain = await rowsMod.syncFreebuffRows({ dbPath: path.join(dir, "proof.db"), catalog: freshCatalog, log: () => {} });
+    assert.equal(plain.kept.length, 4);
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 if (!process.exitCode) console.log(`all ${passed} checks passed`);

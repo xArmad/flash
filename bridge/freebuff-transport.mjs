@@ -10,7 +10,14 @@
  * (POST /api/v1/freebuff/session/admission, instance UUID, 1 h lease). Later
  * chat requests for the same model reuse that instance; before it expires the
  * same instance is renewed with x-freebuff-session-renewal-id. A session the
- * server ended is dropped and re-admitted once.
+ * server ended is dropped and re-admitted once. An idle session is released
+ * after 15 minutes (Freebuff Desktop's own idle release), and a full slot list
+ * (purchase_capacity / premium_slot_taken) evicts the least-used idle session
+ * and retries admission once, so using more models than desktop slots does not
+ * fail.
+ *
+ * The upstream calls run directly from Node's fetch (see freebuff-accounts.mjs);
+ * no CLI and no child process makes a request.
  *
  * The client gate facts this transport keeps true (see freebuff-tools.mjs):
  * Freebuff Desktop's bundled Bun user agent, desktop client version, acting user id,
@@ -34,6 +41,9 @@ import {
 export const DEFAULT_FREEBUFF_PORT = 8773;
 const RENEW_BEFORE_MS = 15 * 60 * 1000;
 const MIN_SESSION_MS = 60 * 1000;
+// Freebuff Desktop releases an idle session after 15 min
+// (FREEBUFF_DESKTOP_IDLE_RELEASE_MS in the 0.0.213 orchestrator).
+const IDLE_RELEASE_MS = 15 * 60 * 1000;
 
 let lastStartedSessions = null;
 
@@ -65,13 +75,16 @@ function sendJson(res, status, payload) {
 /** Why an upstream chat refusal is worth one retry with a new session. */
 export function sessionGone(status, text) {
   const body = String(text || "").toLowerCase();
+  // Freebuff Desktop's FREEBUFF_GATE_CODES: session_limit_reached is a 409 that
+  // does NOT end the session (a second admission would just burn an attempt).
+  if (body.includes("session_limit_reached")) return false;
   if (status === 409) return true;
   if ((status === 404 || status === 410) && body.includes("session")) return true;
   return /session[_ -]?(expired|superseded|not[_ -]?found|ended|inactive)|no active session|instance[_ -]?(expired|unknown|not[_ -]?found)/.test(body);
 }
 
 function engineErrorStatus(status) {
-  if (status === 400 || status === 401 || status === 403 || status === 404 || status === 429) return status;
+  if (status === 400 || status === 401 || status === 403 || status === 404 || status === 409 || status === 429) return status;
   if (status === 410) return 404;
   return 502;
 }
@@ -121,7 +134,7 @@ export function startFreebuffTransport(port = DEFAULT_FREEBUFF_PORT, deps = {}) 
   const log = deps.log || ((line) => { try { process.stderr.write(`freebuff-transport ${line}\n`); } catch { /* detached stderr */ } });
   const now = deps.now || (() => Date.now());
   const sessions = new Map(); // catalog model key -> { modelKey, handle, instanceId, admittedAt, expiresAt }
-  const admitting = new Map(); // catalog model key -> Promise<{ session, catalog }>
+  const admitting = new Map(); // catalog model key -> Promise<{ session, catalog, row }>
   const renewing = new Map(); // catalog model key -> Promise<boolean>, one renewal at a time
   let lastCatalog = null;
   lastStartedSessions = sessions;
@@ -133,15 +146,32 @@ export function startFreebuffTransport(port = DEFAULT_FREEBUFF_PORT, deps = {}) 
   }
   const alive = (session) => Boolean(session) && Number(session.expiresAt) > now() + MIN_SESSION_MS;
 
-  function dropRemote(account, session) {
+  function dropRemote(account, session, catalog = null) {
     try {
-      Promise.resolve(fb.endSession(account, session.instanceId, fb.catalogCached?.() || lastCatalog))
+      return Promise.resolve(fb.endSession(account, session.instanceId, catalog || fb.catalogCached?.() || lastCatalog, session.admittedAt))
         .then((result) => {
           if (result && result.status && result.status !== 200) log(`DELETE session (${session.modelKey}) answered ${result.status}`);
         })
         .catch(() => { /* best effort */ });
     } catch {
       /* best effort */
+      return Promise.resolve();
+    }
+  }
+
+  /** Wait for a best-effort DELETE so a freed slot is really free, but never longer than waitMs. */
+  async function dropRemoteAndWait(account, session, catalog = null, waitMs = 4000) {
+    let timer = null;
+    try {
+      await Promise.race([
+        dropRemote(account, session, catalog),
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, waitMs);
+          if (typeof timer.unref === "function") timer.unref();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
     }
   }
 
@@ -159,37 +189,93 @@ export function startFreebuffTransport(port = DEFAULT_FREEBUFF_PORT, deps = {}) 
     }
   }
 
+  async function sweepIdle(account, catalog = null) {
+    const cutoff = now() - IDLE_RELEASE_MS;
+    const releasing = [];
+    for (const [key, session] of [...sessions]) {
+      if (session.busy > 0) continue;
+      if ((session.lastUsedAt ?? session.admittedAt) > cutoff) continue;
+      sessions.delete(key);
+      log(`released idle session for ${key}`);
+      releasing.push(session);
+    }
+    // Wait for the DELETEs so the slots are free before a new admission.
+    await Promise.all(releasing.map((session) => dropRemoteAndWait(account, session, catalog)));
+  }
+
+  /** The least-used idle session, or the one a premium_slot_taken refusal names, if it is ours. */
+  function evictionCandidate(body, keepKey = "") {
+    const named = typeof body?.currentInstanceId === "string" ? body.currentInstanceId : "";
+    let pick = null;
+    for (const [key, session] of sessions) {
+      if (key === keepKey || session.busy > 0) continue;
+      if (named && session.instanceId === named) return { key, session };
+      if (!pick || (session.lastUsedAt ?? session.admittedAt) < (pick.session.lastUsedAt ?? pick.session.admittedAt)) pick = { key, session };
+    }
+    return pick;
+  }
+
   async function admitFresh(account, catalog, row) {
     let cat = catalog;
+    let target = row;
     let instanceId = crypto.randomUUID();
-    let result = await fb.admitSession(account, { handle: row.handle, instanceId, catalog: cat });
-    let body = result?.json || {};
-    if (result?.httpStatus === 409 && body.error === "freebuff_catalog_stale") {
+    let staleRefreshed = false;
+    let evicted = false;
+    const refreshRow = async () => {
       cat = await fb.getCatalog({ account, force: true });
       lastCatalog = cat;
+      staleRefreshed = true;
+      const next = cat?.byKey?.get(row.key);
+      if (!next) throw Object.assign(new Error(`Freebuff no longer offers ${row.displayName || row.key}.`), { httpStatus: 400 });
+      if (next.access !== "open" || next.premium === true) {
+        const why = next.premium === true ? next.lockedLabel || "paid model" : next.lockedLabel || "locked";
+        throw Object.assign(new Error(`${next.displayName || row.key} is not part of Freebuff's free access (${why}). Choose an open Freebuff model.`), { httpStatus: 400 });
+      }
+      target = next;
       instanceId = crypto.randomUUID();
-      result = await fb.admitSession(account, { handle: row.handle, instanceId, catalog: cat });
-      body = result?.json || {};
-    }
-    if ((result?.httpStatus !== 200 && result?.httpStatus !== 201) || !body || body.status !== "active") {
+    };
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const result = await fb.admitSession(account, { handle: target.handle, instanceId, catalog: cat });
+      const body = result?.json || {};
+      if (body.error === "freebuff_catalog_stale" && !staleRefreshed) {
+        await refreshRow();
+        continue;
+      }
+      if ((result?.httpStatus === 200 || result?.httpStatus === 201) && body.status === "active") {
+        const admittedAt = Date.parse(body.admittedAt);
+        const expiresAt = Date.parse(body.expiresAt);
+        const session = {
+          modelKey: row.key,
+          handle: target.handle,
+          instanceId: typeof body.instanceId === "string" && body.instanceId ? body.instanceId : instanceId,
+          admittedAt: Number.isFinite(admittedAt) ? admittedAt : now(),
+          expiresAt: Number.isFinite(expiresAt) ? expiresAt : now() + 60 * 60 * 1000,
+          lastUsedAt: now(),
+          busy: 0,
+        };
+        sessions.set(row.key, session);
+        log(`admitted ${row.key} (${session.handle}) until ${new Date(session.expiresAt).toISOString()}`);
+        return { session, catalog: cat, row: target };
+      }
+      const capacity = body.status === "purchase_capacity" || body.status === "premium_slot_taken" || body.error === "purchase_capacity";
+      if (capacity && !evicted) {
+        const candidate = evictionCandidate(body, row.key);
+        if (candidate) {
+          sessions.delete(candidate.key);
+          log(`released idle ${candidate.key} session to make a Freebuff slot (${String(body.status || body.error || "capacity")})`);
+          await dropRemoteAndWait(account, candidate.session, cat);
+          evicted = true;
+          instanceId = crypto.randomUUID();
+          continue;
+        }
+      }
       const text = String(body.message || body.error || result?.text || "").replace(/\s+/g, " ").trim();
       const detail = redact(text, account).slice(0, 240) || `HTTP ${result?.httpStatus ?? 0}`;
       const error = new Error(`Freebuff admission failed (${result?.httpStatus ?? 0}): ${detail}`);
-      error.httpStatus = result?.httpStatus === 429 ? 429 : 502;
+      error.httpStatus = result?.httpStatus === 429 ? 429 : capacity ? 409 : 502;
       throw error;
     }
-    const admittedAt = Date.parse(body.admittedAt);
-    const expiresAt = Date.parse(body.expiresAt);
-    const session = {
-      modelKey: row.key,
-      handle: row.handle,
-      instanceId: typeof body.instanceId === "string" && body.instanceId ? body.instanceId : instanceId,
-      admittedAt: Number.isFinite(admittedAt) ? admittedAt : now(),
-      expiresAt: Number.isFinite(expiresAt) ? expiresAt : now() + 60 * 60 * 1000,
-    };
-    sessions.set(row.key, session);
-    log(`admitted ${row.key} (${session.handle}) until ${new Date(session.expiresAt).toISOString()}`);
-    return { session, catalog: cat };
+    throw Object.assign(new Error("Freebuff admission did not settle."), { httpStatus: 502 });
   }
 
   async function renew(account, catalog, session) {
@@ -217,10 +303,11 @@ export function startFreebuffTransport(port = DEFAULT_FREEBUFF_PORT, deps = {}) 
   }
 
   async function ensureSession(account, catalog, row) {
+    await sweepIdle(account, catalog);
     let session = sessions.get(row.key) || null;
     if (session && !alive(session)) {
       sessions.delete(row.key);
-      dropRemote(account, session);
+      dropRemote(account, session, catalog);
       session = null;
     }
     if (session) {
@@ -228,11 +315,14 @@ export function startFreebuffTransport(port = DEFAULT_FREEBUFF_PORT, deps = {}) 
         await renew(account, fb.catalogCached?.() || catalog, session);
         if (!alive(session)) {
           sessions.delete(row.key);
-          dropRemote(account, session);
+          dropRemote(account, session, catalog);
           session = null;
         }
       }
-      if (session) return { session, catalog: fb.catalogCached?.() || catalog };
+      if (session) {
+        session.lastUsedAt = now();
+        return { session, catalog: fb.catalogCached?.() || catalog, row };
+      }
     }
     const pending = admitting.get(row.key);
     if (pending) return pending;
@@ -367,7 +457,7 @@ export function startFreebuffTransport(port = DEFAULT_FREEBUFF_PORT, deps = {}) 
       sendJson(res, 502, { error: { message: redact(String(error?.message || error), account).slice(0, 240) } });
       return;
     }
-    const row = catalog?.byKey?.get(modelKey);
+    let row = catalog?.byKey?.get(modelKey);
     if (!row) {
       sendJson(res, 400, { error: { message: `Unknown Freebuff model "${modelKey}". Choose a Freebuff row from the model list.` } });
       return;
@@ -377,18 +467,23 @@ export function startFreebuffTransport(port = DEFAULT_FREEBUFF_PORT, deps = {}) 
       sendJson(res, 400, { error: { message: `${row.displayName || modelKey} is not part of Freebuff's free access (${why}). Choose an open Freebuff model.` } });
       return;
     }
-    const efforts = Array.isArray(row.efforts) ? row.efforts.filter((value) => typeof value === "string" && value) : [];
     const asked = typeof body.reasoning_effort === "string" ? body.reasoning_effort.trim().toLowerCase() : "";
-    if (asked && efforts.length > 0 && !efforts.includes(asked)) {
-      sendJson(res, 400, {
-        error: { message: `${row.displayName || modelKey} does not reason at "${asked}"; it offers ${efforts.join(", ")}.`, type: "invalid_request_error" },
-      });
+    const effortFor = (candidate) => {
+      const offers = Array.isArray(candidate.efforts) ? candidate.efforts.filter((value) => typeof value === "string" && value) : [];
+      if (asked && offers.length > 0 && !offers.includes(asked)) {
+        return { error: `${candidate.displayName || modelKey} does not reason at "${asked}"; it offers ${offers.join(", ")}.` };
+      }
+      let effort = "";
+      if (offers.length > 0) {
+        if (offers.includes(asked)) effort = asked;
+        else if (typeof candidate.defaultEffort === "string" && offers.includes(candidate.defaultEffort)) effort = candidate.defaultEffort;
+      }
+      return { effort };
+    };
+    const initialEffort = effortFor(row);
+    if (initialEffort.error) {
+      sendJson(res, 400, { error: { message: initialEffort.error, type: "invalid_request_error" } });
       return;
-    }
-    let effort = "";
-    if (efforts.length > 0) {
-      if (efforts.includes(asked)) effort = asked;
-      else if (typeof row.defaultEffort === "string" && efforts.includes(row.defaultEffort)) effort = row.defaultEffort;
     }
 
     const plan = buildToolPlan(body.tools);
@@ -408,57 +503,76 @@ export function startFreebuffTransport(port = DEFAULT_FREEBUFF_PORT, deps = {}) 
       }
       const session = turn.session;
       if (turn.catalog) catalog = turn.catalog;
-      const run = await fb.startAgentRun(account).catch((error) => ({ httpStatus: 0, runId: "", text: String(error?.message || error) }));
-      if (!run || !run.runId) {
-        failure = Object.assign(new Error(`Freebuff agent run did not start (${run?.httpStatus ?? 0}): ${redact(run?.text || "", account).slice(0, 160)}`), { httpStatus: 502 });
+      if (turn.row) row = turn.row;
+      if (row.access !== "open" || row.premium === true) {
+        const why = row.premium === true ? row.lockedLabel || "paid model" : row.lockedLabel || "locked";
+        failure = Object.assign(new Error(`${row.displayName || modelKey} is not part of Freebuff's free access (${why}). Choose an open Freebuff model.`), { httpStatus: 400 });
         break;
       }
-      const metadata = {
-        freebuff_multi_session: "1",
-        trace_session_id: crypto.randomUUID(),
-        freebuff_instance_id: session.instanceId,
-        compaction_version: "summary-v1",
-        compaction_root_model: row.handle,
-        compaction_root_version: "summary-v1",
-        compaction_root_run_id: run.runId,
-        run_id: run.runId,
-        client_id: Math.random().toString(36).slice(2, 15).padEnd(8, "0"),
-        cost_mode: "free",
-        llm_step_number: "1",
-        ...(effort ? { freebuff_reasoning_effort: effort } : {}),
-      };
-      const requestBody = JSON.stringify({
-        model: row.handle,
-        codebuff_metadata: metadata,
-        provider: { data_collection: "deny" },
-        messages,
-        ...(plan.upstream.length ? { tools: plan.upstream, tool_choice: "auto" } : {}),
-        stream: true,
-      });
-      let upstream;
+      const chosen = effortFor(row);
+      if (chosen.error) {
+        failure = Object.assign(new Error(chosen.error), { httpStatus: 400 });
+        break;
+      }
+      const effort = chosen.effort;
+      session.busy = (session.busy || 0) + 1;
+      session.lastUsedAt = now();
       try {
-        upstream = await fb.openChatStream(account, { body: requestBody, catalog });
-      } catch (error) {
-        finish(account, run.runId, "failed", String(error?.message || error));
-        failure = Object.assign(new Error(`Freebuff chat failed: ${redact(String(error?.message || error), account).slice(0, 200)}`), { httpStatus: 502 });
-        break;
-      }
-      if (upstream.status !== 200) {
-        const text = (await upstream.readAll().catch(() => Buffer.alloc(0))).toString("utf8");
-        if (attempt === 0 && sessionGone(upstream.status, text)) {
-          log(`session for ${row.key} was ended by Freebuff (${upstream.status}); admitting a new one`);
-          sessions.delete(row.key);
-          finish(account, run.runId, "cancelled", "session replaced");
-          dropRemote(account, session);
-          continue;
+        const run = await fb.startAgentRun(account).catch((error) => ({ httpStatus: 0, runId: "", text: String(error?.message || error) }));
+        if (!run || !run.runId) {
+          failure = Object.assign(new Error(`Freebuff agent run did not start (${run?.httpStatus ?? 0}): ${redact(run?.text || "", account).slice(0, 160)}`), { httpStatus: 502 });
+          break;
         }
-        finish(account, run.runId, "failed", redact(text, account).slice(0, 500));
-        const detail = redact(text, account).slice(0, 300).replace(/\s+/g, " ") || `HTTP ${upstream.status}`;
-        sendJson(res, engineErrorStatus(upstream.status), { error: { message: `Freebuff refused (${upstream.status}): ${detail}`, type: "upstream_error", code: upstream.status } });
+        const metadata = {
+          freebuff_multi_session: "1",
+          trace_session_id: crypto.randomUUID(),
+          freebuff_instance_id: session.instanceId,
+          compaction_version: "summary-v1",
+          compaction_root_model: row.handle,
+          compaction_root_version: "summary-v1",
+          compaction_root_run_id: run.runId,
+          run_id: run.runId,
+          client_id: Math.random().toString(36).slice(2, 15).padEnd(8, "0"),
+          cost_mode: "free",
+          llm_step_number: "1",
+          ...(effort ? { freebuff_reasoning_effort: effort } : {}),
+        };
+        const requestBody = JSON.stringify({
+          model: row.handle,
+          codebuff_metadata: metadata,
+          provider: { data_collection: "deny" },
+          messages,
+          ...(plan.upstream.length ? { tools: plan.upstream, tool_choice: "auto" } : {}),
+          stream: true,
+        });
+        let upstream;
+        try {
+          upstream = await fb.openChatStream(account, { body: requestBody, catalog });
+        } catch (error) {
+          finish(account, run.runId, "failed", String(error?.message || error));
+          failure = Object.assign(new Error(`Freebuff chat failed: ${redact(String(error?.message || error), account).slice(0, 200)}`), { httpStatus: 502 });
+          break;
+        }
+        if (upstream.status !== 200) {
+          const text = (await upstream.readAll().catch(() => Buffer.alloc(0))).toString("utf8");
+          if (attempt === 0 && sessionGone(upstream.status, text)) {
+            log(`session for ${row.key} was ended by Freebuff (${upstream.status}); admitting a new one`);
+            sessions.delete(row.key);
+            finish(account, run.runId, "cancelled", "session replaced");
+            dropRemote(account, session, catalog);
+            continue;
+          }
+          finish(account, run.runId, "failed", redact(text, account).slice(0, 500));
+          const detail = redact(text, account).slice(0, 300).replace(/\s+/g, " ") || `HTTP ${upstream.status}`;
+          sendJson(res, engineErrorStatus(upstream.status), { error: { message: `Freebuff refused (${upstream.status}): ${detail}`, type: "upstream_error", code: upstream.status } });
+          return;
+        }
+        await relayStream(res, { upstream, account, runId: run.runId, modelKey, plan, stream, gone });
         return;
+      } finally {
+        session.busy = Math.max(0, (session.busy || 1) - 1);
+        session.lastUsedAt = now();
       }
-      await relayStream(res, { upstream, account, runId: run.runId, modelKey, plan, stream, gone });
-      return;
     }
     const status = Number(failure?.httpStatus) || 502;
     sendJson(res, status, { error: { message: redact(String(failure?.message || failure || "Freebuff request failed"), account) } });

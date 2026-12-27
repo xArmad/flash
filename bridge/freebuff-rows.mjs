@@ -170,13 +170,22 @@ export function reconcileFreebuffRows(db, { rows, now = Date.now() } = {}) {
 }
 
 /** Read Freebuff's catalog and reconcile the engine rows. A failed read keeps the rows as they are. */
-export async function syncFreebuffRows({ dbPath = ENGINE_DB, log = () => {}, catalog = null, now = Date.now() } = {}) {
+export async function syncFreebuffRows({
+  dbPath = ENGINE_DB,
+  log = () => {},
+  catalog = null,
+  now = Date.now(),
+  // A panel refresh re-reads Freebuff's catalog even when a cached copy exists.
+  forceCatalog = false,
+  fetchCatalog = fb.getCatalog,
+  hasVault = fb.hasFreebuffVault,
+} = {}) {
   if (!existsSync(dbPath)) return { ok: false, reason: "engine store not created yet" };
   let cat = catalog;
-  if (!cat) {
-    if (!fb.hasFreebuffVault()) return { ok: false, skipped: "no Freebuff Desktop sign-in", rows: 0 };
+  if (!cat || forceCatalog) {
+    if (!hasVault()) return { ok: false, skipped: "no Freebuff Desktop sign-in", rows: 0 };
     try {
-      cat = await fb.getCatalog();
+      cat = await fetchCatalog({ force: forceCatalog });
     } catch (error) {
       const reason = fb.redactFreebuff(String(error?.message || error)).slice(0, 200);
       log(`freebuff rows: ${reason} (rows kept as they are)`);

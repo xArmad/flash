@@ -1568,7 +1568,7 @@ export async function handleControl(req, res) {
       }
       if (req.method === "POST" && path === "/control/freebuff/refresh") {
         const { syncFreebuffRows } = await import("./freebuff-rows.mjs");
-        const rows = await syncFreebuffRows({ log: (line) => process.stderr.write(`${line}\n`) }).catch((error) => ({ ok: false, reason: String(error?.message || error) }));
+        const rows = await syncFreebuffRows({ log: (line) => process.stderr.write(`${line}\n`), forceCatalog: true }).catch((error) => ({ ok: false, reason: String(error?.message || error) }));
         const telemetry = await fb.refreshTelemetry({ force: true }).catch((error) => ({ error: String(error?.message || error).slice(0, 200) }));
         send(res, 200, { rows, telemetry });
         return true;

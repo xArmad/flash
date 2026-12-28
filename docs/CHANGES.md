@@ -1,5 +1,34 @@
 # Changes
 
+## 2026-12-28 - 277 (fix, self-review of 276): account switch drops old sessions/runs; idle sessions release on the heartbeat timer
+
+**Why.** Reviewing 276 as the person using it (sign in with another account right after the last one was suspended)
+found that the transport kept the previous account's session instance in its per-model map and kept the chat's
+turn/run ids: the next request with the new account's token would reuse the old account's session, finish the old
+account's run, or heartbeat it. Desktop's account change clears sessions. The 15-minute idle release also only ran
+on the next request, not on a timer, so a held idle session sat without DELETE while the heartbeat kept ticking.
+
+**What changed.**
+- `freebuff-transport.mjs`: sessions record `accountId`; a session from another account is dropped without any
+  heartbeat or DELETE under the new token (`ensureSession`, `sweepIdle`, `heartbeatTick`). Turns record `accountId`;
+  another account's turn is discarded without finishing its run. `heartbeatTick` now also releases sessions idle
+  for 15 minutes (DELETE with admittedAt), like Desktop's idle sweep. `conversationKey` falls back to the system
+  prompt when a request has no user message.
+- `_proof_freebuff_transport.mjs`: F13 advances the clock past 15 minutes and asserts the heartbeat timer DELETEs
+  the idle session; F14 switches accounts mid-chat and asserts no old-session heartbeat/DELETE/finish under the new
+  token, a new admission, and a new run/trace/client id. Both fail on 276 and pass on this build.
+
+**Proof.** `_proof_freebuff_transport` 15/15 (F0-F14; F13/F14 red on 276), `_proof_provider_host` 4/4, undefined
+names 0/44, reload preflight exit 0, secret scan 0 hits. Not tried live on a Freebuff account.
+
+**Limits removed in 276 (by the owner's request).** The upstream system message no longer carries Freebuff's
+opening, date line or tool-name note. What the old code protected against: (1) a server gate that requires the
+official opening, (2) the model matching Cursor tool names in the engine prompt to the renamed upstream tools. The
+gate mirror (`detectForeignClient`) passes both old and new system text; the real server gate and real model
+tool-call behaviour without the note were not live-tested because the Freebuff accounts are suspended. The old
+F1/F2/F5 assertions on the opening were changed to assert its absence because the owner's words ("remove any
+system prompts ... freebuff tries to add on top of the connection") rule it out.
+
 ## 2026-12-28 - 276 (fix): Freebuff route keeps Desktop's run, prompt and session behaviour without Freebuff's own system prompts
 
 **Why.** Accounts kept getting suspended minutes after sign-in ("bulk or automated account creation"; 403

@@ -111,9 +111,14 @@ function textOfContent(content) {
 function conversationKey(messages) {
   const list = Array.isArray(messages) ? messages : [];
   const firstUser = list.find((m) => m && m.role === "user");
-  const seed = textOfContent(firstUser?.content).slice(0, 8000);
+  const system = list.find((m) => m && (m.role === "system" || m.role === "developer"));
+  const seed = firstUser
+    ? textOfContent(firstUser.content).slice(0, 8000)
+    : `system:${textOfContent(system?.content).slice(0, 8000)}`;
   return crypto.createHash("sha256").update(seed).digest("hex").slice(0, 32);
 }
+
+const sameAccount = (session, account) => !session?.accountId || !account?.userId || session.accountId === account.userId;
 
 function isFreshPrompt(messages) {
   const list = Array.isArray(messages) ? messages : [];
@@ -244,8 +249,20 @@ export function startFreebuffTransport(port = DEFAULT_FREEBUFF_PORT, deps = {}) 
     try { account = await fb.loadAccount(); } catch { return; }
     const cat = fb.catalogCached?.() || lastCatalog;
     for (const [key, session] of [...sessions]) {
+      if (!sameAccount(session, account)) {
+        // The vault now holds another account: its token must never touch this session.
+        if (sessions.get(key) === session) sessions.delete(key);
+        log(`dropped ${key} session from a previous account`);
+        continue;
+      }
       if (session.busy > 0) continue;
-      if (now() - (session.lastUsedAt ?? session.admittedAt) >= IDLE_RELEASE_MS) continue;
+      if (now() - (session.lastUsedAt ?? session.admittedAt) >= IDLE_RELEASE_MS) {
+        if (sessions.get(key) !== session) continue;
+        sessions.delete(key);
+        log(`released idle session for ${key}`);
+        void dropRemote(account, session, cat);
+        continue;
+      }
       try {
         const res = await fb.sessionHeartbeat(account, session.instanceId, cat);
         const state = res?.json?.status;
@@ -264,6 +281,11 @@ export function startFreebuffTransport(port = DEFAULT_FREEBUFF_PORT, deps = {}) 
     const cutoff = now() - IDLE_RELEASE_MS;
     const releasing = [];
     for (const [key, session] of [...sessions]) {
+      if (!sameAccount(session, account)) {
+        sessions.delete(key);
+        log(`dropped idle ${key} session from a previous account`);
+        continue;
+      }
       if (session.busy > 0) continue;
       if ((session.lastUsedAt ?? session.admittedAt) > cutoff) continue;
       sessions.delete(key);
@@ -317,6 +339,7 @@ export function startFreebuffTransport(port = DEFAULT_FREEBUFF_PORT, deps = {}) 
         const expiresAt = Date.parse(body.expiresAt);
         const session = {
           modelKey: row.key,
+          accountId: account.userId || "",
           handle: target.handle,
           instanceId: typeof body.instanceId === "string" && body.instanceId ? body.instanceId : instanceId,
           admittedAt: Number.isFinite(admittedAt) ? admittedAt : now(),
@@ -376,6 +399,11 @@ export function startFreebuffTransport(port = DEFAULT_FREEBUFF_PORT, deps = {}) 
   async function ensureSession(account, catalog, row) {
     await sweepIdle(account, catalog);
     let session = sessions.get(row.key) || null;
+    if (session && !sameAccount(session, account)) {
+      sessions.delete(row.key);
+      log(`dropped ${row.key} session from a previous account`);
+      session = null;
+    }
     if (session && !alive(session)) {
       sessions.delete(row.key);
       dropRemote(account, session, catalog);
@@ -564,12 +592,13 @@ export function startFreebuffTransport(port = DEFAULT_FREEBUFF_PORT, deps = {}) 
 
     const convKey = conversationKey(body.messages);
     let conv = turns.get(convKey) || null;
-    if (conv && now() - conv.lastUsedAt > TURN_TTL_MS) {
+    if (conv && (now() - conv.lastUsedAt > TURN_TTL_MS || (conv.accountId && account.userId && conv.accountId !== account.userId))) {
+      // Another account's run/trace/session ids must never be continued under this sign-in.
       turns.delete(convKey);
       conv = null;
     }
     if (!conv) {
-      conv = { traceSessionId: crypto.randomUUID(), runId: "", clientId: "", step: 0, steps: [], lastUsedAt: now() };
+      conv = { accountId: account.userId || "", traceSessionId: crypto.randomUUID(), runId: "", clientId: "", step: 0, steps: [], lastUsedAt: now() };
       turns.set(convKey, conv);
     }
     if (isFreshPrompt(body.messages)) {

@@ -929,13 +929,15 @@ await check("F12 an explicit refresh forces the catalog read", async () => {
 });
 
 await check("F13 one agent run per prompt across steps, heartbeat while held, new prompt starts a new run", async () => {
-  const clock = Date.parse("2026-12-27T03:00:00.000Z");
+  let clock = Date.parse("2026-12-27T03:00:00.000Z");
   const now = () => clock;
   const catalog = fakeCatalog();
   const runStarts = [];
   const runFinishes = [];
   const chatCalls = [];
   const beats = [];
+  const endCalls = [];
+  let heldInstance = "";
   let chatImpl = null;
   const fb = {
     refreshTelemetry: async () => null,
@@ -943,8 +945,8 @@ await check("F13 one agent run per prompt across steps, heartbeat while held, ne
     loadAccount: async () => ({ token: "tok-secret", userId: "user-1", email: "owner@example.com", installId: "inst-1", clientVersion: "9.9.9-proof" }),
     getCatalog: async () => catalog,
     catalogCached: () => catalog,
-    admitSession: async (account, args) => ({ httpStatus: 200, json: { status: "active", instanceId: args.instanceId, admittedAt: new Date(now()).toISOString(), expiresAt: new Date(now() + 3_600_000).toISOString() }, text: "" }),
-    endSession: async () => ({ status: 200, text: "{}" }),
+    admitSession: async (account, args) => { heldInstance = args.instanceId; return { httpStatus: 200, json: { status: "active", instanceId: args.instanceId, admittedAt: new Date(now()).toISOString(), expiresAt: new Date(now() + 3_600_000).toISOString() }, text: "" }; },
+    endSession: async (account, instanceId) => { endCalls.push(instanceId); return { status: 200, text: "{}" }; },
     sessionHeartbeat: async (account, instanceId, cat) => { beats.push({ instanceId, fetchId: cat?.fetchId }); return { status: 200, json: { status: "active" } }; },
     startAgentRun: async () => { const runId = `run-${runStarts.length + 1}`; runStarts.push(runId); return { httpStatus: 200, runId, text: "{}" }; },
     finishAgentRun: async (account, runId, opts) => { runFinishes.push({ runId, ...opts }); return { httpStatus: 200, text: "{}" }; },
@@ -989,7 +991,10 @@ await check("F13 one agent run per prompt across steps, heartbeat while held, ne
     assert.ok(runFinishes[0].steps.every((s) => s.id && s.startTime && s.status === "completed" && s.messageId === null));
     await new Promise((resolve) => setTimeout(resolve, 70));
     assert.ok(beats.length >= 1, "held session is heartbeated");
-    assert.equal(beats[0].instanceId !== "", true);
+    assert.equal(beats[0].instanceId, heldInstance);
+    clock += 16 * 60_000;
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.ok(endCalls.includes(heldInstance), "heartbeat tick releases a session idle for 15 minutes");
 
     chatImpl = async () => fakeUpstream(200, TEXT_SSE("new"));
     const fresh = await post(engineBody({ model: "m-a", messages: [{ role: "system", content: "Engine system." }, { role: "user", content: "Different question." }] }));
@@ -1001,6 +1006,73 @@ await check("F13 one agent run per prompt across steps, heartbeat while held, ne
     assert.notEqual(chatCalls[2].codebuff_metadata.trace_session_id, chatCalls[0].codebuff_metadata.trace_session_id);
     assert.equal(runFinishes.length, 2);
     assert.equal(runFinishes[1].runId, "run-2");
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+await check("F14 switching the signed-in account drops the old session and run ids instead of reusing them", async () => {
+  const clock = Date.parse("2026-12-27T03:00:00.000Z");
+  const now = () => clock;
+  const catalog = fakeCatalog();
+  let account = { token: "tok-one", userId: "user-1", email: "one@example.com", installId: "inst-1", clientVersion: "9.9.9-proof" };
+  const admitCalls = [];
+  const beats = [];
+  const ends = [];
+  const started = [];
+  const finishes = [];
+  const chats = [];
+  let chatImpl = null;
+  const fb = {
+    refreshTelemetry: async () => null,
+    hasFreebuffVault: () => true,
+    loadAccount: async () => account,
+    getCatalog: async () => catalog,
+    catalogCached: () => catalog,
+    admitSession: async (acct, args) => { admitCalls.push({ userId: acct.userId, instanceId: args.instanceId, handle: args.handle }); return { httpStatus: 200, json: { status: "active", instanceId: args.instanceId, admittedAt: new Date(now()).toISOString(), expiresAt: new Date(now() + 3_600_000).toISOString() }, text: "" }; },
+    endSession: async (acct, instanceId) => { ends.push({ userId: acct.userId, instanceId }); return { status: 200, text: "{}" }; },
+    sessionHeartbeat: async (acct, instanceId) => { beats.push({ userId: acct.userId, instanceId }); return { status: 200, json: { status: "active" } }; },
+    startAgentRun: async (acct) => { const runId = `run-${started.length + 1}`; started.push({ userId: acct.userId, runId }); return { httpStatus: 200, runId, text: "{}" }; },
+    finishAgentRun: async (acct, runId, opts) => { finishes.push({ userId: acct.userId, runId, status: opts.status }); return { httpStatus: 200, text: "{}" }; },
+    openChatStream: async (acct, { body }) => { const parsed = JSON.parse(body); chats.push({ userId: acct.userId, body: parsed }); return chatImpl(parsed); },
+  };
+  const server = transport.startFreebuffTransport(0, { fb, now, heartbeatMs: 20, log: () => {} });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const post = async (body) => {
+    const response = await fetch(`${base}/v1/chat/completions`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    return { status: response.status, text: await response.text() };
+  };
+  const messages = [{ role: "system", content: "Engine system." }, { role: "user", content: "Same opening." }];
+  try {
+    chatImpl = async () => fakeUpstream(200, TOOL_SSE);
+    const first = await post(engineBody({ model: "m-a", messages }));
+    assert.equal(first.status, 200);
+    assert.equal(admitCalls.length, 1);
+    const oldInstance = admitCalls[0].instanceId;
+    const meta1 = chats[0].body.codebuff_metadata;
+    await new Promise((resolve) => setTimeout(resolve, 70));
+    assert.ok(beats.some((b) => b.userId === "user-1" && b.instanceId === oldInstance));
+
+    account = { ...account, token: "tok-two", userId: "user-2", email: "two@example.com" };
+    const beatMark = beats.length;
+    await new Promise((resolve) => setTimeout(resolve, 70));
+    assert.equal(beats.slice(beatMark).some((b) => b.userId === "user-2" && b.instanceId === oldInstance), false, "new token never heartbeats the old account's session");
+    assert.equal(ends.some((e) => e.userId === "user-2" && e.instanceId === oldInstance), false, "new token never deletes the old account's session");
+
+    chatImpl = async () => fakeUpstream(200, TEXT_SSE("second"));
+    const second = await post(engineBody({ model: "m-a", messages }));
+    assert.equal(second.status, 200);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(admitCalls.length, 2, "the new account admits its own session");
+    assert.equal(admitCalls[1].userId, "user-2");
+    assert.notEqual(admitCalls[1].instanceId, oldInstance);
+    const meta2 = chats.at(-1).body.codebuff_metadata;
+    assert.equal(meta2.run_id, "run-2", "a new run id is started for the new account");
+    assert.notEqual(meta2.trace_session_id, meta1.trace_session_id);
+    assert.notEqual(meta2.client_id, meta1.client_id);
+    assert.equal(finishes.every((f) => f.userId === "user-2" && f.runId === "run-2"), true, "the old account's open run is not finished with the new token");
+    assert.equal(finishes.some((f) => f.runId === "run-1"), false);
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }

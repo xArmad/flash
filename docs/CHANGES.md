@@ -1,5 +1,47 @@
 # Changes
 
+## 2026-12-28 - 275 (verify): Freebuff through Flash checked end to end on the reloaded host
+
+**Why.** Owner: "re-look at the entire codebase to make sure your context is up to date and check all the work done, no
+guess-work and verify everything end to end". 274 ended before its reload result and a full Cursor turn on the reloaded
+build were checked, and its entry said `refreshTelemetry({ force })` forced the catalog read; only `getCatalog({ force })`
+(through the row sync) does, so that sentence is corrected above.
+
+**Verified.**
+- Host revision `4b5a668990c972d4` matches `liveRevision()` on disk; 8766/8771/8772/8773 listen and answer.
+- Real Cursor turns through 8773 on the reloaded build, read from `llm_calls` at 01:06Z: 222 completed (111,796,745 in,
+  223,271 out, 101,716,608 cached, 124,099 reasoning), 1 cancelled, 5 errors (4 pre-response `fetch failed` socket resets,
+  1 mid-stream `terminated`), from 20:52Z to 01:05Z. This review chat itself runs on row m-096e75164d (DeepSeek V4.1 Flash
+  Fast, effort max) through 8773 (7 calls from 01:01Z, real usage and cache reads in `llm_calls`).
+- Direct streaming turn on 8773 with Cursor's real agent prompt and 21 agent tools: HTTP 200, finish `stop`, `[DONE]`,
+  content `# Flash: guide for coding agents`, usage 9,868 in / 8 out; the same session (m-096e75164d, admitted 01:01:38Z,
+  expires 02:01:38Z) was reused unchanged.
+- Rows vs Freebuff's live catalog: 14 catalog rows, 10 open desired, 10 DB rows all visible, 4 locked/paid rows
+  (GPT-6 Luna, GPT-6.1 Terra, Claude Haiku 5.5, Muse Ember) absent; names, context windows, levels and defaults match with
+  0 mismatches (`DeepSeek V4.1 Flash Fast` 1,048,576 tokens, levels minimal/low/high/max; `DeepSeek V4.1 Flash Efficient`
+  stores no window because the catalog publishes none).
+- Panel `/control.freebuff` renders live: balance 135, today 15/150 spent, 0/5 free sessions, 7-day 968 messages /
+  315,903,560 tokens (314,857,485 in, 291,206,272 cache read, 1,046,075 out). POST `/control/freebuff/refresh` answered 200
+  in 564 ms, rows ok, telemetry error empty, and moved `catalog.at` 01:01:39Z to 01:09:47Z (forced catalog read).
+- Checks: `_proof_freebuff_transport` F0-F12 13/13, `_proof_provider_host` 4/4, `_proof_s247` 8/8, undefined names 0/44,
+  reload preflight exit 0, secret scan 0 hits over 9 files, offline suite 161/161.
+
+**Left.** The 4 pre-response socket resets and 1 mid-stream termination in those 228 calls are upstream network drops and are
+not retried by the transport (the earlier Bun build also had 2 socket-closed errors); a mid-stream drop cannot be retried
+without repeating output. Idle release and slot eviction are proven offline (F11) and DELETE with admitted-at answered 200
+in the live smoke; no live idle release or capacity eviction was run. A hard kill of the host still leaves its admitted
+sessions to expire by lease (max 1 h).
+
+**The whole path.** 1 order sent again: Closed, each row is hash-resolved and each HTTP turn stands alone, nothing replays a
+reply. 2 second cook: Left, two chats on one model share a session; busy guards keep it from sweep/eviction, and a
+session-ended 409 drops the shared session so the other's next step re-admits once; no message is lost or doubled.
+3 worker dies/compacts: Left, session ids live only in host memory; a killed host's sessions expire by lease. 4 tool handed
+off twice: Closed, a stream cut before finish returns an error and no tool calls; real tool-use steps ran through 8773
+(finish_reason `tool_use` in `llm_calls`) and this chat's tool calls are served by it. 5 wrong chat: Closed, the transport
+is request/response and keeps no website or chat state. 6 account switch: Closed, the Freebuff vault is read-only and the
+DeepSeek/OpenCode login files are untouched. 7 switch lag/second control: Closed, one Freebuff panel section fed by the
+existing `/control` snapshot and the existing panel refresh flow; no second control.
+
 ## 2026-12-27 - 274 (fix): Freebuff calls go straight from Node, idle sessions release, 409 limit refusals surface
 
 **Why.** The 8773 transport carried a real Cursor session (252 completed turns on DeepSeek V4.1 Flash Fast Max, 120.3M input tokens,
@@ -13,7 +55,8 @@ admission was not retried, and a 409 `session_limit_reached` was treated like an
 - `freebuff-accounts.mjs`: every upstream call runs in-process through Node's `fetch` with Freebuff Desktop's AI SDK User-Agent
   (the bundled Bun is asked only for its version, cached; a failed version read falls back to the plain SDK agent);
   `freebuff-upstream.mjs` is removed. `endSession` sends `x-freebuff-desktop-admitted-at`; `getCatalog({ force })` re-reads
-  past the 25 min cache and `refreshTelemetry({ force })` forces it too.
+  past the 25 min cache (the row sync and its panel refresh pass `force`; `refreshTelemetry({ force })` re-reads the account
+  telemetry and uses the catalog cache, which the row sync just refreshed or the 25 min TTL replaces).
 - `freebuff-transport.mjs`: releases sessions idle for 15 minutes (Freebuff Desktop's own idle release) and waits for the DELETE
   (bounded) before admitting, so the slot is really free; on a capacity refusal it evicts the least-used idle session (or the one
   the refusal names), waits for its DELETE and retries once; a `freebuff_catalog_stale` admission

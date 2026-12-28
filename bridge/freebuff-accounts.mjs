@@ -354,10 +354,19 @@ async function bunJson({ method = "GET", path: pathname, headers, body, timeoutM
 
 let catalogCache = null;
 
-/** GET /api/v1/freebuff/models, signed like Desktop's catalog fetch, cached 25 minutes. */
+/** GET /api/v1/freebuff/models, signed like Desktop's catalog fetch, cached 25 minutes per account. */
 export async function getCatalog({ account = null, force = false } = {}) {
-  if (!force && catalogCache && Date.now() - catalogCache.fetchedAt < CATALOG_TTL_MS) return catalogCache;
-  const acct = account || (await loadAccount());
+  let acct = account;
+  if (!acct) {
+    try {
+      acct = await loadAccount();
+    } catch (error) {
+      if (catalogCache && !force) return catalogCache;
+      throw error;
+    }
+  }
+  const accountKey = `${acct.userId || ""}:${acct.installId || ""}`;
+  if (!force && catalogCache && catalogCache.accountKey === accountKey && Date.now() - catalogCache.fetchedAt < CATALOG_TTL_MS) return catalogCache;
   const res = await bunJson({
     method: "GET",
     path: "/api/v1/freebuff/models",
@@ -370,11 +379,12 @@ export async function getCatalog({ account = null, force = false } = {}) {
     timeoutMs: 20_000,
   });
   if (res.status !== 200 || !res.json || !Array.isArray(res.json.rows) || typeof res.json.fetchId !== "string" || !res.json.fetchId) {
-    if (catalogCache && !force) return catalogCache;
+    if (catalogCache && catalogCache.accountKey === accountKey && !force) return catalogCache;
     throw new Error(`Freebuff model catalog failed (${res.status}): ${redactFreebuff(res.text, acct).slice(0, 180)}`);
   }
   const rows = res.json.rows.filter((row) => row && typeof row.key === "string" && row.key);
   catalogCache = {
+    accountKey,
     fetchId: res.json.fetchId,
     rows,
     byKey: new Map(rows.map((row) => [row.key, row])),

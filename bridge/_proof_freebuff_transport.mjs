@@ -624,12 +624,20 @@ await check("F8 upstream calls run directly from Node against a loopback server,
       res.end(JSON.stringify(payload));
     };
     if (req.method === "GET" && req.url === "/api/v1/freebuff/models") {
-      sendJson(200, {
-        fetchId: "fetch-local-1",
-        version: "proof-local",
-        refreshAt: Date.now() + 600_000,
-        rows: [{ key: "m-local", handle: "fbc/local-v1", displayName: "Local One", access: "open", premium: false, contextWindow: 123456, efforts: ["low", "high"], defaultEffort: "low", sortOrder: 1 }],
-      });
+      const other = String(req.headers.authorization || "").includes("tok-other");
+      sendJson(200, other
+        ? {
+          fetchId: "fetch-local-2",
+          version: "proof-local-other",
+          refreshAt: Date.now() + 600_000,
+          rows: [{ key: "m-other", handle: "fbc/other-v1", displayName: "Other One", access: "open", premium: false, contextWindow: 65536, efforts: ["high"], defaultEffort: "high", sortOrder: 1 }],
+        }
+        : {
+          fetchId: "fetch-local-1",
+          version: "proof-local",
+          refreshAt: Date.now() + 600_000,
+          rows: [{ key: "m-local", handle: "fbc/local-v1", displayName: "Local One", access: "open", premium: false, contextWindow: 123456, efforts: ["low", "high"], defaultEffort: "low", sortOrder: 1 }],
+        });
     } else if (req.method === "POST" && req.url === "/api/v1/freebuff/session/admission") {
       sendJson(200, {
         status: "active",
@@ -679,6 +687,15 @@ await check("F8 upstream calls run directly from Node against a loopback server,
     assert.equal(requests.filter((r) => r.url === "/api/v1/freebuff/models").length, 1);
     await fresh.getCatalog({ account, force: true });
     assert.equal(requests.filter((r) => r.url === "/api/v1/freebuff/models").length, 2, "force re-reads the catalog");
+    const accountOther = { ...account, token: "tok-other", userId: "u-other" };
+    const catOther = await fresh.getCatalog({ account: accountOther });
+    assert.equal(catOther.fetchId, "fetch-local-2", "another account never reuses the previous account's catalog cache");
+    assert.equal(catOther.rows[0].key, "m-other");
+    assert.equal(requests.filter((r) => r.url === "/api/v1/freebuff/models").length, 3);
+    assert.equal(await fresh.getCatalog({ account: accountOther }), catOther, "the same account reuses its catalog cache");
+    const catBack = await fresh.getCatalog({ account });
+    assert.equal(catBack.fetchId, "fetch-local-1");
+    assert.equal(requests.filter((r) => r.url === "/api/v1/freebuff/models").length, 4, "switching back fetches again");
     const admit = await fresh.admitSession(account, { handle: "fbc/local-v1", instanceId: "inst-abc", catalog: cat });
     assert.equal(admit.httpStatus, 200);
     const admitReq = requests.find((r) => r.url === "/api/v1/freebuff/session/admission");

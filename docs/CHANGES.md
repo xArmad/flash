@@ -1,5 +1,44 @@
 # Changes
 
+## 2026-12-28 - 278 (fix + RE): Freebuff Desktop's real chat path captured; catalog cache is per account
+
+**Why.** Owner: "stop getting me detected and figure out what the issue is, STOP guessing. Actually use freebuff and
+run a chat in there and log and track EVERYTHING." A real Freebuff Desktop 0.0.213 chat was run on the signed-in
+account (`estheticisom@gmail.com`, tier `limited`) with the orchestrator launched under a TEMP-only Bun `--preload`
+hook that logs every outgoing `fetch` and every incoming `/api/` request (headers redacted, bodies kept in
+`%TEMP%\fb_desktop_wire.jsonl`; nothing in the repo).
+
+**What the real chat showed.**
+- The Desktop hosted page does not call `api/v1/chat/completions`, `freebuff/session/admission` or `agent-runs` for
+  its own Freebuff threads: the Bun orchestrator made zero such requests during the run. It submitted
+  `POST https://freebuff.com/api/workspace/cloud/sends` (base64 body + `x-freebuff-body-encoding: base64`,
+  `run`/`admission` envelope, model handle) -> run `2c70aff9-67df-440d-b0cb-e14c584b9a7f` executed server-side
+  (answer `ok`, usage 12,881 in / 3 out / 2,176 cached, cost $0); the local machine only executed device tools via
+  `POST /api/v1/cloud/device-execution/<sessionId>/authorize|results|active-runs|presence` and hosted-workspace IPC
+  routes. The direct chat-completions route Flash uses is the Codebuff SDK/model-gateway path, not the Desktop chat
+  path.
+- The account was not suspended during the capture: `GET /control/freebuff` at 08:50:56Z showed no error, same account
+  (`estheticisom`), tier limited, balance 20. At 08:54:28Z the Desktop vault was cleared (no auth entry, grants empty,
+  no new sign-in) and at 09:01Z telemetry reported "no saved sign-in token"; the hook logged no refusal around that
+  change, so the cause of the sign-out is not established here. The other Cursor chat's Freebuff failures were
+  upstream model availability refusals:
+  `m-096e75164d` (DeepSeek V4.1 Flash Fast) is `access: "locked"` on this limited account (transport 400 "Paid
+  plan"), and `m-8d40fa364e` (DeepSeek V5 Preview) returned admission `409 model_unavailable / withdrawn / not
+  offered on your account`, which the transport surfaced as 502; Cursor then fell back to Auto.
+- Root cause of the stale row that made the other chat hit `m-8d40fa364e`: `getCatalog` cached a 52-row catalog
+  across account switches for 25 minutes; after signing in as `estheticisom` the host reused the previous
+  account's catalog (08:18 sync: `+14 updated 12 ...`), so rows for models not offered to the limited account stayed
+  in the engine's picker.
+
+**What changed.** `freebuff-accounts.mjs` keys `catalogCache` by `userId:installId`; a different account forces a
+fresh `GET /api/v1/freebuff/models` even inside the 25 min TTL, and a failed read never returns another account's
+cached catalog. `_proof_freebuff_transport` F8 covers the switch (red on 277's accounts file, green here).
+
+**Proof.** `_proof_freebuff_transport` 15/15, `_proof_provider_host` 4/4, undefined names 0/44, secret scan, reload
+preflight; live capture in TEMP: real cloud run completed, device tool calls authorized, account active. Left: the
+Desktop's server-side model call cannot be captured from this machine; Flash's direct gateway transport still has
+no Desktop-side counterpart, which is the structural difference to weigh before relying on it again.
+
 ## 2026-12-28 - 277 (fix, self-review of 276): account switch drops old sessions/runs; idle sessions release on the heartbeat timer
 
 **Why.** Reviewing 276 as the person using it (sign in with another account right after the last one was suspended)

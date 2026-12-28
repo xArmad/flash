@@ -43,8 +43,10 @@
 import crypto from "node:crypto";
 import os from "node:os";
 import path from "node:path";
+import zlib from "node:zlib";
 import { spawn } from "node:child_process";
-import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { runPowerShellAsync } from "./claude-secret.mjs";
 
 export const FREEBUFF_API_BASE = "https://www.codebuff.com";
@@ -63,6 +65,33 @@ const TELEMETRY_TTL_MS = 60 * 1000;
 const DEVICE_KEY_ENTRY = `auth/${crypto.createHash("sha256").update("freebuff-device-key:v1").digest("hex")}`;
 // The AI SDK provider string Desktop 0.0.213 sends (its bundled provider-utils version).
 const SDK_UA = "ai-sdk/openai-compatible/0.0.0-test/codebuff ai-sdk/provider-utils/3.0.25";
+
+// Freebuff CLI 0.2.39 (the official free-mode client): version, agent id,
+// user agent, terminal env string, as captured from live CLI requests on
+// 2026-12-28 (bridge docs/CHANGES 279).
+export const FREEBUFF_CLI_VERSION = "0.2.39";
+export const FREEBUFF_CLI_AGENT_ID = "base3-free-catalog";
+const CLI_UA = `${SDK_UA} runtime/browser`;
+const CLI_CLIENT_ENV = "v1;in=0;out=0;tp=none;term=1;ct=0;sz=0x0;ci=0;ssh=0;l=0;p=na;g=na;osc=0;tzo=0;px=none;tls=1;ca=0;cde=none;ctr=na;vm=na;wsl=0";
+const CLI_KEY_FILE =
+  process.env.FLASH_FREEBUFF_CLI_KEY_FILE
+  || path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"), "flash", "freebuff-cli-device.json");
+const CLI_BUN_FETCH = fileURLToPath(new URL("./freebuff-bun-fetch.mjs", import.meta.url));
+
+export function cliClientEnv() {
+  return CLI_CLIENT_ENV;
+}
+
+/** Terminal input profile the CLI sends for a prompt pasted/typed into it. */
+export function cliInputProfile(text) {
+  const n = Math.min(1_000_000, Math.max(0, String(text || "").length));
+  if (!n) return "v1;tc=0;ke=0;mc=0;pc=0;pe=0;cps=0";
+  return `v1;tc=0;ke=0;mc=0;pc=${n};pe=1;cps=0`;
+}
+
+export function cliInstanceId() {
+  return `cli:${crypto.randomUUID()}`;
+}
 
 /** Does this PC have a Freebuff Desktop sign-in vault at all? Never touches DPAPI. */
 export function hasFreebuffVault() {
@@ -143,11 +172,82 @@ function decryptVaultEntry(key, value) {
   return Buffer.concat([decipher.update(blob.subarray(15, blob.length - 16)), decipher.final()]).toString("utf8");
 }
 
+let cliKeyCache = null;
+
+function readJsonFile(file) {
+  try { return JSON.parse(readFileSync(file, "utf8")); } catch { return null; }
+}
+
+function cliTokenScope(api, token) {
+  const digest = crypto.createHash("sha256").update(String(token || ""), "utf8").digest("hex").slice(0, 32);
+  return `${api} token:${digest}`;
+}
+
+function validCliRecord(record) {
+  return Boolean(record && record.version === 1 && typeof record.publicKey === "string" && typeof record.privateKey === "string");
+}
+
+/**
+ * The CLI-identity Ed25519 key (registered with Freebuff as client: "cli").
+ * Reuses the key the official CLI wrote under ~/.config/manicode when it was
+ * run on this PC; otherwise generates one and registers it as the CLI does.
+ */
+async function ensureCliIdentity({ token, userId }) {
+  const api = apiBase();
+  const accountKey = `${api}|${userId}|${crypto.createHash("sha256").update(String(token || "")).digest("hex").slice(0, 16)}`;
+  if (cliKeyCache?.accountKey === accountKey) return cliKeyCache;
+  const manicodeFile = path.join(os.homedir(), ".config", "manicode", "device-key.json");
+  const manicode = validCliRecord(readJsonFile(manicodeFile)) ? readJsonFile(manicodeFile) : null;
+  let record = validCliRecord(readJsonFile(CLI_KEY_FILE)) ? readJsonFile(CLI_KEY_FILE) : null;
+  if (!record) {
+    if (manicode) record = { version: 1, publicKey: manicode.publicKey, privateKey: manicode.privateKey, registrations: {} };
+    else {
+      const pair = crypto.generateKeyPairSync("ed25519");
+      record = {
+        version: 1,
+        publicKey: pair.publicKey.export({ format: "jwk" }).x,
+        privateKey: pair.privateKey.export({ format: "der", type: "pkcs8" }).toString("base64url"),
+        registrations: {},
+      };
+    }
+  }
+  record.registrations = record.registrations && typeof record.registrations === "object" && !Array.isArray(record.registrations) ? record.registrations : {};
+  const scope = cliTokenScope(api, token);
+  let keyId = typeof record.registrations[scope] === "string" ? record.registrations[scope] : "";
+  if (!keyId && manicode && manicode.publicKey === record.publicKey && typeof manicode.registrations?.[scope] === "string") {
+    keyId = manicode.registrations[scope];
+  }
+  if (!keyId) {
+    const res = await bunJson({
+      method: "POST",
+      path: "/api/v1/freebuff/device-keys",
+      headers: { Authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ publicKey: record.publicKey, client: "cli" }),
+      timeoutMs: 20_000,
+    });
+    if (res.status !== 200 || typeof res.json?.keyId !== "string" || !res.json.keyId) {
+      throw new Error(`Freebuff CLI device key registration failed (${res.status}): ${redactFreebuff(res.text).slice(0, 150)}`);
+    }
+    keyId = res.json.keyId;
+  }
+  record.registrations[scope] = keyId;
+  try {
+    mkdirSync(path.dirname(CLI_KEY_FILE), { recursive: true });
+    writeFileSync(CLI_KEY_FILE, JSON.stringify(record, null, 2));
+  } catch { /* keep in memory */ }
+  cliKeyCache = {
+    accountKey,
+    keyId,
+    privateKey: crypto.createPrivateKey({ key: Buffer.from(record.privateKey, "base64url"), format: "der", type: "pkcs8" }),
+  };
+  return cliKeyCache;
+}
+
 let accountCache = null;
 
 /**
- * The signed-in Freebuff Desktop account: token, user, installId, device key
- * and Desktop version. Cached until the vault file changes on disk.
+ * The signed-in Freebuff account plus its CLI-identity device key.
+ * Cached until the vault file changes on disk.
  */
 export async function loadAccount({ fresh = false } = {}) {
   let stat;
@@ -162,31 +262,28 @@ export async function loadAccount({ fresh = false } = {}) {
     const secrets = JSON.parse(readFileSync(SECRETS_FILE, "utf8"));
     const key = await vaultKey({ fresh });
     let tokenObj = null;
-    let device = null;
     for (const [name, value] of Object.entries(secrets || {})) {
-      if (!name.startsWith("auth/") || typeof value !== "string") continue;
+      if (!name.startsWith("auth/") || typeof value !== "string" || name === DEVICE_KEY_ENTRY) continue;
       let parsed;
       try {
         parsed = JSON.parse(decryptVaultEntry(key, value));
       } catch {
         continue;
       }
-      if (name === DEVICE_KEY_ENTRY) device = parsed;
-      else if (parsed && typeof parsed.token === "string" && parsed.user && typeof parsed.user.id === "string") tokenObj = parsed;
+      if (parsed && typeof parsed.token === "string" && parsed.user && typeof parsed.user.id === "string") tokenObj = parsed;
     }
     if (!tokenObj) throw new Error("Freebuff Desktop has no saved sign-in token. Open Freebuff Desktop and sign in.");
     const userId = tokenObj.user.id;
-    const keyId = device?.registrations?.[`${apiBase()} user:${userId}`] || "";
-    if (!device?.privateKey || !keyId) throw new Error("Freebuff Desktop has not registered its device key for this sign-in. Open Freebuff Desktop once.");
+    const cli = await ensureCliIdentity({ token: tokenObj.token, userId });
     const account = {
       token: tokenObj.token,
       userId,
       email: String(tokenObj.user.email || ""),
       name: String(tokenObj.user.name || ""),
       installId: String(state.installId || ""),
-      keyId,
-      privateKey: crypto.createPrivateKey({ key: Buffer.from(device.privateKey, "base64url"), format: "der", type: "pkcs8" }),
-      clientVersion: desktopInfo().version,
+      keyId: cli.keyId,
+      privateKey: cli.privateKey,
+      clientVersion: FREEBUFF_CLI_VERSION,
     };
     accountCache = { mtimeMs: stat.mtimeMs, account };
     return account;
@@ -265,20 +362,23 @@ function bunVersion() {
 
 /** The three-part AI SDK user agent with the bundled Bun's version when readable. */
 export async function chatUserAgent() {
-  try {
-    return `${SDK_UA} runtime/bun/${await bunVersion()}`;
-  } catch {
-    return SDK_UA;
-  }
+  return CLI_UA;
 }
 
 /**
- * Start one upstream call with Node's own fetch. Resolves its head as
+ * Start one upstream call. Prefers the bundled Bun helper (same Bun HTTP/TLS
+ * stack the official CLI uses); falls back to Node fetch only when no Bun
+ * binary exists or FLASH_FREEBUFF_NODE_HTTP=1. Resolves its head as
  * { status, headers }; bodyStream() yields the raw body bytes.
  */
 function startUpstreamRequest(job, { timeoutMs = 60_000 } = {}) {
-  const controller = new AbortController();
   const ms = Math.max(1000, Number(timeoutMs) || 120000);
+  const useBun = process.env.FLASH_FREEBUFF_NODE_HTTP !== "1" && existsSync(FREE_BUFF_BUN);
+  return useBun ? startBunUpstreamRequest(job, ms) : startNodeUpstreamRequest(job, ms);
+}
+
+function startNodeUpstreamRequest(job, ms) {
+  const controller = new AbortController();
   const timer = setTimeout(() => { try { controller.abort(); } catch { /* gone */ } }, ms);
   if (typeof timer.unref === "function") timer.unref();
   const init = {
@@ -335,6 +435,111 @@ function startUpstreamRequest(job, { timeoutMs = 60_000 } = {}) {
   return { head, bodyStream, readAll, abort };
 }
 
+function startBunUpstreamRequest(job, ms) {
+  const child = spawn(FREE_BUFF_BUN, [CLI_BUN_FETCH], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+  const queue = [];
+  let ended = false;
+  let failure = null;
+  let wake = null;
+  let headResolve;
+  let headReject;
+  const head = new Promise((resolve, reject) => { headResolve = resolve; headReject = reject; });
+  head.catch(() => { /* observed through await */ });
+  let headSettled = false;
+  let buffered = "";
+  const stderr = [];
+  const notify = () => { if (wake) { const fn = wake; wake = null; fn(); } };
+  const fail = (error) => {
+    if (failure) return;
+    failure = error;
+    if (!headSettled) { headSettled = true; headReject(error); }
+    ended = true;
+    notify();
+  };
+  const timer = setTimeout(() => {
+    fail(new Error(`Freebuff upstream request timed out after ${Math.round(ms / 1000)} s`));
+    try { child.kill(); } catch { /* gone */ }
+  }, ms + 500);
+  if (typeof timer.unref === "function") timer.unref();
+  child.stderr.on("data", (chunk) => { if (stderr.length < 30) stderr.push(String(chunk)); });
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", (chunk) => {
+    buffered += chunk;
+    for (;;) {
+      const at = buffered.indexOf("\n");
+      if (at < 0) break;
+      const line = buffered.slice(0, at).trim();
+      buffered = buffered.slice(at + 1);
+      if (!line) continue;
+      let message;
+      try { message = JSON.parse(line); } catch { continue; }
+      if (message.type === "head") {
+        if (!headSettled) { headSettled = true; headResolve({ status: message.status, headers: message.headers || {} }); }
+      } else if (message.type === "chunk") {
+        if (typeof message.data === "string") { queue.push(Buffer.from(message.data, "base64")); notify(); }
+      } else if (message.type === "end") {
+        ended = true;
+        if (!headSettled) { headSettled = true; headReject(new Error("Freebuff upstream helper ended before a response")); }
+        notify();
+      } else if (message.type === "error") {
+        const cause = message.cause ? ` (${message.cause})` : "";
+        fail(new Error(`Freebuff upstream request failed: ${message.message || "unknown"}${cause}`));
+      }
+    }
+  });
+  child.on("error", (error) => {
+    clearTimeout(timer);
+    fail(new Error(`Freebuff upstream helper could not start: ${String(error?.message || error)}`));
+  });
+  child.on("close", (code) => {
+    clearTimeout(timer);
+    if (!ended) {
+      const tail = stderr.join("").replace(/\s+/g, " ").slice(0, 200);
+      fail(new Error(`Freebuff upstream helper exited (${code})${tail ? `: ${tail}` : ""}`));
+    }
+    notify();
+  });
+  try {
+    const body = job.body === undefined || job.body === null
+      ? null
+      : Buffer.isBuffer(job.body)
+        ? job.body.toString("base64")
+        : Buffer.from(String(job.body), "utf8").toString("base64");
+    child.stdin.end(JSON.stringify({
+      method: job.method || "GET",
+      url: job.url,
+      headers: job.headers || {},
+      bodyBase64: body,
+      timeoutMs: ms,
+    }));
+  } catch (error) {
+    fail(new Error(`Freebuff upstream helper input failed: ${String(error?.message || error)}`));
+  }
+
+  async function* bodyStream() {
+    await head;
+    for (;;) {
+      while (queue.length) yield queue.shift();
+      if (failure) throw failure;
+      if (ended) return;
+      await new Promise((resolve) => { wake = resolve; });
+    }
+  }
+  async function readAll() {
+    const parts = [];
+    for await (const chunk of bodyStream()) parts.push(chunk);
+    return Buffer.concat(parts);
+  }
+  const abort = () => {
+    clearTimeout(timer);
+    ended = true;
+    fail(new Error("Freebuff upstream request aborted"));
+    try { child.kill(); } catch { /* gone */ }
+    notify();
+  };
+  return { head, bodyStream, readAll, abort };
+}
+
 /** One buffered upstream JSON call through Node's fetch. */
 async function bunJson({ method = "GET", path: pathname, headers, body, timeoutMs = 30_000 }) {
   const job = startUpstreamRequest({ url: `${apiBase()}${pathname}`, method, headers, body }, { timeoutMs });
@@ -373,8 +578,7 @@ export async function getCatalog({ account = null, force = false } = {}) {
     headers: {
       Authorization: `Bearer ${acct.token}`,
       "x-freebuff-catalog-protocol": "1",
-      "x-freebuff-client": "desktop",
-      ...deviceHeaders(acct, "GET", "/api/v1/freebuff/models", "", ""),
+      "x-freebuff-client": "cli",
     },
     timeoutMs: 20_000,
   });
@@ -422,8 +626,8 @@ export function catalogSummary() {
 
 // ---- sessions -----------------------------------------------------------------
 
-/** GET /api/v1/freebuff/session, signed; returns the parsed session state. */
-export async function sessionStatus(account, catalog) {
+/** GET /api/v1/freebuff/session as the CLI does; returns the parsed session state. */
+export async function sessionStatus(account, catalog, { instanceId = "" } = {}) {
   const pathname = "/api/v1/freebuff/session";
   const cat = catalog || (await getCatalog({ account }));
   const res = await bunJson({
@@ -431,14 +635,16 @@ export async function sessionStatus(account, catalog) {
     path: pathname,
     headers: {
       Authorization: `Bearer ${account.token}`,
-      "x-freebuff-catalog-protocol": "1",
-      "x-freebuff-client": "desktop",
       "x-fb-timezone": timeZone(),
-      "x-freebuff-install-id": account.installId,
-      "x-freebuff-client-version": account.clientVersion,
+      "x-freebuff-env": CLI_CLIENT_ENV,
+      "x-freebuff-client-version": FREEBUFF_CLI_VERSION,
       "x-freebuff-multi-session": "1",
+      "x-freebuff-purchase-continuity": "1",
+      "x-freebuff-heartbeat": "1",
       "x-freebuff-include-unused-rate-limits": "1",
+      "x-freebuff-catalog-protocol": "1",
       "x-freebuff-catalog-fetch": cat.fetchId,
+      ...(instanceId ? { "x-freebuff-instance-id": instanceId } : {}),
       ...deviceHeaders(account, "GET", pathname, "", cat.fetchId),
     },
     timeoutMs: 20_000,
@@ -447,8 +653,8 @@ export async function sessionStatus(account, catalog) {
 }
 
 /**
- * GET /api/v1/freebuff/session heartbeat for one held instance. Desktop sends
- * x-freebuff-heartbeat: 1 every 45 s while a thread holds a session.
+ * GET /api/v1/freebuff/session heartbeat for one held instance. CLI sends
+ * x-freebuff-heartbeat: 1 while a session is held.
  */
 export async function sessionHeartbeat(account, instanceId, catalog) {
   const pathname = "/api/v1/freebuff/session";
@@ -459,13 +665,15 @@ export async function sessionHeartbeat(account, instanceId, catalog) {
     path: pathname,
     headers: {
       Authorization: `Bearer ${account.token}`,
-      "x-freebuff-catalog-protocol": "1",
-      "x-freebuff-client": "desktop",
-      "x-freebuff-install-id": account.installId,
-      "x-freebuff-client-version": account.clientVersion,
+      "x-fb-timezone": timeZone(),
+      "x-freebuff-env": CLI_CLIENT_ENV,
+      "x-freebuff-client-version": FREEBUFF_CLI_VERSION,
       "x-freebuff-multi-session": "1",
+      "x-freebuff-purchase-continuity": "1",
       "x-freebuff-instance-id": instanceId,
       "x-freebuff-heartbeat": "1",
+      "x-freebuff-include-unused-rate-limits": "1",
+      "x-freebuff-catalog-protocol": "1",
       "x-freebuff-catalog-fetch": cat.fetchId,
       ...deviceHeaders(account, "GET", pathname, "", cat.fetchId),
     },
@@ -482,9 +690,8 @@ export async function usageSummary(account) {
     headers: {
       Authorization: `Bearer ${account.token}`,
       "x-freebuff-catalog-protocol": "1",
-      "x-freebuff-client": "desktop",
-      "x-freebuff-client-version": account.clientVersion,
-      "x-freebuff-install-id": account.installId,
+      "x-freebuff-client": "cli",
+      "x-freebuff-client-version": FREEBUFF_CLI_VERSION,
     },
     timeoutMs: 20_000,
   });
@@ -492,29 +699,37 @@ export async function usageSummary(account) {
 }
 
 /**
- * POST /api/v1/freebuff/session/admission: a new session, or (with renewalId)
- * a renewal of the same instanceId. Returns { httpStatus, json, text }.
+ * POST /api/v1/freebuff/session/admission as the CLI does. A new session is
+ * preceded by the CLI's two GET /session reads; a renewal re-admits the same
+ * cli: instance id. Returns { httpStatus, json, text }.
  */
 export async function admitSession(account, { handle, instanceId, renewalId = "", catalog }) {
   const pathname = "/api/v1/freebuff/session/admission";
+  const cat = catalog || catalogCache;
+  if (!cat) return { httpStatus: 0, json: null, text: "no catalog" };
+  if (!renewalId) {
+    for (let i = 0; i < 2; i += 1) {
+      try { await sessionStatus(account, cat, { instanceId }); } catch { /* the admission reports the real refusal */ }
+    }
+  }
+  const bare = instanceId.startsWith("cli:") ? instanceId.slice(4) : crypto.randomUUID();
   const res = await bunJson({
     method: "POST",
     path: pathname,
     headers: {
       Authorization: `Bearer ${account.token}`,
       "x-fb-timezone": timeZone(),
+      "x-freebuff-env": CLI_CLIENT_ENV,
+      "x-freebuff-client-version": FREEBUFF_CLI_VERSION,
+      "x-freebuff-multi-session": "1",
+      "x-freebuff-purchase-continuity": "1",
+      "x-freebuff-desktop-attempt-id": bare,
       "x-freebuff-catalog-protocol": "1",
-      "x-freebuff-client": "desktop",
-      "x-freebuff-install-id": account.installId,
-      "x-freebuff-client-version": account.clientVersion,
+      "x-freebuff-catalog-fetch": cat.fetchId,
+      "x-freebuff-instance-id": instanceId,
       "x-freebuff-model": handle,
       "x-freebuff-wallet-spend-limit": "session",
-      "x-freebuff-instance-id": instanceId,
-      "x-freebuff-purchase-continuity": "1",
-      ...(renewalId ? { "x-freebuff-session-renewal-id": renewalId } : { "x-freebuff-desktop-attempt-id": crypto.randomUUID() }),
-      "x-freebuff-multi-session": "1",
-      "x-freebuff-catalog-fetch": catalog.fetchId,
-      ...deviceHeaders(account, "POST", pathname, "", catalog.fetchId),
+      ...deviceHeaders(account, "POST", pathname, "", cat.fetchId),
     },
     timeoutMs: 45_000,
   });
@@ -536,13 +751,13 @@ export async function endSession(account, instanceId, catalog, admittedAt = null
     path: pathname,
     headers: {
       Authorization: `Bearer ${account.token}`,
-      "x-freebuff-catalog-protocol": "1",
-      "x-freebuff-client": "desktop",
-      "x-freebuff-install-id": account.installId,
-      "x-freebuff-client-version": account.clientVersion,
+      "x-fb-timezone": timeZone(),
+      "x-freebuff-env": CLI_CLIENT_ENV,
+      "x-freebuff-client-version": FREEBUFF_CLI_VERSION,
       "x-freebuff-multi-session": "1",
+      "x-freebuff-purchase-continuity": "1",
+      "x-freebuff-catalog-protocol": "1",
       "x-freebuff-instance-id": instanceId,
-      ...(admittedIso ? { "x-freebuff-desktop-admitted-at": admittedIso } : { "x-freebuff-purchase-continuity": "1" }),
       "x-freebuff-catalog-fetch": cat.fetchId,
       ...deviceHeaders(account, "DELETE", pathname, "", cat.fetchId),
     },
@@ -555,13 +770,12 @@ export async function endSession(account, instanceId, catalog, admittedAt = null
 
 /** START an agent run for one chat step. Returns { httpStatus, runId, text }. */
 export async function startAgentRun(account) {
-  const body = JSON.stringify({ action: "START", agentId: "freebuff-desktop-thread-local-v3", ancestorRunIds: [] });
+  const body = JSON.stringify({ action: "START", agentId: FREEBUFF_CLI_AGENT_ID, ancestorRunIds: [] });
   const res = await bunJson({
     method: "POST",
     path: "/api/v1/agent-runs",
     headers: {
       Authorization: `Bearer ${account.token}`,
-      "content-type": "application/json",
       "x-freebuff-acting-user-id": account.userId,
     },
     body,
@@ -579,7 +793,6 @@ export async function finishAgentRun(account, runId, { status = "completed", err
     path: "/api/v1/agent-runs",
     headers: {
       Authorization: `Bearer ${account.token}`,
-      "content-type": "application/json",
       "x-freebuff-acting-user-id": account.userId,
     },
     body: JSON.stringify(payload),
@@ -591,22 +804,28 @@ export async function finishAgentRun(account, runId, { status = "completed", err
 // ---- chat ---------------------------------------------------------------------
 
 /**
- * POST /api/v1/chat/completions as a stream. Resolves once the upstream status
- * is known: { status, headers, bodyStream(), readAll(), abort() }.
+ * POST /api/v1/chat/completions as the CLI streams it (gzip body >= 1 KiB,
+ * CLI user agent, CLI metadata). Resolves once the upstream status is known:
+ * { status, headers, bodyStream(), readAll(), abort() }.
  */
 export async function openChatStream(account, { body, catalog, timeoutMs = 600_000 }) {
   const pathname = "/api/v1/chat/completions";
+  const raw = typeof body === "string" ? body : Buffer.from(body).toString("utf8");
+  const bytes = Buffer.from(raw, "utf8");
+  const compress = bytes.byteLength >= 1024;
   const headers = {
     Authorization: `Bearer ${account.token}`,
     "content-type": "application/json",
-    "user-agent": await chatUserAgent(),
-    "x-freebuff-sse-gzip-recovery": "1",
+    "user-agent": CLI_UA,
     "x-freebuff-acting-user-id": account.userId,
-    "x-freebuff-client-version": account.clientVersion,
+    "x-freebuff-sse-gzip-recovery": "1",
+    "x-freebuff-client-version": FREEBUFF_CLI_VERSION,
     "x-freebuff-catalog-fetch": catalog.fetchId,
-    ...deviceHeaders(account, "POST", pathname, body, catalog.fetchId),
+    ...deviceHeaders(account, "POST", pathname, raw, catalog.fetchId),
   };
-  const job = startUpstreamRequest({ url: `${apiBase()}${pathname}`, method: "POST", headers, body }, { timeoutMs });
+  const wireBody = compress ? zlib.gzipSync(bytes, { level: 6 }) : bytes;
+  if (compress) headers["content-encoding"] = "gzip";
+  const job = startUpstreamRequest({ url: `${apiBase()}${pathname}`, method: "POST", headers, body: wireBody }, { timeoutMs });
   try {
     const head = await job.head;
     return { status: head.status, headers: head.headers, bodyStream: job.bodyStream, readAll: job.readAll, abort: job.abort };

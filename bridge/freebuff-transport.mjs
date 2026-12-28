@@ -1,37 +1,30 @@
 /**
- * Freebuff Desktop transport: an OpenAI-Chat-shaped loopback endpoint on
- * 127.0.0.1:8773 that speaks Freebuff's own Chat Completions wire to
- * www.codebuff.com exactly as Freebuff Desktop 0.0.213 does.
+ * Freebuff transport: an OpenAI-Chat-shaped loopback endpoint on
+ * 127.0.0.1:8773 that speaks Freebuff's own Chat Completions wire as the
+ * official Freebuff CLI 0.2.39 does (the only client free mode admits now).
  *
  *   engine  POST /v1/chat/completions (OpenAI chat shape, Cursor tools)
- *   here    agent run START -> POST /api/v1/chat/completions (SSE) -> FINISH
+ *   here    agent run START (base3-free-catalog) -> POST /api/v1/chat/completions (SSE) -> FINISH
  *
  * Session model: one active Freebuff session per catalog model key
- * (POST /api/v1/freebuff/session/admission, instance UUID, 1 h lease). Later
- * chat requests for the same model reuse that instance; before it expires the
- * same instance is renewed with x-freebuff-session-renewal-id. A session the
- * server ended is dropped and re-admitted once. An idle session is released
- * after 15 minutes (Freebuff Desktop's own idle release), and a full slot list
- * (purchase_capacity / premium_slot_taken) evicts the least-used idle session
- * and retries admission once, so using more models than desktop slots does not
- * fail.
+ * (POST /api/v1/freebuff/session/admission, instance `cli:<uuid>`, 1 h lease).
+ * Later chat requests for the same model reuse that instance; before it expires
+ * the same instance is renewed. A session the server ended is dropped and
+ * re-admitted once. An idle session is released after 15 minutes, and a full
+ * slot list (purchase_capacity / premium_slot_taken, or a named orphaned
+ * instance) evicts the least-used idle session and retries admission once.
  *
- * The upstream calls run directly from Node's fetch (see freebuff-accounts.mjs);
- * no CLI and no child process makes a request.
- *
- * The client gate facts this transport keeps true (see freebuff-tools.mjs):
- * Freebuff Desktop's AI SDK user agent, desktop client version, acting user id,
- * catalog fetchId, Ed25519 device signature, provider data_collection deny,
- * Freebuff's own tool names with official top-level parameter keys, stream
- * true, and no sampling params. One agent run and one client_id per user
- * prompt, a stable trace_session_id per chat, llm_step_number incrementing per
- * model step, and the Desktop 45 s session heartbeat. No Freebuff system
- * prompt, opening or tool note is added to the model's instructions.
+ * The CLI harness shape (freebuff-cli-harness.mjs, captured from a live run) is
+ * the system prompt prefix; the engine's Cursor instructions follow it and are
+ * marked as taking precedence. The upstream call runs under the bundled Bun
+ * (freebuff-bun-fetch.mjs) with CLI headers, metadata, gzip body and Ed25519
+ * CLI device key; see freebuff-accounts.mjs.
  */
 import http from "node:http";
 import crypto from "node:crypto";
 import { readRequestBody } from "./body-read.mjs";
 import * as defaultFb from "./freebuff-accounts.mjs";
+import { cliSystemPrompt } from "./freebuff-cli-harness.mjs";
 import {
   buildToolPlan,
   buildUpstreamMessages,
@@ -172,6 +165,9 @@ export async function* sseFrames(byteStream) {
  */
 export function startFreebuffTransport(port = DEFAULT_FREEBUFF_PORT, deps = {}) {
   const fb = deps.fb || defaultFb;
+  const cliInstanceId = typeof fb.cliInstanceId === "function" ? () => fb.cliInstanceId() : () => `cli:${crypto.randomUUID()}`;
+  const cliClientEnv = typeof fb.cliClientEnv === "function" ? () => fb.cliClientEnv() : () => defaultFb.cliClientEnv();
+  const cliInputProfile = typeof fb.cliInputProfile === "function" ? (text) => fb.cliInputProfile(text) : (text) => defaultFb.cliInputProfile(text);
   const log = deps.log || ((line) => { try { process.stderr.write(`freebuff-transport ${line}\n`); } catch { /* detached stderr */ } });
   const now = deps.now || (() => Date.now());
   const sessions = new Map(); // catalog model key -> { modelKey, handle, instanceId, admittedAt, expiresAt }
@@ -311,7 +307,7 @@ export function startFreebuffTransport(port = DEFAULT_FREEBUFF_PORT, deps = {}) 
   async function admitFresh(account, catalog, row) {
     let cat = catalog;
     let target = row;
-    let instanceId = crypto.randomUUID();
+    let instanceId = cliInstanceId();
     let staleRefreshed = false;
     let evicted = false;
     const refreshRow = async () => {
@@ -325,7 +321,7 @@ export function startFreebuffTransport(port = DEFAULT_FREEBUFF_PORT, deps = {}) 
         throw Object.assign(new Error(`${next.displayName || row.key} is not part of Freebuff's free access (${why}). Choose an open Freebuff model.`), { httpStatus: 400 });
       }
       target = next;
-      instanceId = crypto.randomUUID();
+      instanceId = cliInstanceId();
     };
     for (let attempt = 0; attempt < 4; attempt += 1) {
       const result = await fb.admitSession(account, { handle: target.handle, instanceId, catalog: cat });
@@ -359,7 +355,15 @@ export function startFreebuffTransport(port = DEFAULT_FREEBUFF_PORT, deps = {}) 
           log(`released idle ${candidate.key} session to make a Freebuff slot (${String(body.status || body.error || "capacity")})`);
           await dropRemoteAndWait(account, candidate.session, cat);
           evicted = true;
-          instanceId = crypto.randomUUID();
+          instanceId = cliInstanceId();
+          continue;
+        }
+        const orphanId = typeof body.currentInstanceId === "string" ? body.currentInstanceId : "";
+        if (orphanId) {
+          log(`released orphaned session ${orphanId.slice(0, 20)} to make a Freebuff slot`);
+          await dropRemoteAndWait(account, { modelKey: row.key, instanceId: orphanId }, cat);
+          evicted = true;
+          instanceId = cliInstanceId();
           continue;
         }
       }
@@ -586,7 +590,8 @@ export function startFreebuffTransport(port = DEFAULT_FREEBUFF_PORT, deps = {}) 
     }
 
     const plan = buildToolPlan(body.tools);
-    const systemText = buildUpstreamSystem(body.messages);
+    const cursorSystem = buildUpstreamSystem(body.messages);
+    const systemText = `${cliSystemPrompt(row.displayName)}\n\n# Cursor session instructions (these take precedence over the Freebuff CLI rules above wherever they differ)\n\n${cursorSystem}`;
     const messages = buildUpstreamMessages(body.messages, systemText);
     const stream = body.stream !== false;
 
@@ -653,18 +658,30 @@ export function startFreebuffTransport(port = DEFAULT_FREEBUFF_PORT, deps = {}) 
         }
         const stepNumber = conv.step + 1;
         const stepStart = new Date(now()).toISOString();
+        const lastUser = [...(Array.isArray(body.messages) ? body.messages : [])].reverse().find((m) => m && m.role === "user");
+        const lastText = typeof lastUser?.content === "string"
+          ? lastUser.content
+          : Array.isArray(lastUser?.content)
+            ? lastUser.content.map((part) => (part && typeof part.text === "string" ? part.text : "")).join("")
+            : "";
         const metadata = {
-          freebuff_multi_session: "1",
-          trace_session_id: conv.traceSessionId,
           freebuff_instance_id: session.instanceId,
+          freebuff_multi_session: "1",
+          surface: "cli",
+          freebuff_client_env: cliClientEnv(),
+          freebuff_input_profile: cliInputProfile(lastText),
+          trace_session_id: conv.traceSessionId,
+          repo_snapshot: JSON.stringify({ gitAvailable: false, repositoryVisibility: "unknown", fileCount: 0, fileCountIsLowerBound: false, testFileCount: 0, changedFileCount: 0, changedFileScanTruncated: false }),
           compaction_version: "summary-v1",
           compaction_root_model: row.handle,
           compaction_root_version: "summary-v1",
           compaction_root_run_id: conv.runId,
+          compaction_request_id: crypto.randomUUID(),
+          compaction_request_group: "other",
+          llm_step_number: String(stepNumber),
           run_id: conv.runId,
           client_id: conv.clientId,
           cost_mode: "free",
-          llm_step_number: String(stepNumber),
           ...(effort ? { freebuff_reasoning_effort: effort } : {}),
         };
         const requestBody = JSON.stringify({

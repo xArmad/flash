@@ -353,8 +353,9 @@ await check("F5 the transport runs admission, agent runs, gate-clean chat and re
     assert.equal(meta.freebuff_instance_id, admitCalls[0].instanceId);
     assert.match(meta.client_id, /^[a-z0-9]{8,13}$/);
     assert.match(meta.trace_session_id, /^[0-9a-f-]{36}$/);
-    assert.equal(sent.messages[0].content.startsWith("You are a Cursor agent."), true);
-    assert.ok(!JSON.stringify(sent.messages).includes("You are Buffy"), "no Freebuff prompt reaches the model");
+    assert.equal(sent.messages[0].content.startsWith("You are Buffy, the coding agent behind Freebuff."), true);
+    assert.ok(sent.messages[0].content.includes("You are a Cursor agent."), "Cursor instructions follow the CLI harness prompt");
+    assert.ok(sent.messages[0].content.includes("# Cursor session instructions"), "Cursor instructions take precedence");
     assert.equal(tools.detectForeignClient(sent).signal, null);
     assert.equal(admitCalls.length, 1);
     assert.equal(admitCalls[0].handle, "fbc/alpha");
@@ -612,7 +613,7 @@ async function spinTransport(fb, now) {
   return { server, base, post };
 }
 
-await check("F8 upstream calls run directly from Node against a loopback server, with no Bun child, and end sends admittedAt", async () => {
+await check("F8 CLI-shaped upstream calls run against a loopback server (Node fallback when Bun is absent)", async () => {
   const requests = [];
   const server = http.createServer(async (req, res) => {
     const chunks = [];
@@ -678,10 +679,9 @@ await check("F8 upstream calls run directly from Node against a loopback server,
     assert.equal(cat.fetchId, "fetch-local-1");
     assert.equal(cat.rows.length, 1);
     const catalogReq = requests.find((r) => r.url === "/api/v1/freebuff/models");
-    assert.equal(catalogReq.headers["x-freebuff-client"], "desktop");
+    assert.equal(catalogReq.headers["x-freebuff-client"], "cli");
     assert.equal(catalogReq.headers["x-freebuff-catalog-protocol"], "1");
-    assert.equal(catalogReq.headers["x-freebuff-device-key"], "key-local", "catalog GET is signed like Desktop");
-    assert.ok(catalogReq.headers["x-freebuff-device-sig"]);
+    assert.equal(catalogReq.headers["x-freebuff-device-key"], undefined, "CLI catalog GET carries no device signature");
     assert.equal(catalogReq.headers["x-freebuff-catalog-fetch"], undefined, "catalog GET carries no fetch id header");
     assert.equal(await fresh.getCatalog({ account }), cat, "catalog reused from cache");
     assert.equal(requests.filter((r) => r.url === "/api/v1/freebuff/models").length, 1);
@@ -696,38 +696,49 @@ await check("F8 upstream calls run directly from Node against a loopback server,
     const catBack = await fresh.getCatalog({ account });
     assert.equal(catBack.fetchId, "fetch-local-1");
     assert.equal(requests.filter((r) => r.url === "/api/v1/freebuff/models").length, 4, "switching back fetches again");
-    const admit = await fresh.admitSession(account, { handle: "fbc/local-v1", instanceId: "inst-abc", catalog: cat });
+    const admit = await fresh.admitSession(account, { handle: "fbc/local-v1", instanceId: "cli:inst-abc", catalog: cat });
     assert.equal(admit.httpStatus, 200);
     const admitReq = requests.find((r) => r.url === "/api/v1/freebuff/session/admission");
     assert.equal(admitReq.headers.authorization, "Bearer tok-local");
     assert.equal(admitReq.headers["x-freebuff-device-key"], "key-local");
     assert.ok(admitReq.headers["x-freebuff-device-sig"]);
     assert.equal(admitReq.headers["x-freebuff-catalog-fetch"], "fetch-local-1");
-    assert.equal((await fresh.sessionStatus(account, cat)).status, 200);
-    assert.equal((await fresh.sessionHeartbeat(account, "inst-abc", cat)).status, 200);
+    assert.equal(admitReq.headers["x-freebuff-client"], undefined, "CLI admission sends no x-freebuff-client");
+    assert.equal(admitReq.headers["x-freebuff-client-version"], "0.2.39");
+    assert.equal(admitReq.headers["x-freebuff-desktop-attempt-id"], "inst-abc");
+    assert.ok(String(admitReq.headers["x-freebuff-env"] || "").startsWith("v1;"));
+    assert.equal(requests.filter((r) => r.url === "/api/v1/freebuff/session" && r.method === "GET").length >= 2, true, "CLI session preflight reads ran");
+    assert.equal((await fresh.sessionStatus(account, cat, { instanceId: "cli:inst-abc" })).status, 200);
+    assert.equal((await fresh.sessionHeartbeat(account, "cli:inst-abc", cat)).status, 200);
     const beatReq = requests.filter((r) => r.url === "/api/v1/freebuff/session").at(-1);
     assert.equal(beatReq.headers["x-freebuff-heartbeat"], "1");
-    assert.equal(beatReq.headers["x-freebuff-instance-id"], "inst-abc");
+    assert.equal(beatReq.headers["x-freebuff-instance-id"], "cli:inst-abc");
     assert.equal(beatReq.headers["x-freebuff-catalog-fetch"], "fetch-local-1");
     assert.ok(beatReq.headers["x-freebuff-device-sig"]);
     assert.equal((await fresh.usageSummary(account)).status, 200);
     const run = await fresh.startAgentRun(account);
     assert.equal(run.runId, "run-local-1");
+    const runReq = requests.find((r) => r.url === "/api/v1/agent-runs");
+    assert.equal(JSON.parse(runReq.body).agentId, "base3-free-catalog");
     const stream = await fresh.openChatStream(account, { body: JSON.stringify({ model: "fbc/local-v1" }), catalog: cat });
     assert.equal(stream.status, 200);
     const text = (await stream.readAll()).toString("utf8");
     assert.ok(text.includes('"content":"hi"'), "chat SSE body streamed through");
     const chatReq = requests.find((r) => r.url === "/api/v1/chat/completions");
-    assert.ok(String(chatReq.headers["user-agent"] || "").startsWith("ai-sdk/openai-compatible/"), "Desktop AI SDK user agent");
+    assert.ok(String(chatReq.headers["user-agent"] || "").startsWith("ai-sdk/openai-compatible/"), "CLI AI SDK user agent");
+    assert.ok(String(chatReq.headers["user-agent"]).endsWith("runtime/browser"));
     assert.equal(chatReq.headers.authorization, "Bearer tok-local");
     assert.equal(chatReq.headers["x-freebuff-catalog-fetch"], "fetch-local-1");
+    assert.equal(chatReq.headers["x-freebuff-client-version"], "0.2.39");
     assert.ok(chatReq.headers["x-freebuff-device-sig"]);
     assert.equal(chatReq.headers["user-agent"], await fresh.chatUserAgent());
     await fresh.finishAgentRun(account, "run-local-1", { status: "completed" });
-    const del = await fresh.endSession(account, "inst-abc", cat, Date.parse(admit.json.admittedAt));
+    const del = await fresh.endSession(account, "cli:inst-abc", cat, Date.parse(admit.json.admittedAt));
     assert.equal(del.status, 200);
     const delReq = requests.find((r) => r.method === "DELETE");
-    assert.equal(delReq.headers["x-freebuff-desktop-admitted-at"], admit.json.admittedAt, "end sends the admitted-at header Freebuff Desktop sends");
+    assert.equal(delReq.headers["x-freebuff-instance-id"], "cli:inst-abc");
+    assert.equal(delReq.headers["x-freebuff-client-version"], "0.2.39");
+    assert.equal(delReq.headers["x-freebuff-env"], admitReq.headers["x-freebuff-env"]);
     const redacted = fresh.redactFreebuff("Bearer tok-local and key-local", account);
     assert.ok(!redacted.includes("tok-local"));
     assert.ok(!redacted.includes("key-local"));
@@ -994,7 +1005,8 @@ await check("F13 one agent run per prompt across steps, heartbeat while held, ne
     await settle();
     assert.equal(runStarts.length, 1, "one START for both steps of the prompt");
     assert.equal(chatCalls.length, 2);
-    assert.equal(chatCalls[0].messages[0].content, "Engine system.");
+    assert.ok(chatCalls[0].messages[0].content.startsWith("You are Buffy, the coding agent behind Freebuff."), "CLI harness prompt is the system message");
+    assert.ok(chatCalls[0].messages[0].content.includes("\n\nEngine system."), "Cursor instructions follow the CLI harness prompt");
     assert.equal(chatCalls[0].codebuff_metadata.llm_step_number, "1");
     assert.equal(chatCalls[1].codebuff_metadata.llm_step_number, "2", "llm_step_number increments across steps");
     assert.equal(chatCalls[1].codebuff_metadata.run_id, "run-1");

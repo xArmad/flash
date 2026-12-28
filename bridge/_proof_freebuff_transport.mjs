@@ -129,7 +129,11 @@ await check("F1 the upstream body built from Cursor's agent tools passes the cli
     assert.ok(names.includes(want), `missing upstream tool ${want}`);
   }
   const system = tools.buildUpstreamSystem(engineBody().messages, cursorTools.map((tool) => tool.function.name), { dateText: "December 27, 2026" });
-  assert.ok(system.startsWith(tools.FREEBUFF_OPENING));
+  assert.ok(system.startsWith("You are a Cursor agent."), "engine system prompt comes first");
+  assert.ok(!system.includes("You are Buffy"), "no Freebuff opening is added");
+  assert.ok(!system.includes("Current date:"), "no Freebuff date line is added");
+  assert.ok(!system.includes("Tool names:"), "no Freebuff tool note is added");
+  assert.ok(system.includes("Follow AGENTS.md."));
   const body = { model: "fbc/alpha", messages: tools.buildUpstreamMessages(engineBody().messages, system), tools: plan.upstream, tool_choice: "auto", stream: true };
   const verdict = tools.detectForeignClient(body);
   assert.equal(verdict.signal, null, `gate mirror flagged ${verdict.signal} ${JSON.stringify(verdict)}`);
@@ -141,8 +145,9 @@ await check("F2 history replays the way Freebuff Desktop sends it (names, args, 
   const system = tools.buildUpstreamSystem(engineBody().messages, ["Read", "Shell", "Write"], { dateText: "December 27, 2026" });
   const messages = tools.buildUpstreamMessages(engineBody().messages, system);
   assert.equal(messages[0].role, "system");
-  assert.ok(messages[0].content.startsWith(tools.FREEBUFF_OPENING));
-  assert.ok(messages[0].content.includes("Current date: December 27, 2026."));
+  assert.ok(messages[0].content.startsWith("You are a Cursor agent."));
+  assert.ok(!messages[0].content.includes("You are Buffy"));
+  assert.ok(!messages[0].content.includes("Current date:"));
   assert.ok(messages[0].content.includes("Follow AGENTS.md."));
   assert.equal(messages.filter((m) => m.role === "system").length, 1);
   const user = messages.find((m) => m.role === "user");
@@ -346,13 +351,17 @@ await check("F5 the transport runs admission, agent runs, gate-clean chat and re
     assert.equal(meta.compaction_root_run_id, "run-1");
     assert.equal(meta.compaction_root_model, "fbc/alpha");
     assert.equal(meta.freebuff_instance_id, admitCalls[0].instanceId);
-    assert.ok(sent.messages[0].content.startsWith(tools.FREEBUFF_OPENING));
+    assert.match(meta.client_id, /^[a-z0-9]{8,13}$/);
+    assert.match(meta.trace_session_id, /^[0-9a-f-]{36}$/);
+    assert.equal(sent.messages[0].content.startsWith("You are a Cursor agent."), true);
+    assert.ok(!JSON.stringify(sent.messages).includes("You are Buffy"), "no Freebuff prompt reaches the model");
     assert.equal(tools.detectForeignClient(sent).signal, null);
     assert.equal(admitCalls.length, 1);
     assert.equal(admitCalls[0].handle, "fbc/alpha");
     assert.equal(admitCalls[0].renewalId, undefined);
     await settle();
-    assert.deepEqual(runFinishes[0], { runId: "run-1", status: "completed", errorMessage: "" });
+    assert.equal(runFinishes.length, 0, "a tool-call step keeps its run open across the agent loop");
+    assert.equal(runStarts.length, 1);
 
     // 2. Same model again: session is reused; no effort asked -> catalog default "low".
     clock += 5 * 60_000;
@@ -365,9 +374,20 @@ await check("F5 the transport runs admission, agent runs, gate-clean chat and re
     assert.equal(json.choices[0].finish_reason, "stop");
     assert.deepEqual(json.usage, { prompt_tokens: 20, completion_tokens: 2, total_tokens: 22 });
     assert.equal(admitCalls.length, 1, "session reused");
-    assert.equal(chatCalls[1].body.codebuff_metadata.freebuff_instance_id, admitCalls[0].instanceId);
-    assert.equal(chatCalls[1].body.codebuff_metadata.freebuff_reasoning_effort, "low");
+    const meta2 = chatCalls[1].body.codebuff_metadata;
+    assert.equal(meta2.freebuff_instance_id, admitCalls[0].instanceId);
+    assert.equal(meta2.freebuff_reasoning_effort, "low");
+    assert.equal(meta2.run_id, "run-2", "a new user prompt starts a new run");
+    assert.equal(meta2.client_id !== meta.client_id, true, "client_id is per user prompt");
+    assert.equal(meta2.trace_session_id, meta.trace_session_id, "trace_session_id is stable for the chat");
+    assert.equal(meta2.llm_step_number, "1");
     await settle();
+    assert.equal(runFinishes.length, 2);
+    assert.equal(runFinishes[0].runId, "run-1");
+    assert.equal(runFinishes[0].status, "completed");
+    assert.equal(runFinishes[0].totalSteps, 1);
+    assert.equal("errorMessage" in runFinishes[0], false);
+    assert.equal(runFinishes[1].runId, "run-2");
     assert.equal(runFinishes[1].status, "completed");
     assert.ok(telemetryRefreshes >= 2, "each completed turn refreshes the panel snapshot");
 
@@ -421,7 +441,9 @@ await check("F5 the transport runs admission, agent runs, gate-clean chat and re
     assert.equal(betaChats[1].body.codebuff_metadata.freebuff_instance_id, betaAdmits[1].instanceId);
     await settle();
     assert.ok(endCalls.includes(betaAdmits[0].instanceId), "superseded session ended");
-    assert.ok(runFinishes.some((f) => f.status === "cancelled" && f.errorMessage === "session replaced"));
+    assert.equal(runFinishes.some((f) => f.errorMessage === "session replaced"), false, "a replaced session keeps the same run");
+    assert.equal(betaChats[0].body.codebuff_metadata.run_id, betaChats[1].body.codebuff_metadata.run_id, "retry keeps the run id");
+    assert.equal(runFinishes.filter((f) => f.runId === runStarts[runStarts.length - 1]).length, 1);
     assert.equal(runFinishes.filter((f) => f.runId === runStarts[runStarts.length - 1])[0].status, "completed");
 
     // 6. Upstream 429 comes back as 429 with its message; the run is finished failed.
@@ -647,6 +669,12 @@ await check("F8 upstream calls run directly from Node against a loopback server,
     const cat = await fresh.getCatalog({ account });
     assert.equal(cat.fetchId, "fetch-local-1");
     assert.equal(cat.rows.length, 1);
+    const catalogReq = requests.find((r) => r.url === "/api/v1/freebuff/models");
+    assert.equal(catalogReq.headers["x-freebuff-client"], "desktop");
+    assert.equal(catalogReq.headers["x-freebuff-catalog-protocol"], "1");
+    assert.equal(catalogReq.headers["x-freebuff-device-key"], "key-local", "catalog GET is signed like Desktop");
+    assert.ok(catalogReq.headers["x-freebuff-device-sig"]);
+    assert.equal(catalogReq.headers["x-freebuff-catalog-fetch"], undefined, "catalog GET carries no fetch id header");
     assert.equal(await fresh.getCatalog({ account }), cat, "catalog reused from cache");
     assert.equal(requests.filter((r) => r.url === "/api/v1/freebuff/models").length, 1);
     await fresh.getCatalog({ account, force: true });
@@ -659,6 +687,12 @@ await check("F8 upstream calls run directly from Node against a loopback server,
     assert.ok(admitReq.headers["x-freebuff-device-sig"]);
     assert.equal(admitReq.headers["x-freebuff-catalog-fetch"], "fetch-local-1");
     assert.equal((await fresh.sessionStatus(account, cat)).status, 200);
+    assert.equal((await fresh.sessionHeartbeat(account, "inst-abc", cat)).status, 200);
+    const beatReq = requests.filter((r) => r.url === "/api/v1/freebuff/session").at(-1);
+    assert.equal(beatReq.headers["x-freebuff-heartbeat"], "1");
+    assert.equal(beatReq.headers["x-freebuff-instance-id"], "inst-abc");
+    assert.equal(beatReq.headers["x-freebuff-catalog-fetch"], "fetch-local-1");
+    assert.ok(beatReq.headers["x-freebuff-device-sig"]);
     assert.equal((await fresh.usageSummary(account)).status, 200);
     const run = await fresh.startAgentRun(account);
     assert.equal(run.runId, "run-local-1");
@@ -891,6 +925,84 @@ await check("F12 an explicit refresh forces the catalog read", async () => {
   } finally {
     db.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+await check("F13 one agent run per prompt across steps, heartbeat while held, new prompt starts a new run", async () => {
+  const clock = Date.parse("2026-12-27T03:00:00.000Z");
+  const now = () => clock;
+  const catalog = fakeCatalog();
+  const runStarts = [];
+  const runFinishes = [];
+  const chatCalls = [];
+  const beats = [];
+  let chatImpl = null;
+  const fb = {
+    refreshTelemetry: async () => null,
+    hasFreebuffVault: () => true,
+    loadAccount: async () => ({ token: "tok-secret", userId: "user-1", email: "owner@example.com", installId: "inst-1", clientVersion: "9.9.9-proof" }),
+    getCatalog: async () => catalog,
+    catalogCached: () => catalog,
+    admitSession: async (account, args) => ({ httpStatus: 200, json: { status: "active", instanceId: args.instanceId, admittedAt: new Date(now()).toISOString(), expiresAt: new Date(now() + 3_600_000).toISOString() }, text: "" }),
+    endSession: async () => ({ status: 200, text: "{}" }),
+    sessionHeartbeat: async (account, instanceId, cat) => { beats.push({ instanceId, fetchId: cat?.fetchId }); return { status: 200, json: { status: "active" } }; },
+    startAgentRun: async () => { const runId = `run-${runStarts.length + 1}`; runStarts.push(runId); return { httpStatus: 200, runId, text: "{}" }; },
+    finishAgentRun: async (account, runId, opts) => { runFinishes.push({ runId, ...opts }); return { httpStatus: 200, text: "{}" }; },
+    openChatStream: async (account, { body }) => { const parsed = JSON.parse(body); chatCalls.push(parsed); return chatImpl(parsed); },
+  };
+  const server = transport.startFreebuffTransport(0, { fb, now, heartbeatMs: 20, log: () => {} });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const post = async (body) => {
+    const response = await fetch(`${base}/v1/chat/completions`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    return { status: response.status, text: await response.text() };
+  };
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 30));
+  const toolHistory = [
+    { role: "system", content: "Engine system." },
+    { role: "user", content: "First ask." },
+    { role: "assistant", content: "", tool_calls: [{ id: "call_1", type: "function", function: { name: "Read", arguments: JSON.stringify({ path: "C:/x.ts" }) } }] },
+    { role: "tool", tool_call_id: "call_1", content: "file text" },
+  ];
+  try {
+    chatImpl = async () => fakeUpstream(200, TOOL_SSE);
+    const step1 = await post(engineBody({ model: "m-a", messages: toolHistory.slice(0, 2) }));
+    assert.equal(step1.status, 200);
+    assert.match(step1.text, /"finish_reason":"tool_calls"/);
+    chatImpl = async () => fakeUpstream(200, TEXT_SSE("done"));
+    const step2 = await post(engineBody({ model: "m-a", messages: toolHistory }));
+    assert.equal(step2.status, 200);
+    await settle();
+    assert.equal(runStarts.length, 1, "one START for both steps of the prompt");
+    assert.equal(chatCalls.length, 2);
+    assert.equal(chatCalls[0].messages[0].content, "Engine system.");
+    assert.equal(chatCalls[0].codebuff_metadata.llm_step_number, "1");
+    assert.equal(chatCalls[1].codebuff_metadata.llm_step_number, "2", "llm_step_number increments across steps");
+    assert.equal(chatCalls[1].codebuff_metadata.run_id, "run-1");
+    assert.equal(chatCalls[1].codebuff_metadata.client_id, chatCalls[0].codebuff_metadata.client_id);
+    assert.equal(chatCalls[1].codebuff_metadata.trace_session_id, chatCalls[0].codebuff_metadata.trace_session_id);
+    assert.equal(runFinishes.length, 1, "the run finishes once, after the final step");
+    assert.equal(runFinishes[0].runId, "run-1");
+    assert.equal(runFinishes[0].status, "completed");
+    assert.equal(runFinishes[0].totalSteps, 2);
+    assert.deepEqual(runFinishes[0].steps.map((s) => s.stepNumber), [1, 2]);
+    assert.ok(runFinishes[0].steps.every((s) => s.id && s.startTime && s.status === "completed" && s.messageId === null));
+    await new Promise((resolve) => setTimeout(resolve, 70));
+    assert.ok(beats.length >= 1, "held session is heartbeated");
+    assert.equal(beats[0].instanceId !== "", true);
+
+    chatImpl = async () => fakeUpstream(200, TEXT_SSE("new"));
+    const fresh = await post(engineBody({ model: "m-a", messages: [{ role: "system", content: "Engine system." }, { role: "user", content: "Different question." }] }));
+    assert.equal(fresh.status, 200);
+    await settle();
+    assert.equal(runStarts.length, 2);
+    assert.equal(chatCalls[2].codebuff_metadata.run_id, "run-2");
+    assert.notEqual(chatCalls[2].codebuff_metadata.client_id, chatCalls[0].codebuff_metadata.client_id);
+    assert.notEqual(chatCalls[2].codebuff_metadata.trace_session_id, chatCalls[0].codebuff_metadata.trace_session_id);
+    assert.equal(runFinishes.length, 2);
+    assert.equal(runFinishes[1].runId, "run-2");
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
   }
 });
 

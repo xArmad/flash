@@ -20,10 +20,13 @@
  * no CLI and no child process makes a request.
  *
  * The client gate facts this transport keeps true (see freebuff-tools.mjs):
- * Freebuff Desktop's bundled Bun user agent, desktop client version, acting user id,
- * catalog fetchId, six-line Ed25519 device signature, the official system
- * opening, provider data_collection deny, Freebuff's own tool names with
- * official top-level parameter keys, stream true, and no sampling params.
+ * Freebuff Desktop's AI SDK user agent, desktop client version, acting user id,
+ * catalog fetchId, Ed25519 device signature, provider data_collection deny,
+ * Freebuff's own tool names with official top-level parameter keys, stream
+ * true, and no sampling params. One agent run and one client_id per user
+ * prompt, a stable trace_session_id per chat, llm_step_number incrementing per
+ * model step, and the Desktop 45 s session heartbeat. No Freebuff system
+ * prompt, opening or tool note is added to the model's instructions.
  */
 import http from "node:http";
 import crypto from "node:crypto";
@@ -90,6 +93,39 @@ function engineErrorStatus(status) {
 }
 
 const callId = () => `call_${crypto.randomUUID().replace(/-/g, "").slice(0, 24)}`;
+const HEARTBEAT_MS = 45_000;
+const TURN_TTL_MS = 6 * 60 * 60 * 1000;
+
+function textOfContent(content) {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => (part && typeof part === "object" && typeof part.text === "string" ? part.text : ""))
+      .filter(Boolean)
+      .join("\n");
+  }
+  return "";
+}
+
+/** One turn per chat: the first user message identifies the conversation. */
+function conversationKey(messages) {
+  const list = Array.isArray(messages) ? messages : [];
+  const firstUser = list.find((m) => m && m.role === "user");
+  const seed = textOfContent(firstUser?.content).slice(0, 8000);
+  return crypto.createHash("sha256").update(seed).digest("hex").slice(0, 32);
+}
+
+function isFreshPrompt(messages) {
+  const list = Array.isArray(messages) ? messages : [];
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const role = list[i]?.role;
+    if (role === "system" || role === "developer") continue;
+    return role === "user";
+  }
+  return false;
+}
+
+const promptId = () => Math.random().toString(36).substring(2, 15);
 
 /** Parse an upstream SSE byte stream into { value } | { done } frames. */
 export async function* sseFrames(byteStream) {
@@ -138,6 +174,7 @@ export function startFreebuffTransport(port = DEFAULT_FREEBUFF_PORT, deps = {}) 
   const renewing = new Map(); // catalog model key -> Promise<boolean>, one renewal at a time
   let lastCatalog = null;
   lastStartedSessions = sessions;
+  const turns = new Map(); // conversation key -> one model run per user prompt
 
   function redact(text, account) {
     const fn = fb.redactFreebuff || defaultFb.redactFreebuff;
@@ -175,9 +212,20 @@ export function startFreebuffTransport(port = DEFAULT_FREEBUFF_PORT, deps = {}) 
     }
   }
 
-  function finish(account, runId, status, errorMessage = "") {
+  function finishRun(account, turn, status, errorMessage = "") {
+    if (!turn || !turn.runId) return false;
+    const runId = turn.runId;
+    const steps = turn.steps.map((step) => ({ ...step }));
+    turn.runId = "";
     void Promise.resolve()
-      .then(() => fb.finishAgentRun(account, runId, { status, errorMessage }))
+      .then(() => fb.finishAgentRun(account, runId, {
+        status,
+        ...(errorMessage ? { errorMessage } : {}),
+        totalSteps: steps.length,
+        directCredits: 0,
+        totalCredits: 0,
+        steps,
+      }))
       .then((result) => {
         if (result && result.httpStatus && result.httpStatus !== 200) log(`FINISH ${String(runId).slice(0, 8)} answered ${result.httpStatus}`);
       })
@@ -186,6 +234,29 @@ export function startFreebuffTransport(port = DEFAULT_FREEBUFF_PORT, deps = {}) 
       // The account's usage just changed: refresh the snapshot the panel reads
       // (throttled inside the accounts module, best effort).
       void Promise.resolve().then(() => fb.refreshTelemetry?.()).catch(() => {});
+    }
+    return true;
+  }
+
+  async function heartbeatTick() {
+    if (sessions.size === 0 || typeof fb.sessionHeartbeat !== "function") return;
+    let account;
+    try { account = await fb.loadAccount(); } catch { return; }
+    const cat = fb.catalogCached?.() || lastCatalog;
+    for (const [key, session] of [...sessions]) {
+      if (session.busy > 0) continue;
+      if (now() - (session.lastUsedAt ?? session.admittedAt) >= IDLE_RELEASE_MS) continue;
+      try {
+        const res = await fb.sessionHeartbeat(account, session.instanceId, cat);
+        const state = res?.json?.status;
+        if (res?.status === 200 && typeof state === "string" && state !== "active" && !(state === "ended" && Number(res.json.gracePeriodRemainingMs) > 0)) {
+          if (session.busy > 0) continue;
+          if (sessions.get(key) === session) sessions.delete(key);
+          log(`Freebuff ended ${key} session (${state})`);
+        }
+      } catch (error) {
+        log(`heartbeat ${key} failed: ${redact(String(error?.message || error), account).slice(0, 140)}`);
+      }
     }
   }
 
@@ -331,7 +402,7 @@ export function startFreebuffTransport(port = DEFAULT_FREEBUFF_PORT, deps = {}) 
     return task;
   }
 
-  async function relayStream(res, { upstream, account, runId, modelKey, plan, stream, gone }) {
+  async function relayStream(res, { upstream, account, turn, modelKey, plan, stream, gone }) {
     const state = { calls: new Map(), usage: null, finish: "", failure: "" };
     const id = `chatcmpl-${crypto.randomUUID()}`;
     const created = Math.floor(now() / 1000);
@@ -377,7 +448,7 @@ export function startFreebuffTransport(port = DEFAULT_FREEBUFF_PORT, deps = {}) 
 
     if (aborted || gone.aborted) {
       log(`client closed the ${modelKey} turn mid-stream; upstream aborted`);
-      finish(account, runId, "cancelled", "client disconnected");
+      finishRun(account, turn, "cancelled", "client disconnected");
       return;
     }
     if (!state.failure && !state.finish && !sawDone) state.failure = "connection closed before Freebuff finished its reply";
@@ -396,7 +467,7 @@ export function startFreebuffTransport(port = DEFAULT_FREEBUFF_PORT, deps = {}) 
     if (state.failure) {
       const message = redact(state.failure, account).slice(0, 400);
       log(`turn for ${modelKey} failed: ${message}`);
-      finish(account, runId, "failed", message);
+      finishRun(account, turn, "failed", message);
       if (stream) {
         if (!res.writableEnded && !res.destroyed) {
           res.write(`data: ${JSON.stringify({ error: { message } })}\n\n`);
@@ -437,7 +508,7 @@ export function startFreebuffTransport(port = DEFAULT_FREEBUFF_PORT, deps = {}) 
         ...(usage ? { usage } : {}),
       });
     }
-    finish(account, runId, "completed");
+    if (!calls.length) finishRun(account, turn, "completed");
   }
 
   async function handleChat(res, body, gone) {
@@ -487,23 +558,43 @@ export function startFreebuffTransport(port = DEFAULT_FREEBUFF_PORT, deps = {}) 
     }
 
     const plan = buildToolPlan(body.tools);
-    const toolNames = (Array.isArray(body.tools) ? body.tools : []).map((tool) => tool?.function?.name).filter(Boolean);
-    const systemText = buildUpstreamSystem(body.messages, toolNames);
+    const systemText = buildUpstreamSystem(body.messages);
     const messages = buildUpstreamMessages(body.messages, systemText);
     const stream = body.stream !== false;
 
+    const convKey = conversationKey(body.messages);
+    let conv = turns.get(convKey) || null;
+    if (conv && now() - conv.lastUsedAt > TURN_TTL_MS) {
+      turns.delete(convKey);
+      conv = null;
+    }
+    if (!conv) {
+      conv = { traceSessionId: crypto.randomUUID(), runId: "", clientId: "", step: 0, steps: [], lastUsedAt: now() };
+      turns.set(convKey, conv);
+    }
+    if (isFreshPrompt(body.messages)) {
+      if (conv.runId) finishRun(account, conv, "completed");
+      conv.clientId = promptId();
+      conv.step = 0;
+      conv.steps = [];
+      conv.runId = "";
+    } else if (!conv.clientId) {
+      conv.clientId = promptId();
+    }
+    conv.lastUsedAt = now();
+
     let failure = null;
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      let turn;
+      let held;
       try {
-        turn = await ensureSession(account, catalog, row);
+        held = await ensureSession(account, catalog, row);
       } catch (error) {
         failure = error;
         break;
       }
-      const session = turn.session;
-      if (turn.catalog) catalog = turn.catalog;
-      if (turn.row) row = turn.row;
+      const session = held.session;
+      if (held.catalog) catalog = held.catalog;
+      if (held.row) row = held.row;
       if (row.access !== "open" || row.premium === true) {
         const why = row.premium === true ? row.lockedLabel || "paid model" : row.lockedLabel || "locked";
         failure = Object.assign(new Error(`${row.displayName || modelKey} is not part of Freebuff's free access (${why}). Choose an open Freebuff model.`), { httpStatus: 400 });
@@ -518,23 +609,33 @@ export function startFreebuffTransport(port = DEFAULT_FREEBUFF_PORT, deps = {}) 
       session.busy = (session.busy || 0) + 1;
       session.lastUsedAt = now();
       try {
-        const run = await fb.startAgentRun(account).catch((error) => ({ httpStatus: 0, runId: "", text: String(error?.message || error) }));
-        if (!run || !run.runId) {
-          failure = Object.assign(new Error(`Freebuff agent run did not start (${run?.httpStatus ?? 0}): ${redact(run?.text || "", account).slice(0, 160)}`), { httpStatus: 502 });
-          break;
+        if (!conv.runId) {
+          const run = await fb.startAgentRun(account).catch((error) => ({ httpStatus: 0, runId: "", text: String(error?.message || error) }));
+          if (!run || !run.runId) {
+            failure = Object.assign(new Error(`Freebuff agent run did not start (${run?.httpStatus ?? 0}): ${redact(run?.text || "", account).slice(0, 160)}`), { httpStatus: 502 });
+            break;
+          }
+          conv.runId = run.runId;
+          if (!conv.clientId) conv.clientId = promptId();
+          if (conv.step > 0 || conv.steps.length) {
+            conv.step = 0;
+            conv.steps = [];
+          }
         }
+        const stepNumber = conv.step + 1;
+        const stepStart = new Date(now()).toISOString();
         const metadata = {
           freebuff_multi_session: "1",
-          trace_session_id: crypto.randomUUID(),
+          trace_session_id: conv.traceSessionId,
           freebuff_instance_id: session.instanceId,
           compaction_version: "summary-v1",
           compaction_root_model: row.handle,
           compaction_root_version: "summary-v1",
-          compaction_root_run_id: run.runId,
-          run_id: run.runId,
-          client_id: Math.random().toString(36).slice(2, 15).padEnd(8, "0"),
+          compaction_root_run_id: conv.runId,
+          run_id: conv.runId,
+          client_id: conv.clientId,
           cost_mode: "free",
-          llm_step_number: "1",
+          llm_step_number: String(stepNumber),
           ...(effort ? { freebuff_reasoning_effort: effort } : {}),
         };
         const requestBody = JSON.stringify({
@@ -549,7 +650,7 @@ export function startFreebuffTransport(port = DEFAULT_FREEBUFF_PORT, deps = {}) 
         try {
           upstream = await fb.openChatStream(account, { body: requestBody, catalog });
         } catch (error) {
-          finish(account, run.runId, "failed", String(error?.message || error));
+          finishRun(account, conv, "failed", String(error?.message || error));
           failure = Object.assign(new Error(`Freebuff chat failed: ${redact(String(error?.message || error), account).slice(0, 200)}`), { httpStatus: 502 });
           break;
         }
@@ -558,16 +659,18 @@ export function startFreebuffTransport(port = DEFAULT_FREEBUFF_PORT, deps = {}) 
           if (attempt === 0 && sessionGone(upstream.status, text)) {
             log(`session for ${row.key} was ended by Freebuff (${upstream.status}); admitting a new one`);
             sessions.delete(row.key);
-            finish(account, run.runId, "cancelled", "session replaced");
             dropRemote(account, session, catalog);
             continue;
           }
-          finish(account, run.runId, "failed", redact(text, account).slice(0, 500));
+          finishRun(account, conv, "failed", redact(text, account).slice(0, 500));
           const detail = redact(text, account).slice(0, 300).replace(/\s+/g, " ") || `HTTP ${upstream.status}`;
           sendJson(res, engineErrorStatus(upstream.status), { error: { message: `Freebuff refused (${upstream.status}): ${detail}`, type: "upstream_error", code: upstream.status } });
           return;
         }
-        await relayStream(res, { upstream, account, runId: run.runId, modelKey, plan, stream, gone });
+        conv.step = stepNumber;
+        conv.steps.push({ id: crypto.randomUUID(), stepNumber, messageId: null, status: "completed", startTime: stepStart });
+        conv.lastUsedAt = now();
+        await relayStream(res, { upstream, account, turn: conv, modelKey, plan, stream, gone });
         return;
       } finally {
         session.busy = Math.max(0, (session.busy || 1) - 1);
@@ -575,8 +678,14 @@ export function startFreebuffTransport(port = DEFAULT_FREEBUFF_PORT, deps = {}) 
       }
     }
     const status = Number(failure?.httpStatus) || 502;
-    sendJson(res, status, { error: { message: redact(String(failure?.message || failure || "Freebuff request failed"), account) } });
+    const message = redact(String(failure?.message || failure || "Freebuff request failed"), account);
+    if (conv.runId) finishRun(account, conv, "failed", message.slice(0, 500));
+    sendJson(res, status, { error: { message } });
   }
+
+  const heartbeatMs = deps.heartbeatMs === undefined ? HEARTBEAT_MS : Number(deps.heartbeatMs);
+  const heartbeatTimer = heartbeatMs > 0 ? setInterval(() => { void heartbeatTick(); }, heartbeatMs) : null;
+  if (heartbeatTimer && typeof heartbeatTimer.unref === "function") heartbeatTimer.unref();
 
   const server = http.createServer(async (req, res) => {
     const gone = { aborted: false };
@@ -629,6 +738,9 @@ export function startFreebuffTransport(port = DEFAULT_FREEBUFF_PORT, deps = {}) 
         sendJson(res, 500, { error: { message } });
       }
     }
+  });
+  server.on("close", () => {
+    if (heartbeatTimer) clearInterval(heartbeatTimer);
   });
   return server;
 }

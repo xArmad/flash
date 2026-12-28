@@ -14,10 +14,13 @@
  *   - device signature: six lines joined with "\n":
  *       freebuff-device-v1 / METHOD / path / tsMs / sha256(body) / fetchId
  *     sent as x-freebuff-device-key/-ts/-sig (Ed25519, base64url).
- *   - catalog: GET /api/v1/freebuff/models (first fetch unsigned) returns rows
- *     with key, handle, displayName, access, contextWindow, efforts,
- *     defaultEffort, reasoningEffort, sortOrder and a fetchId every request
- *     carries.
+ *   - catalog: GET /api/v1/freebuff/models (device-signed, x-freebuff-client:
+ *     desktop) returns rows with key, handle, displayName, access, contextWindow,
+ *     efforts, defaultEffort, reasoningEffort, sortOrder and a fetchId every
+ *     request carries.
+ *   - session heartbeat: GET /api/v1/freebuff/session with x-freebuff-heartbeat: 1
+ *     and the instance id every 45 s while a session is held (Desktop's own
+ *     heartbeat interval).
  *   - sessions: POST /api/v1/freebuff/session/admission (model handle, instance
  *     UUID, wallet-spend-limit session, purchase continuity) returns
  *     { status: "active", instanceId, admittedAt, expiresAt, ... }; an active
@@ -351,14 +354,19 @@ async function bunJson({ method = "GET", path: pathname, headers, body, timeoutM
 
 let catalogCache = null;
 
-/** GET /api/v1/freebuff/models (first fetch unsigned), cached 25 minutes. */
+/** GET /api/v1/freebuff/models, signed like Desktop's catalog fetch, cached 25 minutes. */
 export async function getCatalog({ account = null, force = false } = {}) {
   if (!force && catalogCache && Date.now() - catalogCache.fetchedAt < CATALOG_TTL_MS) return catalogCache;
   const acct = account || (await loadAccount());
   const res = await bunJson({
     method: "GET",
     path: "/api/v1/freebuff/models",
-    headers: { Authorization: `Bearer ${acct.token}`, "x-freebuff-catalog-protocol": "1", "x-freebuff-client": "desktop" },
+    headers: {
+      Authorization: `Bearer ${acct.token}`,
+      "x-freebuff-catalog-protocol": "1",
+      "x-freebuff-client": "desktop",
+      ...deviceHeaders(acct, "GET", "/api/v1/freebuff/models", "", ""),
+    },
     timeoutMs: 20_000,
   });
   if (res.status !== 200 || !res.json || !Array.isArray(res.json.rows) || typeof res.json.fetchId !== "string" || !res.json.fetchId) {
@@ -424,6 +432,34 @@ export async function sessionStatus(account, catalog) {
       ...deviceHeaders(account, "GET", pathname, "", cat.fetchId),
     },
     timeoutMs: 20_000,
+  });
+  return { status: res.status, json: res.json, text: res.text };
+}
+
+/**
+ * GET /api/v1/freebuff/session heartbeat for one held instance. Desktop sends
+ * x-freebuff-heartbeat: 1 every 45 s while a thread holds a session.
+ */
+export async function sessionHeartbeat(account, instanceId, catalog) {
+  const pathname = "/api/v1/freebuff/session";
+  const cat = catalog || catalogCache;
+  if (!cat) return { status: 0, json: null, text: "no catalog" };
+  const res = await bunJson({
+    method: "GET",
+    path: pathname,
+    headers: {
+      Authorization: `Bearer ${account.token}`,
+      "x-freebuff-catalog-protocol": "1",
+      "x-freebuff-client": "desktop",
+      "x-freebuff-install-id": account.installId,
+      "x-freebuff-client-version": account.clientVersion,
+      "x-freebuff-multi-session": "1",
+      "x-freebuff-instance-id": instanceId,
+      "x-freebuff-heartbeat": "1",
+      "x-freebuff-catalog-fetch": cat.fetchId,
+      ...deviceHeaders(account, "GET", pathname, "", cat.fetchId),
+    },
+    timeoutMs: 10_000,
   });
   return { status: res.status, json: res.json, text: res.text };
 }

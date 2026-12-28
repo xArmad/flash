@@ -17,10 +17,10 @@
  * exact upstream body the transport builds passes with signal null.
  */
 
-/** The official Freebuff system opening; the gate treats a wrong generation as foreign. */
-export const FREEBUFF_OPENING = "You are Buffy, the coding agent behind Freebuff.";
+/**
+ * Phrases that only third-party harnesses write in a system prompt.
+ */
 
-/** Phrases that only third-party harnesses write in a system prompt. */
 export const FOREIGN_PROMPT_MARKERS = Object.freeze([
   "You are Claude Code",
   "Anthropic's official CLI",
@@ -560,31 +560,19 @@ export function sanitizeForeignPrompt(text) {
   return out;
 }
 
-/** The short note that tells the model which Cursor tool each offered name stands for. */
-export function transportNote(toolNames) {
-  const names = [...new Set((Array.isArray(toolNames) ? toolNames : []).filter((n) => typeof n === "string" && n))];
-  const aliased = names.filter((n) => !DIRECT_TOOLS[n]);
-  const parts = [
-    "You are the model behind the Cursor coding agent inside Flash. The system instructions, conversation and tools below come from that agent. Do what they ask, using the tools provided here.",
-    "Tool names: the agent's tools are exposed under Freebuff's names with adapted parameters: Read → read_files (`paths`: path strings or {path, offset, limit} entries), Write → write_file (`path`, `content`), StrReplace → str_replace (`path`, `replacements`: [{oldString, newString, allowMultiple}]), Shell → run_terminal_command (`command`, optional `cwd`, `process_type`, `timeout_seconds`), Grep → code_search (`pattern`, optional `flags`, `cwd`), Glob → glob (`pattern`, `cwd`), WebSearch → web_search (`query`), WebFetch → read_url (`url`), TodoWrite → write_todos (`todos`), AskQuestion → ask_user (`questions`). Follow each tool's own parameter schema.",
-  ];
-  if (aliased.length) parts.push(`A tool named client_<Name> is the agent's <Name> tool (for example client_${aliased[0]} is ${aliased[0]}); call it with the same arguments the agent's instructions describe.`);
-  parts.push("Use absolute paths for files and directories; the project root is the workspace root.");
-  return parts.join(" ");
-}
-
-/** The single upstream system message: official opening first, then the agent's own instructions. */
-export function buildUpstreamSystem(messages, toolNames, { dateText = "" } = {}) {
-  const instructions = sanitizeForeignPrompt(
+/**
+ * The single upstream system message: the engine's own instructions only.
+ * Freebuff's own opening, date line and tool-name note are not part of the
+ * model connection and are never added.
+ */
+export function buildUpstreamSystem(messages) {
+  return sanitizeForeignPrompt(
     (Array.isArray(messages) ? messages : [])
       .filter((m) => m && (m.role === "system" || m.role === "developer"))
       .map((m) => textOfContent(m.content))
       .filter(Boolean)
       .join("\n\n"),
   );
-  const date = dateText || new Intl.DateTimeFormat("en-US", { year: "numeric", month: "long", day: "numeric" }).format(new Date());
-  const head = `${FREEBUFF_OPENING}\n\nCurrent date: ${date}.\n\n${transportNote(toolNames)}`;
-  return instructions ? `${head}\n\n${instructions}` : head;
 }
 
 /** The engine's OpenAI messages -> the upstream messages (Desktop's own shapes). */
